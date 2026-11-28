@@ -94,6 +94,132 @@
   --color-danger: var(--status-danger);
 }
 
+/* ============================================================================
+   Built-in Anime Skin 1: sakura-glass（日系浅色樱粉毛玻璃）
+   ============================================================================ */
+[data-theme="sakura-glass"] {
+  --bg-canvas: #fdf2f8;
+  --bg-app: #fff5f9;
+  --bg-surface: rgba(255, 255, 255, 0.82);
+  --bg-elevated: rgba(255, 255, 255, 0.94);
+  --bg-subtle: rgba(252, 231, 243, 0.65);
+  --bg-hover: rgba(251, 207, 232, 0.65);
+
+  --text-primary: #3b1d2e;
+  --text-secondary: #6b3b55;
+  --text-muted: #9d6b84;
+
+  --border-default: rgba(244, 114, 182, 0.25);
+  --border-strong: rgba(236, 72, 153, 0.42);
+
+  --accent: #e11d74;
+  --accent-hover: #be185d;
+  --accent-soft: rgba(244, 114, 182, 0.16);
+  --accent-border: rgba(244, 114, 182, 0.45);
+  --accent-foreground: #ffffff;
+
+  --status-success: #059669;
+  --status-success-soft: rgba(16, 185, 129, 0.14);
+  --status-warning: #d97706;
+  --status-warning-soft: rgba(245, 158, 11, 0.16);
+  --status-danger: #e11d48;
+  --status-danger-soft: rgba(225, 29, 72, 0.14);
+  --status-info: #0284c7;
+  --status-info-soft: rgba(2, 132, 199, 0.14);
+
+  --glass-bg: rgba(255, 245, 250, 0.76);
+  --glass-border: rgba(244, 114, 182, 0.35);
+  --glass-blur: 16px;
+  --overlay-scrim: rgba(59, 29, 46, 0.34);
+  --tooltip-bg: #4a1d35;
+  --tooltip-fg: #fff1f7;
+
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 18px;
+
+  --canvas-bg: #fdf2f8;
+  --canvas-grid: rgba(244, 114, 182, 0.20);
+  --canvas-grid-major: rgba(236, 72, 153, 0.32);
+  --canvas-room-fill: rgba(244, 114, 182, 0.10);
+  --canvas-room-fill-selected: rgba(225, 29, 116, 0.22);
+  --canvas-room-stroke: rgba(225, 29, 116, 0.36);
+  --canvas-wall: #7a3e5c;
+  --canvas-wall-hover: #9d4d75;
+  --canvas-wall-selected: #e11d74;
+  --canvas-opening: #f472b6;
+  --canvas-selection: #e11d74;
+  --canvas-device-on: #f59e0b;
+  --canvas-device-on-glow: rgba(245, 158, 11, 0.38);
+  --canvas-device-off: #c084a1;
+  --canvas-furniture-fill: #fce7f3;
+  --canvas-label: #4a1d35;
+  --canvas-label-muted: #9d6b84;
+}
+
+/* ============================================================================
+   Built-in Anime Skin 2: ark-hud（二次元暗色战术 HUD 风格）
+   ============================================================================ */
+[data-theme="ark-hud"] {
+  --bg-canvas: #0b1120;
+  --bg-app: #0f172a;
+  --bg-surface: rgba(15, 23, 42, 0.88);
+  --bg-elevated: rgba(30, 41, 59, 0.96);
+  --bg-subtle: rgba(30, 41, 59, 0.72);
+  --bg-hover: rgba(51, 65, 85, 0.78);
+
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+
+  --border-default: rgba(56, 189, 248, 0.22);
+  --border-strong: rgba(56, 189, 248, 0.45);
+
+  --accent: #38bdf8;
+  --accent-hover: #0ea5e9;
+  --accent-soft: rgba(56, 189, 248, 0.16);
+  --accent-border: rgba(56, 189, 248, 0.42);
+  --accent-foreground: #082f49;
+
+  --status-success: #34d399;
+  --status-success-soft: rgba(52, 211, 153, 0.16);
+  --status-warning: #fbbf24;
+  --status-warning-soft: rgba(251, 191, 36, 0.18);
+  --status-danger: #fb7185;
+  --status-danger-soft: rgba(251, 113, 133, 0.18);
+  --status-info: #38bdf8;
+  --status-info-soft: rgba(56, 189, 248, 0.16);
+
+  --glass-bg: rgba(15, 23, 42, 0.80);
+  --glass-border: rgba(56, 189, 248, 0.34);
+  --glass-blur: 14px;
+  --overlay-scrim: rgba(2, 6, 23, 0.65);
+  --tooltip-bg: #38bdf8;
+  --tooltip-fg: #082f49;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+
+  --canvas-bg: #0b1120;
+  --canvas-grid: rgba(56, 189, 248, 0.10);
+  --canvas-grid-major: rgba(56, 189, 248, 0.22);
+  --canvas-room-fill: rgba(56, 189, 248, 0.08);
+  --canvas-room-fill-selected: rgba(56, 189, 248, 0.22);
+  --canvas-room-stroke: rgba(56, 189, 248, 0.38);
+  --canvas-wall: #94a3b8;
+  --canvas-wall-hover: #e2e8f0;
+  --canvas-wall-selected: #38bdf8;
+  --canvas-opening: #fbbf24;
+  --canvas-selection: #38bdf8;
+  --canvas-device-on: #fbbf24;
+  --canvas-device-on-glow: rgba(251, 191, 36, 0.32);
+  --canvas-device-off: #64748b;
+  --canvas-furniture-fill: rgba(71, 85, 105, 0.55);
+  --canvas-label: #f8fafc;
+  --canvas-label-muted: #94a3b8;
+}
+
 @theme inline {
   --color-bg-canvas: var(--bg-canvas);
   --color-bg-app: var(--bg-app);

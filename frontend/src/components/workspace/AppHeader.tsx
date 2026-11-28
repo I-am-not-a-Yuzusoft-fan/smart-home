@@ -23,6 +23,7 @@ import { Button } from '../ui/button.tsx'
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover.tsx'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip.tsx'
 import SimEnvPopover from './SimEnvPopover.tsx'
+import ThemeCustomizerPopover from './ThemeCustomizerPopover.tsx'
 
 export type WorkspaceMode = 'control' | 'edit'
 
@@ -182,7 +183,7 @@ export default function AppHeader({
           </Button>
         ) : null}
 
-        {/* Phase B 主题切换器预留槽位 */}
+        <ThemeCustomizerPopover />
 
         <Popover>
           <PopoverTrigger asChild>
