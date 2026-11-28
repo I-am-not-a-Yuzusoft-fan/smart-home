@@ -15,6 +15,10 @@ type CharacterJson = {
   display_name?: string
   name?: string
   default_portrait?: string
+  portrait?: {
+    default?: string
+    expressions?: Record<string, string>
+  }
   emotion_mapping?: Record<string, string>
   emotion_portraits?: Record<string, string>
 }
@@ -45,14 +49,17 @@ export async function importSakuraFolder(files: FileList | File[]): Promise<Load
     }
   }
 
-  const mapping = meta.emotion_mapping ?? meta.emotion_portraits ?? {
-    中性: 'portraits/A020.png',
-    不满: 'portraits/A140.png',
-    害羞: 'portraits/A081.png',
-    请求: 'portraits/I180.png',
-    困惑: 'portraits/A070.png',
-    惊讶: 'portraits/A150.png',
-  }
+  const mapping =
+    meta.portrait?.expressions ??
+    meta.emotion_mapping ??
+    meta.emotion_portraits ?? {
+      中性: 'portraits/A020.png',
+      不满: 'portraits/A140.png',
+      害羞: 'portraits/A081.png',
+      请求: 'portraits/I180.png',
+      困惑: 'portraits/A070.png',
+      惊讶: 'portraits/A150.png',
+    }
 
   const portraits: Partial<Record<MascotMood, string>> = {}
   let matchedCount = 0
@@ -112,7 +119,7 @@ export async function loadSakuraPack(): Promise<LoadedSakuraPack | null> {
     const res = await fetch('/mascots/local/sakura/character.json', { cache: 'no-store' })
     if (res.ok) {
       const meta = (await res.json()) as CharacterJson
-      const mapping = meta.emotion_mapping ?? meta.emotion_portraits ?? {}
+      const mapping = meta.portrait?.expressions ?? meta.emotion_mapping ?? meta.emotion_portraits ?? {}
       const portraits: Partial<Record<MascotMood, string>> = {}
       let count = 0
       for (const mood of EMOTIONS) {
