@@ -56,6 +56,12 @@ func (s *Server) Router() http.Handler {
 	r.Get("/api/sim/config", s.GetSimConfig)
 	r.Put("/api/sim/config", s.UpdateSimConfig)
 	r.Get("/api/wall/snapshot", s.GetWallSnapshot)
+	r.Post("/api/butler/probe", s.ProbeButler)
+	r.Post("/api/butler/parse", s.ParseButler)
+	r.Post("/api/butler/execute", s.ExecuteButler)
+	r.Get("/api/butler/suggestions", s.ListButlerSuggestions)
+	r.Post("/api/butler/suggestions/dismiss", s.DismissButlerSuggestion)
+	r.Post("/api/butler/suggestions/{key}/dismiss", s.DismissButlerSuggestion)
 	r.Get("/ws/state", func(w http.ResponseWriter, r *http.Request) {
 		if s.ws == nil {
 			writeError(w, http.StatusServiceUnavailable, gen.INTERNAL, "实时推送未就绪")

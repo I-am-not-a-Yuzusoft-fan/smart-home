@@ -1,0 +1,244 @@
+package policy
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+)
+
+// LLMConfig 支持任意 OpenAI 兼容 Chat Completions 协议（默认 DeepSeek）。
+// 借鉴 eidolon-sc-ios/ChatProtocol.swift，不锁死单一模型厂商。
+type LLMConfig struct {
+	BaseURL string
+	APIKey  string
+	Model   string
+	Timeout time.Duration
+}
+
+// LoadLLMConfigFromEnv 从环境变量加载 LLM 配置（绝不入库、绝不硬编码密钥）。
+func LoadLLMConfigFromEnv() LLMConfig {
+	apiKey := strings.TrimSpace(os.Getenv("LLM_API_KEY"))
+	if apiKey == "" {
+		apiKey = strings.TrimSpace(os.Getenv("DEEPSEEK_API_KEY"))
+	}
+	baseURL := strings.TrimSpace(os.Getenv("LLM_BASE_URL"))
+	if baseURL == "" {
+		baseURL = strings.TrimSpace(os.Getenv("DEEPSEEK_BASE_URL"))
+	}
+	if baseURL == "" {
+		baseURL = "https://api.deepseek.com"
+	}
+	model := strings.TrimSpace(os.Getenv("LLM_MODEL"))
+	if model == "" {
+		model = strings.TrimSpace(os.Getenv("DEEPSEEK_MODEL"))
+	}
+	if model == "" {
+		model = "deepseek-chat"
+	}
+	return LLMConfig{
+		BaseURL: strings.TrimRight(baseURL, "/"),
+		APIKey:  apiKey,
+		Model:   model,
+		Timeout: 6 * time.Second,
+	}
+}
+
+// ProbeResult 是非破坏性连通性探针结果（参考 eidolon-sc-ios/ServiceProbe.swift）。
+type ProbeResult struct {
+	OK           bool   `json:"ok"`
+	Configured   bool   `json:"configured"`
+	Milliseconds int64  `json:"milliseconds"`
+	StatusCode   int    `json:"statusCode,omitempty"`
+	Model        string `json:"model"`
+	Detail       string `json:"detail"`
+}
+
+// LLMClient 负责单句自然语言解析（SRS §4.5–4.6：只发送单句文本，严禁外发户型/设备列表/日志）。
+type LLMClient struct {
+	cfg  LLMConfig
+	http *http.Client
+}
+
+func NewLLMClient(cfg LLMConfig) *LLMClient {
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = 6 * time.Second
+	}
+	return &LLMClient{
+		cfg:  cfg,
+		http: &http.Client{Timeout: timeout},
+	}
+}
+
+func (c *LLMClient) Configured() bool {
+	return c != nil && strings.TrimSpace(c.cfg.APIKey) != ""
+}
+
+func (c *LLMClient) Model() string {
+	if c == nil {
+		return ""
+	}
+	return c.cfg.Model
+}
+
+const intentSystemPrompt = `你是一个智能家居语音指令解析器与看板娘管家（冷静、克制、简短的中文口吻）。
+严格按照 json 格式输出，不要输出任何额外文字。
+只解析用户给出的单句文本，输出一个 json 对象，字段如下：
+{
+  "room": "房间名（如 客厅/卧室，若说'这个房间'/'这里'填 '__THIS_ROOM__'，未提及填空串）",
+  "device": "设备名或类别（如 空调/主灯/灯/窗帘/门锁，若说'它'填 '__IT__'，未提及填空串）",
+  "action": "必须是以下之一：turn_on | turn_off | set_brightness | set_color_temp | set_temp | set_mode | set_position | lock | unlock | delete | unknown",
+  "params": {"value": "具体参数值（如 26、70、'cool'、true/false，无则空对象）"},
+  "batch": false,
+  "emotion": "必须是以下之一：中性 | 不满 | 害羞 | 请求 | 困惑 | 惊讶",
+  "reply": "一句不超过 28 字的简短中文回复"
+}`
+
+type chatRequest struct {
+	Model          string        `json:"model"`
+	Messages       []chatMessage `json:"messages"`
+	ResponseFormat *respFormat   `json:"response_format,omitempty"`
+	MaxTokens      int           `json:"max_tokens,omitempty"`
+	Temperature    float64       `json:"temperature"`
+}
+
+type chatMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type respFormat struct {
+	Type string `json:"type"`
+}
+
+type chatResponse struct {
+	Choices []struct {
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+	} `json:"choices"`
+}
+
+// ParseUtterance 仅将单句文本发往外部 LLM，返回领域无关的 ParsedIntent。
+func (c *LLMClient) ParseUtterance(ctx context.Context, utterance string) (ParsedIntent, error) {
+	if !c.Configured() {
+		return ParsedIntent{}, errors.New("LLM_NOT_CONFIGURED")
+	}
+	payload, err := json.Marshal(chatRequest{
+		Model: c.cfg.Model,
+		Messages: []chatMessage{
+			{Role: "system", Content: intentSystemPrompt},
+			{Role: "user", Content: strings.TrimSpace(utterance)},
+		},
+		ResponseFormat: &respFormat{Type: "json_object"},
+		MaxTokens:      320,
+		Temperature:    0.1,
+	})
+	if err != nil {
+		return ParsedIntent{}, err
+	}
+	endpoint := c.cfg.BaseURL + "/chat/completions"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return ParsedIntent{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return ParsedIntent{}, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return ParsedIntent{}, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return ParsedIntent{}, fmt.Errorf("LLM HTTP %d", resp.StatusCode)
+	}
+	var decoded chatResponse
+	if err := json.Unmarshal(body, &decoded); err != nil || len(decoded.Choices) == 0 {
+		return ParsedIntent{}, errors.New("LLM_EMPTY_RESPONSE")
+	}
+	content := strings.TrimSpace(decoded.Choices[0].Message.Content)
+	if content == "" {
+		return ParsedIntent{}, errors.New("LLM_BLANK_CONTENT")
+	}
+	var intent ParsedIntent
+	if err := json.Unmarshal([]byte(content), &intent); err != nil {
+		return ParsedIntent{}, fmt.Errorf("LLM_INVALID_JSON: %w", err)
+	}
+	if intent.Params == nil {
+		intent.Params = map[string]any{}
+	}
+	intent.Emotion = NormalizeEmotion(intent.Emotion)
+	if intent.Action == "" || intent.Action == "unknown" {
+		return ParsedIntent{}, errors.New("LLM_UNKNOWN_ACTION")
+	}
+	return intent, nil
+}
+
+// Probe 执行极小连通性探测，不修改任何配置。
+func (c *LLMClient) Probe(ctx context.Context) ProbeResult {
+	if !c.Configured() {
+		return ProbeResult{
+			OK:         false,
+			Configured: false,
+			Model:      c.cfg.Model,
+			Detail:     "未配置 DEEPSEEK_API_KEY / LLM_API_KEY，当前自动使用本地关键词降级解析器",
+		}
+	}
+	start := time.Now()
+	payload, _ := json.Marshal(chatRequest{
+		Model:       c.cfg.Model,
+		Messages:    []chatMessage{{Role: "user", Content: "ping, reply ok in json: {\"ok\":true}"}},
+		MaxTokens:   16,
+		Temperature: 0,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.BaseURL+"/chat/completions", bytes.NewReader(payload))
+	if err != nil {
+		return ProbeResult{OK: false, Configured: true, Model: c.cfg.Model, Detail: err.Error()}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
+
+	resp, err := c.http.Do(req)
+	elapsed := time.Since(start).Milliseconds()
+	if err != nil {
+		return ProbeResult{
+			OK:           false,
+			Configured:   true,
+			Milliseconds: elapsed,
+			Model:        c.cfg.Model,
+			Detail:       "连接失败，已自动兜底至本地降级：" + err.Error(),
+		}
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		return ProbeResult{
+			OK:           false,
+			Configured:   true,
+			Milliseconds: elapsed,
+			StatusCode:   resp.StatusCode,
+			Model:        c.cfg.Model,
+			Detail:       fmt.Sprintf("服务返回 HTTP %d，请检查密钥或额度", resp.StatusCode),
+		}
+	}
+	return ProbeResult{
+		OK:           true,
+		Configured:   true,
+		Milliseconds: elapsed,
+		StatusCode:   resp.StatusCode,
+		Model:        c.cfg.Model,
+		Detail:       fmt.Sprintf("已连通 %s（%dms）", c.cfg.Model, elapsed),
+	}
+}
