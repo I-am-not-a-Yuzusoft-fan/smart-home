@@ -733,3 +733,131 @@ export const updateSimEnv = (input: SimEnvInput) =>
     method: 'PUT',
     body: JSON.stringify(input),
   })
+
+/** E3/E4 智能管家情绪标签（对齐本地 sakura/character.json 6 情绪）。 */
+export type ButlerEmotion = '中性' | '不满' | '害羞' | '请求' | '困惑' | '惊讶'
+
+export type ButlerProbeResult = {
+  ok: boolean
+  configured: boolean
+  milliseconds: number
+  statusCode?: number
+  model: string
+  detail: string
+}
+
+export type ButlerParsedIntent = {
+  room: string
+  device: string
+  action: string
+  params?: Record<string, unknown>
+  emotion?: ButlerEmotion
+  reply?: string
+  batch?: boolean
+}
+
+export type ButlerPlannedAction = {
+  itemId: string
+  itemName: string
+  roomName?: string
+  capabilityKey: string
+  capabilityName: string
+  value: unknown
+  displayValue: string
+}
+
+export type ButlerClarifyOption = {
+  itemId: string
+  itemName: string
+  roomName?: string
+}
+
+export type ButlerParseResult = {
+  status: 'confirm' | 'clarify' | 'rejected' | 'unparseable'
+  source: 'deepseek' | 'keyword-fallback'
+  intent: ButlerParsedIntent
+  actions: ButlerPlannedAction[]
+  clarifyOptions?: ButlerClarifyOption[]
+  highRisk: boolean
+  highRiskReason?: string
+  emotion: ButlerEmotion
+  reply: string
+  examples?: string[]
+}
+
+export type ButlerExecuteItemResult = {
+  itemId: string
+  capabilityKey: string
+  status: 'ok' | 'rejected'
+  value?: unknown
+  error?: string
+}
+
+export type ButlerExecuteResult = {
+  status: 'ok' | 'partial' | 'rejected'
+  emotion: ButlerEmotion
+  reply: string
+  results: ButlerExecuteItemResult[]
+}
+
+export type ButlerHabitSuggestion = {
+  key: string
+  itemId: string
+  itemName: string
+  roomName?: string
+  capabilityKey: string
+  capabilityName: string
+  value: unknown
+  displayValue: string
+  timeSlot: string
+  count: number
+  lastSeen: string
+  title: string
+  explanation: string
+}
+
+export type ButlerHabitReport = {
+  totalOkLogs: number
+  minRequired: number
+  insufficientData: boolean
+  message: string
+  suggestions: ButlerHabitSuggestion[]
+}
+
+/** 非破坏性测试外部 LLM（DeepSeek / OpenAI 兼容）连通性。 */
+export const probeButler = () =>
+  request<ButlerProbeResult>('/api/butler/probe', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  })
+
+/** 解析自然语言指令（外部 LLM 或本地关键词降级 + 本地白名单/指代/歧义/高危校验）。 */
+export const parseButler = (input: {
+  utterance: string
+  forceFallback?: boolean
+  clarifyItemId?: string
+}) =>
+  request<ButlerParseResult>('/api/butler/parse', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+
+/** 下发用户确认后的智能管家指令（经统一控制层 CommandHandler 执行）。 */
+export const executeButler = (input: {
+  actions: Array<{ itemId: string; capabilityKey: string; value: unknown }>
+  confirmedHighRisk?: boolean
+}) =>
+  request<ButlerExecuteResult>('/api/butler/execute', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+
+/** 获取基于真实操作日志挖掘的可解释习惯建议。 */
+export const listButlerSuggestions = () => request<ButlerHabitReport>('/api/butler/suggestions')
+
+/** 持久化忽略某条习惯建议。 */
+export const dismissButlerSuggestion = (key: string) =>
+  request<void>('/api/butler/suggestions/dismiss', {
+    method: 'POST',
+    body: JSON.stringify({ key }),
+  })

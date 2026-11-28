@@ -56,7 +56,9 @@ import CommandLogSheet from '../components/workspace/CommandLogSheet.tsx'
 import ImportExportDialog from '../components/workspace/ImportExportDialog.tsx'
 import RoomDeviceList from '../components/workspace/RoomDeviceList.tsx'
 import ShortcutHelpDialog from '../components/workspace/ShortcutHelpDialog.tsx'
+import MascotLayer from '../features/mascot/MascotLayer.tsx'
 import ModesPanel from '../features/modes/ModesPanel.tsx'
+import { useThemeStore } from '../lib/themeStore.ts'
 import { useCanvasTheme, type CanvasTheme } from '../lib/useCanvasTheme.ts'
 import { tidy, wallAngle, wallLength, withAngle, withEndpoint, withLength } from '../features/plan/edit.ts'
 import {
@@ -1847,9 +1849,21 @@ export default function PlanPage({ user, onSignedOut }: Props) {
   )
 
   const deviceCount = useMemo(() => items.filter((it) => it.kind === 'device').length, [items])
+  const wallpaperUrl = useThemeStore((s) => s.wallpaperUrl)
+  const wallpaperOpacity = useThemeStore((s) => s.overrides.wallpaperOpacity ?? 0.25)
 
   return (
-    <div className="flex h-dvh flex-col overflow-hidden bg-bg-app text-text-primary">
+    <div className="relative flex h-dvh flex-col overflow-hidden bg-bg-app text-text-primary">
+      {wallpaperUrl ? (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-0 bg-cover bg-center"
+          style={{
+            backgroundImage: `url(${wallpaperUrl})`,
+            opacity: wallpaperOpacity,
+          }}
+        />
+      ) : null}
       <AppHeader
         user={user}
         mode={effectiveMode}
@@ -2524,6 +2538,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
       {showTypes ? <TypeManager onClose={() => setShowTypes(false)} /> : null}
       <ShortcutHelpDialog open={showShortcuts} onOpenChange={setShowShortcuts} />
       <CommandLogSheet open={showLogs} onOpenChange={setShowLogs} items={items} types={types} />
+      <MascotLayer />
       {user.role === 'admin' ? (
         <ImportExportDialog
           open={showImportExport}
