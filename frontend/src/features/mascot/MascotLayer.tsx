@@ -6,7 +6,7 @@ import { useLiveStore } from '../../store/liveState.ts'
 import ButlerPanel from './ButlerPanel.tsx'
 import { createInitialMascotState, reduceMascot, type MascotEvent } from './director.ts'
 import { MascotRenderer } from './MascotRenderers.tsx'
-import { clearSakuraPack, importSakuraFolder, loadSakuraPack, type LoadedSakuraPack } from './sakuraImport.ts'
+import { clearSakuraPack, importSakuraFolder, loadSakuraPack, revokeSakuraPack, type LoadedSakuraPack } from './sakuraImport.ts'
 
 /**
  * 看板娘悬浮层：
@@ -38,17 +38,41 @@ export default function MascotLayer() {
     }
   }, [])
 
-  // 加载用户导入的本地 sakura/ 立绘包（若无则使用内置原创 SVG）
+  // 加载用户导入的本地 sakura/ 立绘包（若无则使用内置原创 SVG），卸载/切换时释放 blob URL
+  const packRef = useRef<LoadedSakuraPack | null>(null)
   useEffect(() => {
-    if (!mascotVisible) return
+    packRef.current = pack
+  }, [pack])
+
+  useEffect(() => {
+    if (!mascotVisible) {
+      setPack((prev) => {
+        revokeSakuraPack(prev)
+        return null
+      })
+      return
+    }
     let active = true
     void loadSakuraPack().then((loaded) => {
-      if (active) setPack(loaded)
+      if (!active) {
+        revokeSakuraPack(loaded)
+        return
+      }
+      setPack((prev) => {
+        revokeSakuraPack(prev)
+        return loaded
+      })
     })
     return () => {
       active = false
     }
   }, [mascotVisible])
+
+  useEffect(() => {
+    return () => {
+      revokeSakuraPack(packRef.current)
+    }
+  }, [])
 
   // 只读订阅 WS 连接状态
   const connected = useLiveStore((s) => s.connected)
@@ -66,20 +90,28 @@ export default function MascotLayer() {
     prevConnectedRef.current = connected
   }, [connected, mascotVisible, emit])
 
-  // 只读订阅场景运行步骤 note（例如室外舒适温度说明）
+  // 只读订阅场景运行步骤 note 或拦截 error（例如室外舒适温度说明、守卫拦截）
   const latestRunId = useLiveStore((s) => s.latestRunId)
   const runSteps = useLiveStore((s) => s.runSteps)
   useEffect(() => {
     if (!mascotVisible || !latestRunId) return
     const steps = runSteps[latestRunId]
     if (!steps) return
-    const withNote = Object.values(steps).filter((st) => st.note && st.note.trim() !== '')
-    const latest = withNote[withNote.length - 1]
-    if (!latest?.note) return
-    const key = `${latest.runId}:${latest.nodeId}:${latest.note}`
+    const withMsg = Object.values(steps).filter(
+      (st) => (st.note && st.note.trim() !== '') || (st.error && st.error.trim() !== ''),
+    )
+    const latest = withMsg[withMsg.length - 1]
+    if (!latest) return
+    const text = (latest.error && latest.error.trim()) || (latest.note && latest.note.trim()) || ''
+    if (!text) return
+    const key = `${latest.runId}:${latest.nodeId}:${text}`
     if (key === seenNoteRef.current) return
     seenNoteRef.current = key
-    emit({ type: 'WS_RUN_NOTE', note: latest.note })
+    if (latest.error && latest.error.trim()) {
+      emit({ type: 'COMMAND_REJECTED', reason: text })
+    } else {
+      emit({ type: 'WS_RUN_NOTE', note: text })
+    }
   }, [latestRunId, runSteps, mascotVisible, emit])
 
   useEffect(() => {
@@ -92,7 +124,10 @@ export default function MascotLayer() {
   const handleImportFolder = async (files: FileList) => {
     try {
       const loaded = await importSakuraFolder(files)
-      setPack(loaded)
+      setPack((prev) => {
+        revokeSakuraPack(prev)
+        return loaded
+      })
       toast.success(`已导入本地角色包「${loaded.name}」（仅存于本机浏览器）`)
       emit({ type: 'BUTLER_REPLY', mood: '害羞', bubble: `立绘包「${loaded.name}」已就绪！` })
     } catch (e) {
@@ -102,7 +137,10 @@ export default function MascotLayer() {
 
   const handleClearPack = async () => {
     await clearSakuraPack()
-    setPack(null)
+    setPack((prev) => {
+      revokeSakuraPack(prev)
+      return null
+    })
     toast.message('已还原为默认原创立绘')
   }
 

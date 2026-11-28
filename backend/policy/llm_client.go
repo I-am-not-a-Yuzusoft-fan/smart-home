@@ -218,7 +218,7 @@ func (c *LLMClient) Probe(ctx context.Context) ProbeResult {
 			Configured:   true,
 			Milliseconds: elapsed,
 			Model:        c.cfg.Model,
-			Detail:       "连接失败，已自动兜底至本地降级：" + err.Error(),
+			Detail:       "连接超时或网络不可达，已自动兜底至本地降级",
 		}
 	}
 	defer resp.Body.Close()

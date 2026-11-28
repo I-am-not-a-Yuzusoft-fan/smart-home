@@ -25,17 +25,15 @@ type ButlerStore interface {
 	DismissSuggestion(ctx context.Context, userID uuid.UUID, key string) error
 }
 
-// butlerSessionStore 在内存中按用户保存最近 10 轮指代上下文（FR-9.1 / FR-9.2）。
+// butlerSessionStore 在内存中按用户保存最近指代上下文（FR-9.1 / FR-9.2）。
 type butlerSessionStore struct {
 	mu       sync.RWMutex
 	contexts map[uuid.UUID]policy.SessionContext
-	turns    map[uuid.UUID][]string
 }
 
 func newButlerSessionStore() *butlerSessionStore {
 	return &butlerSessionStore{
 		contexts: make(map[uuid.UUID]policy.SessionContext),
-		turns:    make(map[uuid.UUID][]string),
 	}
 }
 
@@ -43,16 +41,6 @@ func (b *butlerSessionStore) get(userID uuid.UUID) policy.SessionContext {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return b.contexts[userID]
-}
-
-func (b *butlerSessionStore) recordTurn(userID uuid.UUID, utterance string) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	list := append(b.turns[userID], utterance)
-	if len(list) > 10 {
-		list = list[len(list)-10:]
-	}
-	b.turns[userID] = list
 }
 
 func (b *butlerSessionStore) updateContext(userID uuid.UUID, ctx policy.SessionContext) {
@@ -105,7 +93,6 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	userID := uuid.UUID(acct.ID)
-	s.butlerSessions.recordTurn(userID, utterance)
 
 	devices, err := s.buildDeviceSnapshots(r.Context())
 	if err != nil {
@@ -208,6 +195,10 @@ func (s *Server) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(req.Actions) == 0 {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "待执行指令列表不能为空")
+		return
+	}
+	if len(req.Actions) > 50 {
+		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "单次批量执行指令不能超过 50 条")
 		return
 	}
 	if len(req.Actions) >= 3 && !req.ConfirmedHighRisk {

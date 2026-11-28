@@ -30,32 +30,44 @@ function openAssetDB(): Promise<IDBDatabase> {
 
 export async function saveAssetBlob(key: string, blob: Blob): Promise<void> {
   const db = await openAssetDB()
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(IDB_STORE, 'readwrite')
-    tx.objectStore(IDB_STORE).put(blob, key)
-    tx.oncomplete = () => resolve()
-    tx.onerror = () => reject(tx.error)
-  })
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite')
+      tx.objectStore(IDB_STORE).put(blob, key)
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => reject(tx.error)
+    })
+  } finally {
+    db.close()
+  }
 }
 
 export async function loadAssetBlob(key: string): Promise<Blob | null> {
   const db = await openAssetDB()
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(IDB_STORE, 'readonly')
-    const req = tx.objectStore(IDB_STORE).get(key)
-    req.onsuccess = () => resolve((req.result as Blob | undefined) ?? null)
-    req.onerror = () => reject(req.error)
-  })
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readonly')
+      const req = tx.objectStore(IDB_STORE).get(key)
+      req.onsuccess = () => resolve((req.result as Blob | undefined) ?? null)
+      req.onerror = () => reject(req.error)
+    })
+  } finally {
+    db.close()
+  }
 }
 
 export async function deleteAssetBlob(key: string): Promise<void> {
   const db = await openAssetDB()
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(IDB_STORE, 'readwrite')
-    tx.objectStore(IDB_STORE).delete(key)
-    tx.oncomplete = () => resolve()
-    tx.onerror = () => reject(tx.error)
-  })
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite')
+      tx.objectStore(IDB_STORE).delete(key)
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => reject(tx.error)
+    })
+  } finally {
+    db.close()
+  }
 }
 
 type PersistedPrefs = {
@@ -236,6 +248,8 @@ export const useThemeStore = create<ThemeState>((set, get) => ({
     try {
       const blob = await loadAssetBlob(WALLPAPER_KEY)
       if (blob) {
+        const prev = get().wallpaperUrl
+        if (prev) URL.revokeObjectURL(prev)
         const url = URL.createObjectURL(blob)
         set({ wallpaperUrl: url })
       }

@@ -1960,7 +1960,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
 
         <main
           ref={hostRef}
-          className="relative min-w-0 flex-1 overflow-hidden bg-bg-canvas"
+          className={`relative min-w-0 flex-1 overflow-hidden ${wallpaperUrl ? 'bg-transparent' : 'bg-bg-canvas'}`}
           onDragOver={(e) => {
             if (effectiveMode !== 'edit') return
             e.preventDefault()

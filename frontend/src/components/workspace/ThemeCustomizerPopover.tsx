@@ -184,7 +184,9 @@ export default function ThemeCustomizerPopover() {
             onChange={(e) => {
               const file = e.target.files?.[0]
               if (!file) return
-              void uploadWallpaper(file).then(() => toast.success('壁纸已保存至本地浏览器'))
+              void uploadWallpaper(file)
+                .then(() => toast.success('壁纸已保存至本地浏览器'))
+                .catch((err) => toast.error(err instanceof Error ? err.message : '壁纸保存失败'))
               e.target.value = ''
             }}
           />
@@ -192,6 +194,23 @@ export default function ThemeCustomizerPopover() {
             <ImagePlus className="h-3.5 w-3.5" />
             {wallpaperUrl ? '更换本地壁纸图片' : '上传本地壁纸图片'}
           </Button>
+          {wallpaperUrl ? (
+            <div className="space-y-1 pt-1">
+              <div className="flex justify-between text-[11px]">
+                <span className="text-text-muted">壁纸不透明度</span>
+                <span className="font-mono text-text-primary">
+                  {Math.round((overrides.wallpaperOpacity ?? 0.25) * 100)}%
+                </span>
+              </div>
+              <Slider
+                min={10}
+                max={70}
+                step={5}
+                value={[Math.round((overrides.wallpaperOpacity ?? 0.25) * 100)]}
+                onValueChange={([v]) => setOverrides({ wallpaperOpacity: v / 100 })}
+              />
+            </div>
+          ) : null}
         </div>
 
         {/* 看板娘设置 */}

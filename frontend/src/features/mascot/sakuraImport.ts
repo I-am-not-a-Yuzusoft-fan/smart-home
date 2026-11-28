@@ -137,3 +137,13 @@ export async function clearSakuraPack(): Promise<void> {
   await deleteAssetBlob(META_KEY).catch(() => {})
   await Promise.all(EMOTIONS.map((m) => deleteAssetBlob(PORTRAIT_PREFIX + m).catch(() => {})))
 }
+
+/** 释放由 IndexedDB 生成的 blob: Object URL，防止内存泄漏。 */
+export function revokeSakuraPack(pack: LoadedSakuraPack | null): void {
+  if (!pack || pack.source !== 'indexeddb') return
+  for (const url of Object.values(pack.portraits)) {
+    if (url && url.startsWith('blob:')) {
+      URL.revokeObjectURL(url)
+    }
+  }
+}
