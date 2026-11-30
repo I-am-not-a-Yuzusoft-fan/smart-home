@@ -291,6 +291,7 @@ export default function Canvas3D({
             plan={plan}
             bounds={bounds}
             wallMode={wallMode}
+            showRoomLabels={showAllLabels}
             nightMode={nightMode}
             isDarkTheme={isDarkTheme}
           />

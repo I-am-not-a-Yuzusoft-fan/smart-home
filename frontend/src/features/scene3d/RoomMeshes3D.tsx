@@ -21,6 +21,7 @@ type Props = {
   plan: Plan
   bounds: PlanBoundsM
   wallMode: WallViewMode
+  showRoomLabels: boolean
   nightMode: boolean
   isDarkTheme: boolean
 }
@@ -329,7 +330,7 @@ function ArcWall3D({
   )
 }
 
-export function RoomMeshes3D({ plan, bounds, wallMode, nightMode, isDarkTheme }: Props) {
+export function RoomMeshes3D({ plan, bounds, wallMode, showRoomLabels, nightMode, isDarkTheme }: Props) {
   const textures = useThreeTextures()
   const wallSpec = getWallTextureSpec()
   const wallTint = nightMode || isDarkTheme ? '#cbd5e1' : wallSpec.fallbackColor
@@ -338,10 +339,10 @@ export function RoomMeshes3D({ plan, bounds, wallMode, nightMode, isDarkTheme }:
 
   return (
     <group>
-      {/* 房间地板（按 room.kind 自动贴 CC0 无缝贴图）+ 轻量地板房间铭牌 */}
+      {/* 房间地板（按 room.kind 自动贴 CC0 无缝贴图）；房间名仅在开启「常显标签」时显示，保持 3D 画面干净 */}
       {plan.rooms.map((room) => {
         const spec = resolveRoomTextureSpec(room.kind)
-        const centroid = room.name ? polygonCentroid(room.ring) : null
+        const centroid = showRoomLabels && room.name ? polygonCentroid(room.ring) : null
         return (
           <group key={room.hash}>
             <RoomFloor3D
@@ -349,14 +350,14 @@ export function RoomMeshes3D({ plan, bounds, wallMode, nightMode, isDarkTheme }:
               texture={textures[spec.key]}
               fallbackColor={spec.fallbackColor}
             />
-            {room.name && centroid ? (
+            {showRoomLabels && room.name && centroid ? (
               <Html
-                position={[centroid.x * CM_TO_M, 0.04, centroid.y * CM_TO_M]}
+                position={[centroid.x * CM_TO_M, 0.08, centroid.y * CM_TO_M]}
                 center
-                distanceFactor={15}
+                distanceFactor={14}
                 zIndexRange={[1, 0]}
               >
-                <div className="pointer-events-none select-none whitespace-nowrap rounded-full bg-slate-900/45 px-2 py-0.5 text-[10px] font-medium tracking-wide text-white/90 backdrop-blur-[2px]">
+                <div className="pointer-events-none select-none whitespace-nowrap rounded-md border border-white/15 bg-slate-900/65 px-2 py-0.5 text-[10px] font-medium tracking-wide text-white/95 backdrop-blur-sm">
                   {room.name} · {room.areaM2.toFixed(1)}㎡
                 </div>
               </Html>
