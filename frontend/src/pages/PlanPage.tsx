@@ -355,6 +355,8 @@ export default function PlanPage({ user, onSignedOut }: Props) {
   const [items, setItems] = useState<Item[]>([])
   const [types, setTypes] = useState<ItemType[]>([])
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null)
+  // 非选中物品的轮换相位：每隔几秒换一个到顶层，让被压住的重叠设备也能被看到/点到。
+  const [topPhase, setTopPhase] = useState(0)
   // 房间按哈希选中：几何由后端推导，前端只认这个键。
   const [selectedRoomHash, setSelectedRoomHash] = useState<string | null>(null)
   const [filters, setFilters] = useState<ItemFilters>({ room: '', kind: '', q: '' })
@@ -454,6 +456,44 @@ export default function PlanPage({ user, onSignedOut }: Props) {
   const selectedItem = items.find((item) => item.id === selectedItemId) ?? null
   const selectedItemType = selectedItem ? typeByKey.get(selectedItem.typeKey) : undefined
   const selectedRoom = plan.rooms.find((room) => room.hash === selectedRoomHash) ?? null
+
+  // 只轮换“设备”，家具不参与层级抖动；选中项固定最后（最上层）。
+  const rotatingDevices = useMemo(
+    () => items.filter((item) => item.kind === 'device' && item.id !== selectedItemId),
+    [items, selectedItemId],
+  )
+
+  const hasRotatingOverlap = useMemo(
+    () => rotatingDevices.some((item) => overlapsAny(item, rotatingDevices, typeByKey)),
+    [rotatingDevices, typeByKey],
+  )
+
+  useEffect(() => {
+    if (!hasRotatingOverlap || rotatingDevices.length < 2) return
+    const timer = window.setInterval(() => setTopPhase((value) => value + 1), 2400)
+    return () => window.clearInterval(timer)
+  }, [hasRotatingOverlap, rotatingDevices.length])
+
+  // 轻量轮换：家具保持原顺序，设备整体转一格；选中项最后渲染。
+  // 重叠关系只影响设备透明度，不参与排序——未来 3D 渲染可复用 selected 语义。
+  const renderedItems = useMemo(() => {
+    const selected = items.find((item) => item.id === selectedItemId)
+    const rest = items.filter((item) => item.id !== selectedItemId)
+    const furniture = rest.filter((item) => item.kind !== 'device')
+    const devices = rest.filter((item) => item.kind === 'device')
+    const offset = devices.length > 0 ? topPhase % devices.length : 0
+    const rotatedDevices = [...devices.slice(offset), ...devices.slice(0, offset)]
+    return [...furniture, ...rotatedDevices, ...(selected ? [selected] : [])]
+  }, [items, selectedItemId, topPhase])
+
+  const topNonSelectedId = [...renderedItems]
+    .reverse()
+    .find(
+      (item) =>
+        item.id !== selectedItemId &&
+        item.kind === 'device' &&
+        overlapsAny(item, items, typeByKey),
+    )?.id
 
   // 户型一变（撤销、别人改墙），选中的房间可能已经不在了；留着面板会指向幽灵。
   useEffect(() => {
@@ -2374,10 +2414,18 @@ export default function PlanPage({ user, onSignedOut }: Props) {
           {/* 物品层在墙之上：家具要压在墙线上，但顺序反过来就点不到被盖住的墙了。
               选中用几何命中（wallAt/handleAt），不依赖 Konva 的 hit graph。 */}
           <Layer listening={!bend}>
-            {items.map((item) => {
+            {renderedItems.map((item) => {
               const typ = typeByKey.get(item.typeKey)
               const vals = item.kind === 'device' ? liveValuesFor(liveStates, item.id, typ, nowMs) : {}
               const isOn = vals.power === true || vals.on === true
+              const opacity =
+                item.id === selectedItemId
+                  ? 1
+                  : overlapsAny(item, items, typeByKey)
+                    ? item.id === topNonSelectedId
+                      ? 0.92
+                      : 0.55
+                    : 1
               return (
                 <ItemShape
                   key={item.id}
@@ -2389,6 +2437,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
                   theme={canvasTheme}
                   scale={viewport.scale}
                   summary={summaryOf(item)}
+                  opacity={opacity}
                   onSelect={() => {
                     setSelectedItemId(item.id)
                     setSelectedId(null)
@@ -3266,6 +3315,59 @@ function OpeningShape({
   )
 }
 
+/** 设备重叠判断：两个可能旋转的矩形做 SAT，避免 AABB 对斜放设备的误判。 */
+type OBB = {
+  cx: number
+  cy: number
+  hw: number
+  hd: number
+  ux: number
+  uy: number
+  vx: number
+  vy: number
+}
+
+function itemOBB(item: Item, typeByKey: Map<string, ItemType>): OBB {
+  const type = typeByKey.get(item.typeKey)
+  const hw = (type?.defaultWidth ?? 60) / 2
+  const hd = (type?.defaultDepth ?? 60) / 2
+  const rad = ((item.rotation ?? 0) * Math.PI) / 180
+  const cos = Math.cos(rad)
+  const sin = Math.sin(rad)
+  return { cx: item.x, cy: item.y, hw, hd, ux: cos, uy: sin, vx: -sin, vy: cos }
+}
+
+function obbsOverlap(a: OBB, b: OBB) {
+  const dx = b.cx - a.cx
+  const dy = b.cy - a.cy
+  const axes = [
+    [a.ux, a.uy],
+    [a.vx, a.vy],
+    [b.ux, b.uy],
+    [b.vx, b.vy],
+  ]
+  for (const [ax, ay] of axes) {
+    const distance = Math.abs(dx * ax + dy * ay)
+    const ra =
+      a.hw * Math.abs(a.ux * ax + a.uy * ay) + a.hd * Math.abs(a.vx * ax + a.vy * ay)
+    const rb =
+      b.hw * Math.abs(b.ux * ax + b.uy * ay) + b.hd * Math.abs(b.vx * ax + b.vy * ay)
+    if (distance > ra + rb) return false
+  }
+  return true
+}
+
+function overlapsAny(item: Item, candidates: Item[], typeByKey: Map<string, ItemType>) {
+  // 只对设备做透明度/轮换；灯在天花板上压着沙发、椅子塞在桌下都不是“设备重叠”。
+  if (item.kind !== 'device') return false
+  const a = itemOBB(item, typeByKey)
+  for (const other of candidates) {
+    if (other.id === item.id || other.kind !== 'device') continue
+    if (obbsOverlap(a, itemOBB(other, typeByKey))) return true
+  }
+  return false
+}
+
 function ItemShape({
   item,
   type,
@@ -3275,6 +3377,7 @@ function ItemShape({
   theme,
   scale,
   summary,
+  opacity,
   onSelect,
   onDragEnd,
 }: {
@@ -3286,6 +3389,7 @@ function ItemShape({
   theme: CanvasTheme
   scale: number
   summary: string
+  opacity: number
   onSelect: () => void
   onDragEnd: (e: Konva.KonvaEventObject<Event>) => void
 }) {
@@ -3294,8 +3398,14 @@ function ItemShape({
   // 标签是 Group 的兄弟节点（文字不能跟着物品转，否则 180° 的窗帘会倒过来），
   // 所以拖动时它不会自己走：用同一个 Konva 节点的位置手推一下。
   const labelRef = useRef<Konva.Text | null>(null)
+  const groupRef = useRef<Konva.Group | null>(null)
   // 家具名只在悬停/选中时出现：常显的话，一屋子标签会把房间名和尺寸压得没法读。
   const [hovered, setHovered] = useState(false)
+
+  // 重叠轮换/选中切换时做一次短渐变，避免层级一跳一跳地闪。
+  useEffect(() => {
+    groupRef.current?.to({ opacity, duration: 0.35 })
+  }, [opacity])
   function syncLabel(node: Konva.Node) {
     const p = node.position()
     labelRef.current?.position({ x: p.x - width / 2, y: p.y - 7 / scale })
@@ -3314,6 +3424,7 @@ function ItemShape({
   return (
     <>
       <Group
+        ref={groupRef}
         x={item.x}
         y={item.y}
         offsetX={width / 2}
@@ -3364,6 +3475,7 @@ function ItemShape({
           text={summary ? `${item.name} · ${summary}` : item.name}
           fontSize={11 / scale}
           fill={theme.label}
+          opacity={opacity}
           stroke={theme.labelHalo}
           strokeWidth={1.6 / scale}
           fillAfterStrokeEnabled

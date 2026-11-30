@@ -111,6 +111,20 @@ export default function ItemInspector({
     }
   }, [item?.id, item?.name, item?.roomHash, item?.x, item?.y, item?.rotation, item?.wallOffset])
 
+  const latestUpdatedAt = useMemo(() => {
+    if (!item || !type) return null
+    let maxTs = 0
+    for (const c of type.capabilities) {
+      const ts = updatedAtOf(c.key)
+      if (!ts) continue
+      const ms = new Date(ts).getTime()
+      if (Number.isFinite(ms) && ms > maxTs) maxTs = ms
+    }
+    return maxTs > 0 ? new Date(maxTs).toLocaleTimeString('zh-CN') : null
+  }, [item, type, liveStates, stateUpdatedAt])
+
+  // 所有 hooks 必须在条件 return 之前：取消选中时 item 变 null，
+  // 若把 useMemo 放在 return 后面，React 会因少调用 hook 直接卸载整页（白屏）。
   if (!item) {
     return (
       <div className="flex h-full flex-col items-center justify-center p-6 text-center">
@@ -130,17 +144,6 @@ export default function ItemInspector({
   const hasStale = Boolean(
     type?.capabilities.some((capability) => isCapabilityStale(capability, updatedAtOf(capability.key), nowMs)),
   )
-  const latestUpdatedAt = useMemo(() => {
-    if (!item || !type) return null
-    let maxTs = 0
-    for (const c of type.capabilities) {
-      const ts = updatedAtOf(c.key)
-      if (!ts) continue
-      const ms = new Date(ts).getTime()
-      if (Number.isFinite(ms) && ms > maxTs) maxTs = ms
-    }
-    return maxTs > 0 ? new Date(maxTs).toLocaleTimeString('zh-CN') : null
-  }, [item, type, liveStates, stateUpdatedAt])
 
   async function save() {
     if (!item) return
