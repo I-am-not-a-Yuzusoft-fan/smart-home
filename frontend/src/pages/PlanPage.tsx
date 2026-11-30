@@ -355,6 +355,8 @@ export default function PlanPage({ user, onSignedOut }: Props) {
   const [items, setItems] = useState<Item[]>([])
   const [types, setTypes] = useState<ItemType[]>([])
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null)
+  // 重叠物品的轮换相位：非选中的重叠设备每隔几秒换一个到顶层，让下方那个可点也可看。
+  const [overlapTick, setOverlapTick] = useState(0)
   // 房间按哈希选中：几何由后端推导，前端只认这个键。
   const [selectedRoomHash, setSelectedRoomHash] = useState<string | null>(null)
   const [filters, setFilters] = useState<ItemFilters>({ room: '', kind: '', q: '' })
@@ -454,6 +456,73 @@ export default function PlanPage({ user, onSignedOut }: Props) {
   const selectedItem = items.find((item) => item.id === selectedItemId) ?? null
   const selectedItemType = selectedItem ? typeByKey.get(selectedItem.typeKey) : undefined
   const selectedRoom = plan.rooms.find((room) => room.hash === selectedRoomHash) ?? null
+
+  // 用中心点 + 旋转后的轴对齐包围盒近似判断重叠；18 台设备量级，O(n²) 足够。
+  const itemBoxes = useMemo(() => {
+    const boxes = new Map<string, { x: number; y: number; ex: number; ey: number }>()
+    for (const item of items) {
+      const type = typeByKey.get(item.typeKey)
+      const halfW = (type?.defaultWidth ?? 60) / 2
+      const halfD = (type?.defaultDepth ?? 60) / 2
+      const rad = ((item.rotation ?? 0) * Math.PI) / 180
+      boxes.set(item.id, {
+        x: item.x,
+        y: item.y,
+        ex: Math.abs(halfW * Math.cos(rad)) + Math.abs(halfD * Math.sin(rad)),
+        ey: Math.abs(halfW * Math.sin(rad)) + Math.abs(halfD * Math.cos(rad)),
+      })
+    }
+    return boxes
+  }, [items, typeByKey])
+
+  const overlapIds = useMemo(() => {
+    const boxes = [...itemBoxes.entries()]
+    const ids = new Set<string>()
+    for (let i = 0; i < boxes.length; i += 1) {
+      for (let j = i + 1; j < boxes.length; j += 1) {
+        const [aId, a] = boxes[i]
+        const [bId, b] = boxes[j]
+        if (Math.abs(a.x - b.x) < a.ex + b.ex && Math.abs(a.y - b.y) < a.ey + b.ey) {
+          ids.add(aId)
+          ids.add(bId)
+        }
+      }
+    }
+    return ids
+  }, [itemBoxes])
+
+  const overlapSignature = useMemo(() => [...overlapIds].sort().join('|'), [overlapIds])
+
+  useEffect(() => {
+    setOverlapTick(0)
+  }, [overlapSignature])
+
+  useEffect(() => {
+    if (!overlapSignature) return
+    const timer = window.setInterval(() => setOverlapTick((value) => value + 1), 2400)
+    return () => window.clearInterval(timer)
+  }, [overlapSignature])
+
+  const overlapItems = useMemo(
+    () =>
+      items
+        .filter((item) => item.id !== selectedItemId && overlapIds.has(item.id))
+        .sort((a, b) => a.id.localeCompare(b.id)),
+    [items, overlapIds, selectedItemId],
+  )
+  const spotlightId =
+    overlapItems.length > 0 ? overlapItems[overlapTick % overlapItems.length]?.id : null
+
+  // 选中项永远最后渲染（即最上层）；其余重叠项轮流到它下面的一层。
+  const renderedItems = useMemo(() => {
+    const selected = items.find((item) => item.id === selectedItemId)
+    const rest = items.filter((item) => item.id !== selectedItemId)
+    const plain = rest.filter((item) => !overlapIds.has(item.id))
+    const overlapping = rest.filter((item) => overlapIds.has(item.id))
+    const spotlight = overlapping.find((item) => item.id === spotlightId)
+    const others = overlapping.filter((item) => item.id !== spotlightId)
+    return [...plain, ...others, ...(spotlight ? [spotlight] : []), ...(selected ? [selected] : [])]
+  }, [items, overlapIds, selectedItemId, spotlightId])
 
   // 户型一变（撤销、别人改墙），选中的房间可能已经不在了；留着面板会指向幽灵。
   useEffect(() => {
@@ -2374,10 +2443,18 @@ export default function PlanPage({ user, onSignedOut }: Props) {
           {/* 物品层在墙之上：家具要压在墙线上，但顺序反过来就点不到被盖住的墙了。
               选中用几何命中（wallAt/handleAt），不依赖 Konva 的 hit graph。 */}
           <Layer listening={!bend}>
-            {items.map((item) => {
+            {renderedItems.map((item) => {
               const typ = typeByKey.get(item.typeKey)
               const vals = item.kind === 'device' ? liveValuesFor(liveStates, item.id, typ, nowMs) : {}
               const isOn = vals.power === true || vals.on === true
+              const opacity =
+                item.id === selectedItemId
+                  ? 1
+                  : overlapIds.has(item.id)
+                    ? item.id === spotlightId
+                      ? 0.92
+                      : 0.55
+                    : 1
               return (
                 <ItemShape
                   key={item.id}
@@ -2389,6 +2466,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
                   theme={canvasTheme}
                   scale={viewport.scale}
                   summary={summaryOf(item)}
+                  opacity={opacity}
                   onSelect={() => {
                     setSelectedItemId(item.id)
                     setSelectedId(null)
@@ -3275,6 +3353,7 @@ function ItemShape({
   theme,
   scale,
   summary,
+  opacity,
   onSelect,
   onDragEnd,
 }: {
@@ -3286,6 +3365,7 @@ function ItemShape({
   theme: CanvasTheme
   scale: number
   summary: string
+  opacity: number
   onSelect: () => void
   onDragEnd: (e: Konva.KonvaEventObject<Event>) => void
 }) {
@@ -3294,8 +3374,15 @@ function ItemShape({
   // 标签是 Group 的兄弟节点（文字不能跟着物品转，否则 180° 的窗帘会倒过来），
   // 所以拖动时它不会自己走：用同一个 Konva 节点的位置手推一下。
   const labelRef = useRef<Konva.Text | null>(null)
+  const groupRef = useRef<Konva.Group | null>(null)
   // 家具名只在悬停/选中时出现：常显的话，一屋子标签会把房间名和尺寸压得没法读。
   const [hovered, setHovered] = useState(false)
+
+  // 重叠轮换/选中切换时做一次短渐变，避免层级一跳一跳地闪。
+  useEffect(() => {
+    groupRef.current?.to({ opacity, duration: 0.35 })
+    labelRef.current?.to({ opacity, duration: 0.35 })
+  }, [opacity])
   function syncLabel(node: Konva.Node) {
     const p = node.position()
     labelRef.current?.position({ x: p.x - width / 2, y: p.y - 7 / scale })
@@ -3314,6 +3401,7 @@ function ItemShape({
   return (
     <>
       <Group
+        ref={groupRef}
         x={item.x}
         y={item.y}
         offsetX={width / 2}
@@ -3364,6 +3452,7 @@ function ItemShape({
           text={summary ? `${item.name} · ${summary}` : item.name}
           fontSize={11 / scale}
           fill={theme.label}
+          opacity={opacity}
           stroke={theme.labelHalo}
           strokeWidth={1.6 / scale}
           fillAfterStrokeEnabled
