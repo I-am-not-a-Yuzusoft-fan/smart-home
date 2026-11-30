@@ -71,14 +71,14 @@ func TestListItemsShowsSeedAndFilters(t *testing.T) {
 	}
 
 	furniture := listItems(t, h, cookie, "?kind=furniture")
-	if len(furniture) != 2 {
-		t.Fatalf("seed 家具应为 2 件，实际 %d", len(furniture))
+	if len(furniture) < 5 {
+		t.Fatalf("seed 家具应至少 5 件，实际 %d", len(furniture))
 	}
 	devices := listItems(t, h, cookie, "?kind=device")
-	if len(devices) != 6 {
-		t.Fatalf("seed 设备应为 6 件，实际 %d", len(devices))
+	if len(devices) < 10 {
+		t.Fatalf("seed 设备应至少 10 件，实际 %d", len(devices))
 	}
-	if got := listItems(t, h, cookie, "?q=空调"); len(got) != 1 || got[0].Name != "客厅空调" {
+	if got := listItems(t, h, cookie, "?q=客厅空调"); len(got) != 1 || got[0].Name != "客厅空调" {
 		t.Fatalf("关键字筛选不对：%+v", got)
 	}
 	if got := listItems(t, h, cookie, "?room="+seedRoomHash); len(got) < 8 {

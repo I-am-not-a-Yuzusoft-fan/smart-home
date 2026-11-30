@@ -1,5 +1,5 @@
-import { SlidersHorizontal, Sparkles } from 'lucide-react'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent } from 'react'
+import { Loader2, SlidersHorizontal, Sparkles } from 'lucide-react'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent } from 'react'
 import { Circle, Group, Image as KonvaImage, Layer, Line, Path, Rect, Stage, Text } from 'react-konva'
 import type Konva from 'konva'
 import { toast } from 'sonner'
@@ -53,15 +53,20 @@ import {
 } from '../components/ui/alert-dialog.tsx'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/ui/tabs.tsx'
 import AppHeader, { type WorkspaceMode } from '../components/workspace/AppHeader.tsx'
-import CanvasFloatingBar from '../components/workspace/CanvasFloatingBar.tsx'
+import CanvasFloatingBar, { type CanvasViewMode } from '../components/workspace/CanvasFloatingBar.tsx'
 import CommandLogSheet from '../components/workspace/CommandLogSheet.tsx'
 import ImportExportDialog from '../components/workspace/ImportExportDialog.tsx'
 import RoomDeviceList from '../components/workspace/RoomDeviceList.tsx'
 import ShortcutHelpDialog from '../components/workspace/ShortcutHelpDialog.tsx'
+import { resolveRoomTextureSpec, useFloorTextureImages } from '../features/assets/textures.ts'
 import MascotLayer from '../features/mascot/MascotLayer.tsx'
 import ModesPanel from '../features/modes/ModesPanel.tsx'
+import { ItemArtwork2D } from '../features/plan/itemArtwork2d.tsx'
+import { checkItemPlacementCollision, snapFloorItemToWall } from '../features/plan/collision.ts'
 import { useThemeStore } from '../lib/themeStore.ts'
 import { useCanvasTheme, type CanvasTheme } from '../lib/useCanvasTheme.ts'
+
+const Canvas3D = lazy(() => import('../features/scene3d/Canvas3D.tsx'))
 import { tidy, wallAngle, wallLength, withAngle, withEndpoint, withLength } from '../features/plan/edit.ts'
 import {
   arcCircle,
@@ -366,6 +371,9 @@ export default function PlanPage({ user, onSignedOut }: Props) {
   const [filters, setFilters] = useState<ItemFilters>({ room: '', kind: '', q: '' })
   const [showTypes, setShowTypes] = useState(false)
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('control')
+  const [viewMode, setViewMode] = useState<CanvasViewMode>('2d')
+  const [showTextures, setShowTextures] = useState(true)
+  const floorTextures = useFloorTextureImages(showTextures && viewMode === '2d')
   const [leftOpen, setLeftOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1280 : true))
   const [rightOpen, setRightOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1280 : true))
   const [rightTab, setRightTab] = useState<'modes' | 'device'>('modes')
@@ -1654,14 +1662,54 @@ export default function PlanPage({ user, onSignedOut }: Props) {
       }
       return
     }
-    const inferredRoom = inferNamedRoom(x, y)
+    const forcePlace = Boolean((e.evt as MouseEvent | undefined)?.altKey)
+    const typ = typeByKey.get(item.typeKey)
+    let finalX = x
+    let finalY = y
+    let finalRot = item.rotation
+    if (!forcePlace && typ) {
+      const snapped = snapFloorItemToWall(
+        item.typeKey,
+        x,
+        y,
+        typ.defaultDepth,
+        item.rotation,
+        planRef.current.walls,
+      )
+      if (snapped.snapped) {
+        finalX = Math.round(snapped.x)
+        finalY = Math.round(snapped.y)
+        finalRot = snapped.rotation
+        node.position({ x: finalX, y: finalY })
+      }
+      const check = checkItemPlacementCollision(
+        { id: item.id, typeKey: item.typeKey, x: finalX, y: finalY, rotation: finalRot },
+        items,
+        planRef.current.walls,
+        planRef.current.openings,
+        typeByKey,
+      )
+      if (!check.ok) {
+        node.position({ x: item.x, y: item.y })
+        toast.warning(`${check.reason}（按住 Alt 可强制放置）`)
+        return
+      }
+    }
+    const inferredRoom = inferNamedRoom(finalX, finalY)
     setItems((current) =>
       current.map((row) =>
-        row.id === item.id ? { ...row, x, y, ...(inferredRoom ? { roomHash: inferredRoom } : {}) } : row,
+        row.id === item.id
+          ? { ...row, x: finalX, y: finalY, rotation: finalRot, ...(inferredRoom ? { roomHash: inferredRoom } : {}) }
+          : row,
       ),
     )
     try {
-      await updateItemFields(item.id, { x, y, ...(inferredRoom ? { roomHash: inferredRoom } : {}) })
+      await updateItemFields(item.id, {
+        x: finalX,
+        y: finalY,
+        rotation: finalRot,
+        ...(inferredRoom ? { roomHash: inferredRoom } : {}),
+      })
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存物品位置失败')
       void load()
@@ -1713,8 +1761,38 @@ export default function PlanPage({ user, onSignedOut }: Props) {
       return
     }
     try {
-      const inferredRoom = inferNamedRoom(x, y)
-      const created = await createItem({ typeKey, name: typ.name, roomHash: inferredRoom, x, y, rotation: 0 })
+      const forcePlace = e.altKey
+      let finalX = x
+      let finalY = y
+      let finalRot = 0
+      if (!forcePlace) {
+        const snapped = snapFloorItemToWall(typeKey, x, y, typ.defaultDepth, 0, planRef.current.walls)
+        if (snapped.snapped) {
+          finalX = Math.round(snapped.x)
+          finalY = Math.round(snapped.y)
+          finalRot = snapped.rotation
+        }
+        const check = checkItemPlacementCollision(
+          { typeKey, x: finalX, y: finalY, rotation: finalRot },
+          items,
+          planRef.current.walls,
+          planRef.current.openings,
+          typeByKey,
+        )
+        if (!check.ok) {
+          toast.warning(`无法放置：${check.reason}（按住 Alt 可强制放置）`)
+          return
+        }
+      }
+      const inferredRoom = inferNamedRoom(finalX, finalY)
+      const created = await createItem({
+        typeKey,
+        name: typ.name,
+        roomHash: inferredRoom,
+        x: finalX,
+        y: finalY,
+        rotation: finalRot,
+      })
       setItems((current) => [...current, created])
       setSelectedItemId(created.id)
       setSelectedId(null)
@@ -1917,7 +1995,9 @@ export default function PlanPage({ user, onSignedOut }: Props) {
         mode={effectiveMode}
         onModeChange={(next) => {
           setWorkspaceMode(next)
-          if (next === 'control') {
+          if (next === 'edit') {
+            setViewMode('2d')
+          } else {
             setSelectedId(null)
             setSelectedRoomHash(null)
             setArcMode(false)
@@ -2135,15 +2215,17 @@ export default function PlanPage({ user, onSignedOut }: Props) {
             </div>
           </div>
         )}
-        {/* 提示放左上角：仅在编辑模式显示画墙提示，运行模式显示精简操控提示 */}
-        <div
-          className="surface-glass pointer-events-none absolute left-3 top-2.5 rounded-full border px-3 py-1 text-[11px] text-text-muted transition-opacity duration-300"
-          style={{ opacity: hintDimmed ? 0.35 : 0.92 }}
-        >
-          {effectiveMode === 'edit'
-            ? `${arcModifier} 拖出弧 · 拖拽画墙 · Delete 删墙 · 空格平移 · 滚轮缩放 · ? 快捷键`
-            : '点击设备操控 · 空格/中键平移 · 滚轮缩放 · 按 ? 查看快捷键'}
-        </div>
+        {/* 提示放左上角：仅在 2D 视图显示，避免与 3D 顶部视角控制浮条重叠 */}
+        {viewMode === '2d' ? (
+          <div
+            className="surface-glass pointer-events-none absolute left-3 top-2.5 rounded-full border px-3 py-1 text-[11px] text-text-muted transition-opacity duration-300"
+            style={{ opacity: hintDimmed ? 0.35 : 0.92 }}
+          >
+            {effectiveMode === 'edit'
+              ? `${arcModifier} 拖出弧 · 拖拽画墙 · Delete 删墙 · 空格平移 · 滚轮缩放 · ? 快捷键`
+              : '点击设备操控 · 空格/中键平移 · 滚轮缩放 · 按 ? 查看快捷键'}
+          </div>
+        ) : null}
         {effectiveMode === 'edit' && showUnderlay ? (
           <UnderlayPanel
             underlay={plan.underlay}
@@ -2162,6 +2244,34 @@ export default function PlanPage({ user, onSignedOut }: Props) {
             onSample={(sample) => void loadSample(sample)}
           />
         ) : null}
+        {viewMode === '3d' ? (
+          <Suspense
+            fallback={
+              <div className="flex h-full w-full items-center justify-center gap-2 text-xs text-text-muted">
+                <Loader2 className="h-4 w-4 animate-spin text-accent" />
+                <span>正在加载 3D 立体场景与开源模型…</span>
+              </div>
+            }
+          >
+            <Canvas3D
+              plan={plan}
+              items={items}
+              types={types}
+              selectedItemId={selectedItemId}
+              nowMs={nowMs}
+              onSelectItem={(id) => {
+                setSelectedItemId(id)
+                setSelectedId(null)
+                setSelectedRoomHash(null)
+                if (id) {
+                  setRightOpen(true)
+                  setRightTab('device')
+                }
+              }}
+              onFallbackTo2D={() => setViewMode('2d')}
+            />
+          </Suspense>
+        ) : (
         <Stage
           ref={stageRef}
           width={size.width}
@@ -2189,16 +2299,21 @@ export default function PlanPage({ user, onSignedOut }: Props) {
         >
           <Layer>{gridLines}</Layer>
 
-          {/* 房间画在墙下面：半透明填充，墙压在上面边界才清楚 */}
+          {/* 房间画在墙下面：支持 CC0 无缝贴图或简洁蓝图填充，墙压在上面边界才清楚 */}
           <Layer listening={false}>
-            {plan.rooms.map((room) => (
-              <RoomShape
-                key={room.hash}
-                room={room}
-                selected={room.hash === selectedRoomHash}
-                theme={canvasTheme}
-              />
-            ))}
+            {plan.rooms.map((room) => {
+              const texSpec = resolveRoomTextureSpec(room.kind)
+              return (
+                <RoomShape
+                  key={room.hash}
+                  room={room}
+                  selected={room.hash === selectedRoomHash}
+                  theme={canvasTheme}
+                  textureImage={showTextures ? floorTextures[texSpec.key] : undefined}
+                  textureScale={texSpec.patternScale2D}
+                />
+              )
+            })}
           </Layer>
 
           {/* 房间填充在底图下面、底图在墙下面：底图不压色，墙压在最上面才看得清边界 */}
@@ -2445,6 +2560,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
                   selected={item.id === selectedItemId}
                   draggable={effectiveMode === 'edit'}
                   isOn={isOn}
+                  liveValues={vals}
                   theme={canvasTheme}
                   scale={viewport.scale}
                   summary={summaryOf(item)}
@@ -2495,8 +2611,9 @@ export default function PlanPage({ user, onSignedOut }: Props) {
             )}
           </Layer>
         </Stage>
+        )}
 
-        {!loading && (arcMode || arcKeyHeld || bend) && (
+        {!loading && viewMode === '2d' && (arcMode || arcKeyHeld || bend) && (
           <div
             className="pointer-events-none absolute left-1/2 top-24 -translate-x-1/2 rounded px-3 py-1.5 text-xs"
             style={{ color: '#1f4fa8', background: 'rgba(255,255,255,0.92)', border: '1px solid #cfd8ea', borderRadius: 8 }}
@@ -2526,6 +2643,8 @@ export default function PlanPage({ user, onSignedOut }: Props) {
 
         <CanvasFloatingBar
           mode={effectiveMode}
+          viewMode={viewMode}
+          showTextures={showTextures}
           scale={viewport.scale}
           gridSnap={gridSnap}
           gridCm={GRID_CM}
@@ -2535,6 +2654,17 @@ export default function PlanPage({ user, onSignedOut }: Props) {
           canUndo={history.past.length > 0}
           canRedo={history.future.length > 0}
           saving={saving}
+          onViewModeChange={(next) => {
+            if (next === '3d' && effectiveMode === 'edit') {
+              setWorkspaceMode('control')
+              setSelectedId(null)
+              setSelectedRoomHash(null)
+              setArcMode(false)
+              setShowUnderlay(false)
+            }
+            setViewMode(next)
+          }}
+          onToggleTextures={() => setShowTextures((v) => !v)}
           onZoomIn={() => zoomBy(1.2)}
           onZoomOut={() => zoomBy(1 / 1.2)}
           onFit={fitToContent}
@@ -2813,20 +2943,34 @@ function RoomShape({
   room,
   selected,
   theme,
+  textureImage,
+  textureScale = 0.34,
 }: {
   room: Room
   selected: boolean
   theme: CanvasTheme
+  textureImage?: HTMLImageElement
+  textureScale?: number
 }) {
   const points = room.ring.flatMap((p) => [p.x, p.y])
   return (
-    <Line
-      points={points}
-      closed
-      fill={selected ? theme.roomFillSelected : theme.roomFill}
-      stroke={selected ? theme.roomStrokeSelected : theme.roomStroke}
-      strokeWidth={selected ? 2 : 1}
-    />
+    <>
+      <Line
+        points={points}
+        closed
+        fill={textureImage ? undefined : selected ? theme.roomFillSelected : theme.roomFill}
+        fillPatternImage={textureImage}
+        fillPatternScaleX={textureScale}
+        fillPatternScaleY={textureScale}
+        fillPatternRepeat="repeat"
+        opacity={textureImage ? (selected ? 0.92 : 0.78) : 1}
+        stroke={selected ? theme.roomStrokeSelected : theme.roomStroke}
+        strokeWidth={selected ? 2 : 1}
+      />
+      {textureImage && selected ? (
+        <Line points={points} closed fill={theme.roomFillSelected} opacity={0.35} listening={false} />
+      ) : null}
+    </>
   )
 }
 
@@ -3399,6 +3543,7 @@ function ItemShape({
   selected,
   draggable,
   isOn,
+  liveValues,
   theme,
   scale,
   summary,
@@ -3411,6 +3556,7 @@ function ItemShape({
   selected: boolean
   draggable: boolean
   isOn: boolean
+  liveValues: Record<string, unknown>
   theme: CanvasTheme
   scale: number
   summary: string
@@ -3435,17 +3581,6 @@ function ItemShape({
     const p = node.position()
     labelRef.current?.position({ x: p.x - width / 2, y: p.y - 7 / scale })
   }
-  const fill =
-    item.kind === 'device'
-      ? isOn
-        ? theme.deviceOnGlow
-        : theme.deviceFill
-      : theme.furnitureFill
-  const stroke = selected
-    ? theme.selection
-    : isOn
-      ? theme.deviceOn
-      : theme.deviceOff
   return (
     <>
       <Group
@@ -3478,16 +3613,16 @@ function ItemShape({
           syncLabel(e.target)
         }}
       >
-        <Rect
+        <ItemArtwork2D
+          typeKey={item.typeKey}
+          kind={item.kind}
           width={width}
-          height={depth}
-          fill={fill}
-          stroke={stroke}
-          strokeWidth={(selected || isOn ? 2 : 1) / scale}
-          shadowColor={isOn ? theme.deviceOn : undefined}
-          shadowBlur={isOn ? 10 / scale : 0}
-          shadowOpacity={isOn ? 0.55 : 0}
-          cornerRadius={4 / scale}
+          depth={depth}
+          isOn={isOn}
+          liveValues={liveValues}
+          selected={selected}
+          hovered={hovered}
+          theme={theme}
         />
       </Group>
       {selected || hovered || (summary && scale >= 0.35) ? (
