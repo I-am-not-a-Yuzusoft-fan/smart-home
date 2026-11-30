@@ -1,7 +1,10 @@
 import {
+  Box,
   Download,
   Grid3X3,
   Image,
+  Layers,
+  Map as MapIcon,
   Maximize2,
   Minus,
   Plus,
@@ -15,8 +18,12 @@ import { Button } from '../ui/button.tsx'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip.tsx'
 import type { WorkspaceMode } from './AppHeader.tsx'
 
+export type CanvasViewMode = '2d' | '3d'
+
 type Props = {
   mode: WorkspaceMode
+  viewMode: CanvasViewMode
+  showTextures: boolean
   scale: number
   gridSnap: boolean
   gridCm: number
@@ -26,6 +33,8 @@ type Props = {
   canUndo: boolean
   canRedo: boolean
   saving: boolean
+  onViewModeChange: (next: CanvasViewMode) => void
+  onToggleTextures: () => void
   onZoomIn: () => void
   onZoomOut: () => void
   onFit: () => void
@@ -40,11 +49,13 @@ type Props = {
 
 /**
  * 画布底部悬浮胶囊控制条：
- * 通用：缩放 / 全览 / 网格 / 尺寸标注 / 导出 PNG
+ * 通用：2D/3D 切换 / 写实贴图 / 缩放 / 全览 / 网格 / 尺寸标注 / 导出 PNG
  * 编辑模式附加：画弧 / 底图定标 / 撤销 / 重做
  */
 export default function CanvasFloatingBar({
   mode,
+  viewMode,
+  showTextures,
   scale,
   gridSnap,
   gridCm,
@@ -54,6 +65,8 @@ export default function CanvasFloatingBar({
   canUndo,
   canRedo,
   saving,
+  onViewModeChange,
+  onToggleTextures,
   onZoomIn,
   onZoomOut,
   onFit,
@@ -70,10 +83,55 @@ export default function CanvasFloatingBar({
       initial={{ opacity: 0, y: 10 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.18, ease: 'easeOut' }}
-      className="surface-glass pointer-events-auto absolute bottom-4 left-1/2 z-10 flex -translate-x-1/2 items-center gap-1 rounded-full border px-2 py-1.5 shadow-[var(--shadow-md)]"
+      className="surface-glass pointer-events-auto absolute bottom-4 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1 rounded-full border px-2 py-1.5 shadow-[var(--shadow-md)]"
       onMouseDown={(e) => e.stopPropagation()}
     >
-      {mode === 'edit' ? (
+      {/* 2D / 3D 同源视图切换 */}
+      <div className="flex items-center rounded-full bg-bg-subtle p-0.5">
+        <button
+          type="button"
+          onClick={() => onViewModeChange('2d')}
+          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+            viewMode === '2d' ? 'bg-accent text-white shadow-xs' : 'text-text-secondary hover:text-text-primary'
+          }`}
+        >
+          <MapIcon className="h-3 w-3" />
+          <span>2D</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onViewModeChange('3d')}
+          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+            viewMode === '3d' ? 'bg-accent text-white shadow-xs' : 'text-text-secondary hover:text-text-primary'
+          }`}
+        >
+          <Box className="h-3 w-3" />
+          <span>3D</span>
+        </button>
+      </div>
+
+      {viewMode === '2d' ? (
+        <>
+          <div className="mx-0.5 h-4 w-px bg-border-default" />
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant={showTextures ? 'soft' : 'ghost'}
+                size="xs"
+                onClick={onToggleTextures}
+                className="rounded-full"
+              >
+                <Layers className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">{showTextures ? '写实贴图' : '简洁蓝图'}</span>
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>切换 2D 地板写实贴图与简洁蓝图模式</TooltipContent>
+          </Tooltip>
+          <div className="mx-0.5 h-4 w-px bg-border-default" />
+        </>
+      ) : null}
+
+      {viewMode === '2d' && mode === 'edit' ? (
         <>
           <Tooltip>
             <TooltipTrigger asChild>
@@ -144,106 +202,110 @@ export default function CanvasFloatingBar({
         </>
       ) : null}
 
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <Button
-            variant={gridSnap ? 'soft' : 'ghost'}
-            size="icon"
-            className="h-7 w-7 rounded-full"
-            onClick={onToggleGrid}
-            aria-label="切换网格吸附"
-          >
-            <Grid3X3 className="h-3.5 w-3.5" />
-          </Button>
-        </TooltipTrigger>
-        <TooltipContent>网格吸附 {gridCm}cm（{gridSnap ? '已开' : '已关'}）</TooltipContent>
-      </Tooltip>
+      {viewMode === '2d' ? (
+        <>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant={gridSnap ? 'soft' : 'ghost'}
+                size="icon"
+                className="h-7 w-7 rounded-full"
+                onClick={onToggleGrid}
+                aria-label="切换网格吸附"
+              >
+                <Grid3X3 className="h-3.5 w-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>网格吸附 {gridCm}cm（{gridSnap ? '已开' : '已关'}）</TooltipContent>
+          </Tooltip>
 
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <Button
-            variant={showDims ? 'soft' : 'ghost'}
-            size="icon"
-            className="h-7 w-7 rounded-full"
-            onClick={onToggleDims}
-            aria-label="切换尺寸标注"
-          >
-            <Ruler className="h-3.5 w-3.5" />
-          </Button>
-        </TooltipTrigger>
-        <TooltipContent>建筑尺寸标注（{showDims ? '显示' : '隐藏'}）</TooltipContent>
-      </Tooltip>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant={showDims ? 'soft' : 'ghost'}
+                size="icon"
+                className="h-7 w-7 rounded-full"
+                onClick={onToggleDims}
+                aria-label="切换尺寸标注"
+              >
+                <Ruler className="h-3.5 w-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>建筑尺寸标注（{showDims ? '显示' : '隐藏'}）</TooltipContent>
+          </Tooltip>
 
-      <div className="mx-0.5 h-4 w-px bg-border-default" />
+          <div className="mx-0.5 h-4 w-px bg-border-default" />
 
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7 rounded-full"
-            onClick={onZoomOut}
-            aria-label="缩小画布"
-          >
-            <Minus className="h-3.5 w-3.5" />
-          </Button>
-        </TooltipTrigger>
-        <TooltipContent>缩小画布</TooltipContent>
-      </Tooltip>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-7 w-7 rounded-full"
+                onClick={onZoomOut}
+                aria-label="缩小画布"
+              >
+                <Minus className="h-3.5 w-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>缩小画布</TooltipContent>
+          </Tooltip>
 
-      <button
-        type="button"
-        onClick={onFit}
-        className="min-w-[44px] cursor-pointer rounded-full px-1.5 py-0.5 text-center font-mono text-[11px] font-medium text-text-secondary hover:bg-bg-subtle hover:text-text-primary"
-        title="点击回到全览"
-      >
-        {Math.round(scale * 100)}%
-      </button>
-
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7 rounded-full"
-            onClick={onZoomIn}
-            aria-label="放大画布"
-          >
-            <Plus className="h-3.5 w-3.5" />
-          </Button>
-        </TooltipTrigger>
-        <TooltipContent>放大画布</TooltipContent>
-      </Tooltip>
-
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7 rounded-full"
+          <button
+            type="button"
             onClick={onFit}
-            aria-label="适配全览"
+            className="min-w-[44px] cursor-pointer rounded-full px-1.5 py-0.5 text-center font-mono text-[11px] font-medium text-text-secondary hover:bg-bg-subtle hover:text-text-primary"
+            title="点击回到全览"
           >
-            <Maximize2 className="h-3.5 w-3.5" />
-          </Button>
-        </TooltipTrigger>
-        <TooltipContent>回到全览</TooltipContent>
-      </Tooltip>
+            {Math.round(scale * 100)}%
+          </button>
 
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-7 w-7 rounded-full"
-            onClick={onExportPng}
-            aria-label="导出 PNG"
-          >
-            <Download className="h-3.5 w-3.5" />
-          </Button>
-        </TooltipTrigger>
-        <TooltipContent>导出平面图 PNG</TooltipContent>
-      </Tooltip>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-7 w-7 rounded-full"
+                onClick={onZoomIn}
+                aria-label="放大画布"
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>放大画布</TooltipContent>
+          </Tooltip>
+
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-7 w-7 rounded-full"
+                onClick={onFit}
+                aria-label="适配全览"
+              >
+                <Maximize2 className="h-3.5 w-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>回到全览</TooltipContent>
+          </Tooltip>
+
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-7 w-7 rounded-full"
+                onClick={onExportPng}
+                aria-label="导出 PNG"
+              >
+                <Download className="h-3.5 w-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>导出平面图 PNG</TooltipContent>
+          </Tooltip>
+        </>
+      ) : null}
     </motion.div>
   )
 }
