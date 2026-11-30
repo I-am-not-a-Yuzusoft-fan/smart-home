@@ -6,6 +6,14 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
+# 若存在本地 .env（已被 .gitignore 忽略），自动加载 LLM_API_KEY 等本地开发配置
+if [ -f "$ROOT/.env" ]; then
+  set -a
+  # shellcheck disable=SC1091
+  source "$ROOT/.env"
+  set +a
+fi
+
 API_PORT="${API_PORT:-8081}"
 WEB_PORT="${WEB_PORT:-5173}"
 

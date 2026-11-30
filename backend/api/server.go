@@ -13,6 +13,7 @@ import (
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/api/gen"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/control"
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/policy"
 )
 
 // SessionCookieName 是会话 Cookie 的名字，与契约里的 securityScheme 一致。
@@ -47,20 +48,34 @@ type Server struct {
 	plan      PlanStore
 	itemTypes ItemTypeStore
 	items     ItemStore
-	commands CommandHandler
-	modes    *control.ModeRunner
-	simEnv   *control.SimEnvStore
-	ws       *Hub
-	sensors   *control.SensorReporter
-	session   *SessionCodec
-	secure    bool
-	log       *slog.Logger
-	version   string
+	commands       CommandHandler
+	modes          *control.ModeRunner
+	simEnv         *control.SimEnvStore
+	butler         ButlerStore
+	llm            *policy.LLMClient
+	butlerSessions *butlerSessionStore
+	ws             *Hub
+	sensors        *control.SensorReporter
+	session        *SessionCodec
+	secure         bool
+	log            *slog.Logger
+	version        string
 }
 
 // New 构造接口层。secure 为 true 时 Cookie 带 Secure（生产用）。
 func New(accounts AccountStore, plan PlanStore, itemTypes ItemTypeStore, items ItemStore, commands CommandHandler, session *SessionCodec, secure bool, version string, log *slog.Logger) *Server {
-	return &Server{accounts: accounts, plan: plan, itemTypes: itemTypes, items: items, commands: commands, session: session, secure: secure, version: version, log: log}
+	return &Server{
+		accounts:       accounts,
+		plan:           plan,
+		itemTypes:      itemTypes,
+		items:          items,
+		commands:       commands,
+		butlerSessions: newButlerSessionStore(),
+		session:        session,
+		secure:         secure,
+		version:        version,
+		log:            log,
+	}
 }
 
 func (s *Server) SetHub(hub *Hub) {
@@ -77,6 +92,11 @@ func (s *Server) SetModeRunner(runner *control.ModeRunner) {
 
 func (s *Server) SetSimEnv(env *control.SimEnvStore) {
 	s.simEnv = env
+}
+
+func (s *Server) SetButler(store ButlerStore, llm *policy.LLMClient) {
+	s.butler = store
+	s.llm = llm
 }
 
 // dummyHash 是固定口令 "dummy-password" 的 bcrypt 结果，只用来抹平时间差。

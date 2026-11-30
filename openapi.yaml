@@ -1058,6 +1058,82 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /api/butler/probe:
+    post:
+      operationId: probeButler
+      summary: 非破坏性检测外部 LLM（DeepSeek / OpenAI 兼容）连通性
+      description: 仅发送极小探针请求，不修改配置、不外发户型或设备数据。
+      responses:
+        "200":
+          description: 探针结果（含 ok/configured/milliseconds/model/detail）
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+
+  /api/butler/parse:
+    post:
+      operationId: parseButler
+      summary: 解析单句自然语言指令（E3）
+      description: 外发外部 LLM 仅限单句文本；超时或未配置时自动降级本地关键词解析，并在策略层完成白名单、指代消解、歧义反问与高危三类判定。
+      responses:
+        "200":
+          description: 解析与校验结果（confirm / clarify / rejected / unparseable）
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+
+  /api/butler/execute:
+    post:
+      operationId: executeButler
+      summary: 下发用户确认后的智能管家指令（经统一控制层 CommandHandler 执行）
+      responses:
+        "200":
+          description: 逐条执行结果（ok / partial / rejected）
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+
+  /api/butler/suggestions:
+    get:
+      operationId: listButlerSuggestions
+      summary: 获取基于真实操作日志挖掘的可解释习惯建议（E4）
+      responses:
+        "200":
+          description: 习惯挖掘报告（<20 条返回 insufficientData=true，解释由确定性模板生成）
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+
+  /api/butler/suggestions/dismiss:
+    post:
+      operationId: dismissButlerSuggestionByBody
+      summary: 持久化忽略指定习惯建议（请求体传 key）
+      responses:
+        "204":
+          description: 已记录忽略
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+
+  /api/butler/suggestions/{key}/dismiss:
+    post:
+      operationId: dismissButlerSuggestion
+      summary: 持久化忽略指定习惯建议（路径传 key）
+      parameters:
+        - name: key
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: 已记录忽略
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+
 components:
   securitySchemes:
     cookieAuth:

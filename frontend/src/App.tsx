@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { Toaster } from 'sonner'
 import { ApiError, getMe, type SessionUser } from './api/client.ts'
 import { TooltipProvider } from './components/ui/tooltip.tsx'
+import { applyThemeToDocument, useThemeStore } from './lib/themeStore.ts'
 import LoginPage from './pages/LoginPage.tsx'
 import PlanPage from './pages/PlanPage.tsx'
 import WallPage from './pages/WallPage.tsx'
@@ -18,6 +19,12 @@ export default function App() {
   const [phase, setPhase] = useState<Phase>('booting')
   const [user, setUser] = useState<SessionUser | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+
+  useEffect(() => {
+    const state = useThemeStore.getState()
+    applyThemeToDocument(state.theme, state.overrides)
+    void state.hydrateWallpaper()
+  }, [])
 
   useEffect(() => {
     if (isWallRoute) return

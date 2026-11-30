@@ -896,6 +896,24 @@ func (e ListItemsParamsKind) Valid() bool {
 	}
 }
 
+// Defines values for GetApiItemsExportParamsFormat.
+const (
+	Csv  GetApiItemsExportParamsFormat = "csv"
+	Json GetApiItemsExportParamsFormat = "json"
+)
+
+// Valid indicates whether the value is a known member of the GetApiItemsExportParamsFormat enum.
+func (e GetApiItemsExportParamsFormat) Valid() bool {
+	switch e {
+	case Csv:
+		return true
+	case Json:
+		return true
+	default:
+		return false
+	}
+}
+
 // Capability 能力项是类型级定义，不是实例值。值域校验读这里，不写数据库 CHECK。
 type Capability struct {
 	// Default 默认值；JSON 标量（boolean/number/string），类型必须与 type 一致，枚举必须命中 options
@@ -1604,10 +1622,24 @@ type ListItemsParams struct {
 // ListItemsParamsKind defines parameters for ListItems.
 type ListItemsParamsKind string
 
+// GetApiItemsExportParams defines parameters for GetApiItemsExport.
+type GetApiItemsExportParams struct {
+	Format *GetApiItemsExportParamsFormat `form:"format,omitempty" json:"format,omitempty"`
+}
+
+// GetApiItemsExportParamsFormat defines parameters for GetApiItemsExport.
+type GetApiItemsExportParamsFormat string
+
 // ListItemHistoryParams defines parameters for ListItemHistory.
 type ListItemHistoryParams struct {
-	Key   *string `form:"key,omitempty" json:"key,omitempty"`
-	Limit *int    `form:"limit,omitempty" json:"limit,omitempty"`
+	Key *string `form:"key,omitempty" json:"key,omitempty"`
+
+	// From 起始时间（RFC3339）
+	From *time.Time `form:"from,omitempty" json:"from,omitempty"`
+
+	// To 截止时间（RFC3339）
+	To    *time.Time `form:"to,omitempty" json:"to,omitempty"`
+	Limit *int       `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
 // AdvanceSimulationJSONBody defines parameters for AdvanceSimulation.
@@ -1680,6 +1712,24 @@ type ServerInterface interface {
 	// Me 取当前会话的用户
 	// (GET /api/auth/me)
 	Me(w http.ResponseWriter, r *http.Request)
+	// ExecuteButler 下发用户确认后的智能管家指令（经统一控制层 CommandHandler 执行）
+	// (POST /api/butler/execute)
+	ExecuteButler(w http.ResponseWriter, r *http.Request)
+	// ParseButler 解析单句自然语言指令（E3）
+	// (POST /api/butler/parse)
+	ParseButler(w http.ResponseWriter, r *http.Request)
+	// ProbeButler 非破坏性检测外部 LLM（DeepSeek / OpenAI 兼容）连通性
+	// (POST /api/butler/probe)
+	ProbeButler(w http.ResponseWriter, r *http.Request)
+	// ListButlerSuggestions 获取基于真实操作日志挖掘的可解释习惯建议（E4）
+	// (GET /api/butler/suggestions)
+	ListButlerSuggestions(w http.ResponseWriter, r *http.Request)
+	// DismissButlerSuggestionByBody 持久化忽略指定习惯建议（请求体传 key）
+	// (POST /api/butler/suggestions/dismiss)
+	DismissButlerSuggestionByBody(w http.ResponseWriter, r *http.Request)
+	// DismissButlerSuggestion 持久化忽略指定习惯建议（路径传 key）
+	// (POST /api/butler/suggestions/{key}/dismiss)
+	DismissButlerSuggestion(w http.ResponseWriter, r *http.Request, key string)
 	// ListCommandLogs 按时间倒序列出最近操作记录
 	// (GET /api/command-logs)
 	ListCommandLogs(w http.ResponseWriter, r *http.Request, params ListCommandLogsParams)
@@ -1704,6 +1754,12 @@ type ServerInterface interface {
 	// CreateItem 新建物品（家具或设备）
 	// (POST /api/items)
 	CreateItem(w http.ResponseWriter, r *http.Request)
+	// GetApiItemsExport 批量导出物品清单（JSON 或 UTF-8 BOM CSV，仅管理员）
+	// (GET /api/items/export)
+	GetApiItemsExport(w http.ResponseWriter, r *http.Request, params GetApiItemsExportParams)
+	// PostApiItemsImport 批量导入物品清单（JSON 或 CSV，支持 skip/overwrite，仅管理员）
+	// (POST /api/items/import)
+	PostApiItemsImport(w http.ResponseWriter, r *http.Request)
 	// DeleteItem 删除物品
 	// (DELETE /api/items/{id})
 	DeleteItem(w http.ResponseWriter, r *http.Request, id openapi_types.UUID)
@@ -1773,6 +1829,12 @@ type ServerInterface interface {
 	// CancelRun 取消正在运行的场景执行
 	// (POST /api/runs/{id}/cancel)
 	CancelRun(w http.ResponseWriter, r *http.Request, id openapi_types.UUID)
+	// GetApiSimConfig 读取模拟器运行时延迟与失败率配置
+	// (GET /api/sim/config)
+	GetApiSimConfig(w http.ResponseWriter, r *http.Request)
+	// PutApiSimConfig 动态更新模拟器延迟与失败率（仅管理员）
+	// (PUT /api/sim/config)
+	PutApiSimConfig(w http.ResponseWriter, r *http.Request)
 	// GetSimEnv 获取当前仿真季节与室外环境设定
 	// (GET /api/sim/env)
 	GetSimEnv(w http.ResponseWriter, r *http.Request)
@@ -1782,6 +1844,9 @@ type ServerInterface interface {
 	// AdvanceSimulation 推进模拟器指定分钟数
 	// (POST /api/sim/tick)
 	AdvanceSimulation(w http.ResponseWriter, r *http.Request)
+	// GetApiWallSnapshot 免登录只读挂墙屏聚合快照（FR-4.7）
+	// (GET /api/wall/snapshot)
+	GetApiWallSnapshot(w http.ResponseWriter, r *http.Request)
 	// CreateWall 画一面墙
 	// (POST /api/walls)
 	CreateWall(w http.ResponseWriter, r *http.Request)
@@ -1812,6 +1877,42 @@ func (_ Unimplemented) Logout(w http.ResponseWriter, r *http.Request) {
 // Me 取当前会话的用户
 // (GET /api/auth/me)
 func (_ Unimplemented) Me(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// ExecuteButler 下发用户确认后的智能管家指令（经统一控制层 CommandHandler 执行）
+// (POST /api/butler/execute)
+func (_ Unimplemented) ExecuteButler(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// ParseButler 解析单句自然语言指令（E3）
+// (POST /api/butler/parse)
+func (_ Unimplemented) ParseButler(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// ProbeButler 非破坏性检测外部 LLM（DeepSeek / OpenAI 兼容）连通性
+// (POST /api/butler/probe)
+func (_ Unimplemented) ProbeButler(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// ListButlerSuggestions 获取基于真实操作日志挖掘的可解释习惯建议（E4）
+// (GET /api/butler/suggestions)
+func (_ Unimplemented) ListButlerSuggestions(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// DismissButlerSuggestionByBody 持久化忽略指定习惯建议（请求体传 key）
+// (POST /api/butler/suggestions/dismiss)
+func (_ Unimplemented) DismissButlerSuggestionByBody(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// DismissButlerSuggestion 持久化忽略指定习惯建议（路径传 key）
+// (POST /api/butler/suggestions/{key}/dismiss)
+func (_ Unimplemented) DismissButlerSuggestion(w http.ResponseWriter, r *http.Request, key string) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -1860,6 +1961,18 @@ func (_ Unimplemented) ListItems(w http.ResponseWriter, r *http.Request, params 
 // CreateItem 新建物品（家具或设备）
 // (POST /api/items)
 func (_ Unimplemented) CreateItem(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// GetApiItemsExport 批量导出物品清单（JSON 或 UTF-8 BOM CSV，仅管理员）
+// (GET /api/items/export)
+func (_ Unimplemented) GetApiItemsExport(w http.ResponseWriter, r *http.Request, params GetApiItemsExportParams) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// PostApiItemsImport 批量导入物品清单（JSON 或 CSV，支持 skip/overwrite，仅管理员）
+// (POST /api/items/import)
+func (_ Unimplemented) PostApiItemsImport(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -2001,6 +2114,18 @@ func (_ Unimplemented) CancelRun(w http.ResponseWriter, r *http.Request, id open
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
+// GetApiSimConfig 读取模拟器运行时延迟与失败率配置
+// (GET /api/sim/config)
+func (_ Unimplemented) GetApiSimConfig(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// PutApiSimConfig 动态更新模拟器延迟与失败率（仅管理员）
+// (PUT /api/sim/config)
+func (_ Unimplemented) PutApiSimConfig(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
 // GetSimEnv 获取当前仿真季节与室外环境设定
 // (GET /api/sim/env)
 func (_ Unimplemented) GetSimEnv(w http.ResponseWriter, r *http.Request) {
@@ -2016,6 +2141,12 @@ func (_ Unimplemented) UpdateSimEnv(w http.ResponseWriter, r *http.Request) {
 // AdvanceSimulation 推进模拟器指定分钟数
 // (POST /api/sim/tick)
 func (_ Unimplemented) AdvanceSimulation(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// GetApiWallSnapshot 免登录只读挂墙屏聚合快照（FR-4.7）
+// (GET /api/wall/snapshot)
+func (_ Unimplemented) GetApiWallSnapshot(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -2079,6 +2210,102 @@ func (siw *ServerInterfaceWrapper) Me(w http.ResponseWriter, r *http.Request) {
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.Me(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ExecuteButler operation middleware
+func (siw *ServerInterfaceWrapper) ExecuteButler(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ExecuteButler(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ParseButler operation middleware
+func (siw *ServerInterfaceWrapper) ParseButler(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ParseButler(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ProbeButler operation middleware
+func (siw *ServerInterfaceWrapper) ProbeButler(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ProbeButler(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ListButlerSuggestions operation middleware
+func (siw *ServerInterfaceWrapper) ListButlerSuggestions(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ListButlerSuggestions(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// DismissButlerSuggestionByBody operation middleware
+func (siw *ServerInterfaceWrapper) DismissButlerSuggestionByBody(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.DismissButlerSuggestionByBody(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// DismissButlerSuggestion operation middleware
+func (siw *ServerInterfaceWrapper) DismissButlerSuggestion(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "key" -------------
+	var key string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "key", chi.URLParam(r, "key"), &key, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "key", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.DismissButlerSuggestion(w, r, key)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -2288,6 +2515,53 @@ func (siw *ServerInterfaceWrapper) CreateItem(w http.ResponseWriter, r *http.Req
 	handler.ServeHTTP(w, r)
 }
 
+// GetApiItemsExport operation middleware
+func (siw *ServerInterfaceWrapper) GetApiItemsExport(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetApiItemsExportParams
+
+	// ------------- Optional query parameter "format" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "format", r.URL.Query(), &params.Format, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "format"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "format", Err: err})
+		}
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetApiItemsExport(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PostApiItemsImport operation middleware
+func (siw *ServerInterfaceWrapper) PostApiItemsImport(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PostApiItemsImport(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // DeleteItem operation middleware
 func (siw *ServerInterfaceWrapper) DeleteItem(w http.ResponseWriter, r *http.Request) {
 
@@ -2393,6 +2667,32 @@ func (siw *ServerInterfaceWrapper) ListItemHistory(w http.ResponseWriter, r *htt
 			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "key"})
 		} else {
 			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "key", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "from" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "from", r.URL.Query(), &params.From, runtime.BindQueryParameterOptions{Type: "string", Format: "date-time"})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "from"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "from", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "to" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "to", r.URL.Query(), &params.To, runtime.BindQueryParameterOptions{Type: "string", Format: "date-time"})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "to"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "to", Err: err})
 		}
 		return
 	}
@@ -2819,6 +3119,34 @@ func (siw *ServerInterfaceWrapper) CancelRun(w http.ResponseWriter, r *http.Requ
 	handler.ServeHTTP(w, r)
 }
 
+// GetApiSimConfig operation middleware
+func (siw *ServerInterfaceWrapper) GetApiSimConfig(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetApiSimConfig(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// PutApiSimConfig operation middleware
+func (siw *ServerInterfaceWrapper) PutApiSimConfig(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.PutApiSimConfig(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // GetSimEnv operation middleware
 func (siw *ServerInterfaceWrapper) GetSimEnv(w http.ResponseWriter, r *http.Request) {
 
@@ -2852,6 +3180,20 @@ func (siw *ServerInterfaceWrapper) AdvanceSimulation(w http.ResponseWriter, r *h
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.AdvanceSimulation(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetApiWallSnapshot operation middleware
+func (siw *ServerInterfaceWrapper) GetApiWallSnapshot(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetApiWallSnapshot(w, r)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -3104,6 +3446,21 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 		r.Patch(options.BaseURL+"/api/item-types/{key}", wrapper.UpdateItemType)
 	})
 	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/api/items/export", wrapper.GetApiItemsExport)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/api/items/import", wrapper.PostApiItemsImport)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/api/sim/config", wrapper.GetApiSimConfig)
+	})
+	r.Group(func(r chi.Router) {
+		r.Put(options.BaseURL+"/api/sim/config", wrapper.PutApiSimConfig)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/api/wall/snapshot", wrapper.GetApiWallSnapshot)
+	})
+	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/api/items", wrapper.ListItems)
 	})
 	r.Group(func(r chi.Router) {
@@ -3159,6 +3516,24 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 	})
 	r.Group(func(r chi.Router) {
 		r.Post(options.BaseURL+"/api/runs/{id}/cancel", wrapper.CancelRun)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/api/butler/probe", wrapper.ProbeButler)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/api/butler/parse", wrapper.ParseButler)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/api/butler/execute", wrapper.ExecuteButler)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/api/butler/suggestions", wrapper.ListButlerSuggestions)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/api/butler/suggestions/dismiss", wrapper.DismissButlerSuggestionByBody)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/api/butler/suggestions/{key}/dismiss", wrapper.DismissButlerSuggestion)
 	})
 
 	return r

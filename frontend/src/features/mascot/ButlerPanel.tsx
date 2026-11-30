@@ -1,0 +1,664 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  AlertTriangle,
+  Bot,
+  Check,
+  FolderUp,
+  Lightbulb,
+  Loader2,
+  MessageSquare,
+  PlugZap,
+  RotateCcw,
+  Send,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react'
+import { toast } from 'sonner'
+import {
+  dismissButlerSuggestion,
+  executeButler,
+  listButlerSuggestions,
+  parseButler,
+  probeButler,
+  type ButlerHabitReport,
+  type ButlerHabitSuggestion,
+  type ButlerParseResult,
+  type ButlerProbeResult,
+} from '../../api/client.ts'
+import type { MascotEvent } from './director.ts'
+import type { LoadedSakuraPack } from './sakuraImport.ts'
+
+const CHAT_STORAGE_KEY = 'smarthome:butler-chat-v1'
+
+type ChatMessage = {
+  id: string
+  role: 'user' | 'assistant'
+  text: string
+  createdAt: number
+  source?: 'deepseek' | 'keyword-fallback'
+  parseResult?: ButlerParseResult
+  utterance?: string
+  executed?: boolean
+  cancelled?: boolean
+}
+
+type Props = {
+  open: boolean
+  onClose: () => void
+  onMascotEvent: (ev: MascotEvent) => void
+  pack: LoadedSakuraPack | null
+  onImportFolder: (files: FileList) => Promise<void>
+  onClearPack: () => Promise<void>
+}
+
+function loadMessages(): ChatMessage[] {
+  if (typeof sessionStorage === 'undefined') return []
+  try {
+    const raw = sessionStorage.getItem(CHAT_STORAGE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw) as ChatMessage[]
+    return Array.isArray(parsed) ? parsed.slice(-20) : []
+  } catch {
+    return []
+  }
+}
+
+export default function ButlerPanel({
+  open,
+  onClose,
+  onMascotEvent,
+  pack,
+  onImportFolder,
+  onClearPack,
+}: Props) {
+  const [tab, setTab] = useState<'chat' | 'habits'>('chat')
+  const [messages, setMessages] = useState<ChatMessage[]>(() => loadMessages())
+  const [input, setInput] = useState('')
+  const [sending, setSending] = useState(false)
+  const [executingId, setExecutingId] = useState<string | null>(null)
+  const [forceFallback, setForceFallback] = useState(false)
+
+  const [probe, setProbe] = useState<ButlerProbeResult | null>(null)
+  const [probing, setProbing] = useState(false)
+
+  const [habitReport, setHabitReport] = useState<ButlerHabitReport | null>(null)
+  const [loadingHabits, setLoadingHabits] = useState(false)
+
+  const listRef = useRef<HTMLDivElement>(null)
+  const folderInputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(messages.slice(-20)))
+    } catch {
+      // ignore quota errors
+    }
+  }, [messages])
+
+  useEffect(() => {
+    if (open && listRef.current) {
+      listRef.current.scrollTop = listRef.current.scrollHeight
+    }
+  }, [messages, open, tab])
+
+  const runProbe = useCallback(async (silent = false) => {
+    setProbing(true)
+    try {
+      const res = await probeButler()
+      setProbe(res)
+      if (!silent) {
+        if (res.ok) toast.success(res.detail)
+        else toast.message(res.detail)
+      }
+    } catch (e) {
+      if (!silent) toast.error(e instanceof Error ? e.message : '连接测试失败')
+    } finally {
+      setProbing(false)
+    }
+  }, [])
+
+  const loadHabits = useCallback(async () => {
+    setLoadingHabits(true)
+    try {
+      const report = await listButlerSuggestions()
+      setHabitReport(report)
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '读取习惯建议失败')
+    } finally {
+      setLoadingHabits(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!open) return
+    if (!probe) void runProbe(true)
+    if (tab === 'habits') void loadHabits()
+  }, [open, tab, probe, runProbe, loadHabits])
+
+  const sendUtterance = async (rawText: string, clarifyItemId?: string) => {
+    const text = rawText.trim()
+    if (!text || sending) return
+    setSending(true)
+    if (!clarifyItemId) {
+      setInput('')
+      setMessages((prev) => [
+        ...prev,
+        { id: `u-${Date.now()}`, role: 'user', text, createdAt: Date.now() },
+      ])
+    }
+    onMascotEvent({ type: 'BUTLER_THINKING' })
+
+    try {
+      const res = await parseButler({
+        utterance: text,
+        forceFallback,
+        clarifyItemId,
+      })
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `a-${Date.now()}`,
+          role: 'assistant',
+          text: res.reply,
+          createdAt: Date.now(),
+          source: res.source,
+          parseResult: res,
+          utterance: text,
+        },
+      ])
+      onMascotEvent({ type: 'BUTLER_REPLY', mood: res.emotion, bubble: res.reply })
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : '解析请求失败'
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `e-${Date.now()}`,
+          role: 'assistant',
+          text: msg,
+          createdAt: Date.now(),
+          source: 'keyword-fallback',
+        },
+      ])
+      onMascotEvent({ type: 'COMMAND_REJECTED', reason: msg })
+    } finally {
+      setSending(false)
+    }
+  }
+
+  const handleConfirmExecute = async (msg: ChatMessage) => {
+    const res = msg.parseResult
+    if (!res || res.actions.length === 0) return
+    setExecutingId(msg.id)
+    try {
+      const exec = await executeButler({
+        actions: res.actions.map((a) => ({
+          itemId: a.itemId,
+          capabilityKey: a.capabilityKey,
+          value: a.value,
+        })),
+        confirmedHighRisk: res.highRisk,
+      })
+      setMessages((prev) =>
+        prev.map((m) => (m.id === msg.id ? { ...m, executed: true } : m)),
+      )
+      if (exec.status === 'ok') {
+        toast.success(exec.reply)
+        onMascotEvent({ type: 'COMMAND_OK', summary: exec.reply })
+      } else {
+        toast.warning(exec.reply)
+        onMascotEvent({ type: 'COMMAND_REJECTED', reason: exec.reply })
+      }
+    } catch (e) {
+      const errMsg = e instanceof Error ? e.message : '执行失败'
+      toast.error(errMsg)
+      onMascotEvent({ type: 'COMMAND_REJECTED', reason: errMsg })
+    } finally {
+      setExecutingId(null)
+    }
+  }
+
+  const handleCancelAction = (msgId: string) => {
+    setMessages((prev) =>
+      prev.map((m) => (m.id === msgId ? { ...m, cancelled: true } : m)),
+    )
+    onMascotEvent({ type: 'BUTLER_REPLY', mood: '中性', bubble: '好的，已取消本次操作。' })
+  }
+
+  const handleExecuteHabit = async (s: ButlerHabitSuggestion) => {
+    try {
+      const res = await executeButler({
+        actions: [{ itemId: s.itemId, capabilityKey: s.capabilityKey, value: s.value }],
+      })
+      if (res.status === 'ok') {
+        toast.success(`已执行建议：${s.title}`)
+        onMascotEvent({ type: 'COMMAND_OK', summary: `已执行：${s.title}` })
+      } else {
+        toast.warning(res.reply)
+      }
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '执行习惯建议失败')
+    }
+  }
+
+  const handleDismissHabit = async (key: string) => {
+    try {
+      await dismissButlerSuggestion(key)
+      setHabitReport((prev) =>
+        prev ? { ...prev, suggestions: prev.suggestions.filter((s) => s.key !== key) } : prev,
+      )
+      toast.message('已不再提醒该条习惯建议')
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : '保存偏好失败')
+    }
+  }
+
+  if (!open) return null
+
+  return (
+    <div
+      className="pointer-events-auto flex w-[360px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-xl border border-border-default bg-bg-surface/95 shadow-2xl"
+      style={{
+        backdropFilter: 'blur(var(--glass-blur, 14px))',
+        height: 'min(520px, calc(100dvh - 130px))',
+      }}
+    >
+      {/* 头部 */}
+      <div className="flex items-center justify-between gap-2 border-b border-border-default px-3 py-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-accent/15 text-accent">
+            <Sparkles className="h-3.5 w-3.5" />
+          </div>
+          <div className="min-w-0">
+            <div className="truncate text-xs font-semibold text-text-primary">
+              {pack?.name ?? '智能管家 · 小樱'}
+            </div>
+            <div className="flex items-center gap-1.5 text-[10px] text-text-muted">
+              <span
+                className={`inline-block h-1.5 w-1.5 rounded-full ${
+                  forceFallback
+                    ? 'bg-amber-500'
+                    : probe?.ok
+                      ? 'bg-emerald-500'
+                      : 'bg-slate-400'
+                }`}
+              />
+              <span className="truncate">
+                {forceFallback
+                  ? '本地降级模式'
+                  : probe?.ok
+                    ? `${probe.model} · ${probe.milliseconds}ms`
+                    : '本地关键词降级'}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => void runProbe(false)}
+            disabled={probing}
+            title="测试 DeepSeek / LLM 连通性（非破坏性探针）"
+            className="flex h-7 items-center gap-1 rounded-md border border-border-default bg-bg-app px-2 text-[11px] text-text-secondary hover:bg-bg-subtle"
+          >
+            {probing ? <Loader2 className="h-3 w-3 animate-spin" /> : <PlugZap className="h-3 w-3" />}
+            <span>测速</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => folderInputRef.current?.click()}
+            title="导入本地 sakura/ 立绘文件夹（仅存于本机 IndexedDB）"
+            className="flex h-7 w-7 items-center justify-center rounded-md border border-border-default bg-bg-app text-text-secondary hover:bg-bg-subtle"
+          >
+            <FolderUp className="h-3.5 w-3.5" />
+          </button>
+          <input
+            ref={folderInputRef}
+            type="file"
+            multiple
+            // @ts-expect-error webkitdirectory is supported by Chromium/WebKit/Gecko
+            webkitdirectory=""
+            className="hidden"
+            onChange={async (e) => {
+              const files = e.target.files
+              if (!files || files.length === 0) return
+              try {
+                await onImportFolder(files)
+              } finally {
+                e.target.value = ''
+              }
+            }}
+          />
+
+          {pack?.source === 'indexeddb' ? (
+            <button
+              type="button"
+              onClick={() => void onClearPack()}
+              title="还原默认原创立绘"
+              className="flex h-7 w-7 items-center justify-center rounded-md border border-border-default bg-bg-app text-text-secondary hover:bg-bg-subtle"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+            </button>
+          ) : null}
+
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="收起智能管家"
+            className="flex h-7 w-7 items-center justify-center rounded-md text-text-muted hover:bg-bg-subtle hover:text-text-primary"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* 标签栏 + 解析模式切换 */}
+      <div className="flex items-center justify-between border-b border-border-default bg-bg-subtle/50 px-3 py-1.5 text-xs">
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setTab('chat')}
+            className={`flex items-center gap-1 rounded-md px-2 py-1 font-medium transition-colors ${
+              tab === 'chat'
+                ? 'bg-accent text-white'
+                : 'text-text-secondary hover:bg-bg-subtle'
+            }`}
+          >
+            <MessageSquare className="h-3 w-3" />
+            <span>自然语言控制</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('habits')}
+            className={`flex items-center gap-1 rounded-md px-2 py-1 font-medium transition-colors ${
+              tab === 'habits'
+                ? 'bg-accent text-white'
+                : 'text-text-secondary hover:bg-bg-subtle'
+            }`}
+          >
+            <Lightbulb className="h-3 w-3" />
+            <span>习惯建议</span>
+          </button>
+        </div>
+
+        {tab === 'chat' ? (
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setForceFallback((v) => !v)}
+              className="rounded border border-border-default bg-bg-app px-1.5 py-0.5 text-[10px] text-text-secondary hover:bg-bg-subtle"
+              title="切换 DeepSeek 自动解析或强制本地关键词降级"
+            >
+              {forceFallback ? '仅本地' : '自动 LLM'}
+            </button>
+            {messages.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => setMessages([])}
+                title="清空对话"
+                className="text-text-muted hover:text-text-primary"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            ) : null}
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => void loadHabits()}
+            className="text-[11px] text-accent hover:underline"
+          >
+            刷新
+          </button>
+        )}
+      </div>
+
+      {/* 主体内容 */}
+      {tab === 'chat' ? (
+        <>
+          <div ref={listRef} className="flex-1 space-y-2.5 overflow-y-auto p-3 text-xs">
+            {messages.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-border-default bg-bg-app/60 p-3 text-text-secondary">
+                <div className="mb-1.5 flex items-center gap-1.5 font-medium text-text-primary">
+                  <Bot className="h-3.5 w-3.5 text-accent" />
+                  <span>试试这样对我说：</span>
+                </div>
+                <p className="mb-2 text-[11px] text-text-muted">
+                  所有指令均先解析并经本地白名单校验，需你点击「确认执行」后才下发设备。
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {['把客厅空调调到 26 度', '打开客厅主灯', '把所有灯关掉'].map((sample) => (
+                    <button
+                      key={sample}
+                      type="button"
+                      onClick={() => void sendUtterance(sample)}
+                      className="rounded-full border border-border-default bg-bg-surface px-2.5 py-1 text-[11px] text-text-primary hover:border-accent hover:text-accent"
+                    >
+                      {sample}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            {messages.map((msg) => {
+              const pr = msg.parseResult
+              return (
+                <div
+                  key={msg.id}
+                  className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
+                >
+                  <div
+                    className={`max-w-[92%] rounded-xl px-3 py-2 ${
+                      msg.role === 'user'
+                        ? 'bg-accent text-white'
+                        : 'border border-border-default bg-bg-app text-text-primary'
+                    }`}
+                  >
+                    {msg.role === 'assistant' ? (
+                      <div className="mb-1 flex items-center gap-1.5 text-[10px] text-text-muted">
+                        <span>由程序生成</span>
+                        {msg.source ? (
+                          <span className="rounded bg-bg-subtle px-1 py-0.2">
+                            {msg.source === 'deepseek' ? 'DeepSeek' : '本地降级'}
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    <div className="whitespace-pre-wrap leading-relaxed">{msg.text}</div>
+
+                    {/* 歧义候选点选（FR-8.6） */}
+                    {pr?.status === 'clarify' && pr.clarifyOptions && pr.clarifyOptions.length > 0 ? (
+                      <div className="mt-2 flex flex-wrap gap-1.5">
+                        {pr.clarifyOptions.map((opt) => (
+                          <button
+                            key={opt.itemId}
+                            type="button"
+                            disabled={sending}
+                            onClick={() => void sendUtterance(msg.utterance ?? '', opt.itemId)}
+                            className="rounded-md border border-accent/40 bg-accent/10 px-2 py-1 text-[11px] font-medium text-accent hover:bg-accent/20"
+                          >
+                            {opt.roomName ? `${opt.roomName} · ${opt.itemName}` : opt.itemName}
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+
+                    {/* 无法解析时的示例提示 */}
+                    {pr?.status === 'unparseable' && pr.examples && pr.examples.length > 0 ? (
+                      <div className="mt-2 flex flex-wrap gap-1">
+                        {pr.examples.map((ex) => (
+                          <button
+                            key={ex}
+                            type="button"
+                            onClick={() => void sendUtterance(ex)}
+                            className="rounded-full border border-border-default bg-bg-surface px-2 py-0.5 text-[10px] text-text-secondary hover:border-accent hover:text-accent"
+                          >
+                            {ex}
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+
+                    {/* 四元组确认卡片 + 高危二次确认（FR-8.2 / FR-8.5） */}
+                    {pr?.status === 'confirm' ? (
+                      <div className="mt-2 rounded-lg border border-border-default bg-bg-surface p-2">
+                        {pr.highRisk ? (
+                          <div className="mb-2 flex items-start gap-1.5 rounded-md bg-amber-500/10 p-1.5 text-[11px] text-amber-700 dark:text-amber-300">
+                            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                            <span>{pr.highRiskReason || '该操作属于高危操作，请二次确认。'}</span>
+                          </div>
+                        ) : null}
+
+                        {pr.actions.length > 0 ? (
+                          <ul className="mb-2 space-y-1">
+                            {pr.actions.map((a, idx) => (
+                              <li
+                                key={`${a.itemId}-${a.capabilityKey}-${idx}`}
+                                className="flex items-center justify-between gap-2 text-[11px]"
+                              >
+                                <span className="truncate font-medium text-text-primary">
+                                  {a.roomName ? `${a.roomName} · ` : ''}
+                                  {a.itemName}
+                                </span>
+                                <span className="shrink-0 rounded bg-accent/10 px-1.5 py-0.5 text-accent">
+                                  {a.capabilityName} → {a.displayValue}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        ) : null}
+
+                        {msg.executed ? (
+                          <div className="flex items-center gap-1 text-[11px] text-emerald-600">
+                            <Check className="h-3.5 w-3.5" />
+                            <span>已执行</span>
+                          </div>
+                        ) : msg.cancelled ? (
+                          <div className="text-[11px] text-text-muted">已取消</div>
+                        ) : pr.actions.length > 0 ? (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={executingId === msg.id}
+                              onClick={() => void handleConfirmExecute(msg)}
+                              className={`flex flex-1 items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-white ${
+                                pr.highRisk
+                                  ? 'bg-amber-600 hover:bg-amber-700'
+                                  : 'bg-accent hover:opacity-90'
+                              }`}
+                            >
+                              {executingId === msg.id ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Check className="h-3 w-3" />
+                              )}
+                              <span>{pr.highRisk ? '高危二次确认执行' : '确认执行'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleCancelAction(msg.id)}
+                              className="rounded-md border border-border-default px-2 py-1 text-[11px] text-text-secondary hover:bg-bg-subtle"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+
+          {/* 输入框 */}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              void sendUtterance(input)
+            }}
+            className="flex items-center gap-1.5 border-t border-border-default bg-bg-surface p-2"
+          >
+            <input
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              placeholder="说一句话控制设备（如：把客厅空调调到26度）"
+              maxLength={200}
+              className="flex-1 rounded-lg border border-border-default bg-bg-app px-2.5 py-1.5 text-xs text-text-primary outline-none focus:border-accent"
+            />
+            <button
+              type="submit"
+              disabled={sending || !input.trim()}
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-accent text-white disabled:opacity-45"
+              aria-label="发送指令"
+            >
+              {sending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+            </button>
+          </form>
+        </>
+      ) : (
+        /* E4 习惯建议标签页 */
+        <div className="flex-1 space-y-2.5 overflow-y-auto p-3 text-xs">
+          {loadingHabits ? (
+            <div className="flex items-center justify-center gap-2 py-8 text-text-muted">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              <span>正在分析真实操作记录…</span>
+            </div>
+          ) : !habitReport ? null : habitReport.insufficientData ? (
+            <div className="rounded-lg border border-border-default bg-bg-app p-3">
+              <div className="mb-1 font-medium text-text-primary">数据不足</div>
+              <p className="mb-2 text-[11px] text-text-secondary">{habitReport.message}</p>
+              <div className="h-2 overflow-hidden rounded-full bg-bg-subtle">
+                <div
+                  className="h-full bg-accent transition-all"
+                  style={{
+                    width: `${Math.min(100, (habitReport.totalOkLogs / Math.max(1, habitReport.minRequired)) * 100)}%`,
+                  }}
+                />
+              </div>
+              <div className="mt-1 text-right text-[10px] text-text-muted">
+                {habitReport.totalOkLogs} / {habitReport.minRequired} 条成功操作
+              </div>
+            </div>
+          ) : habitReport.suggestions.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-border-default bg-bg-app p-4 text-center text-text-muted">
+              {habitReport.message}
+            </div>
+          ) : (
+            habitReport.suggestions.map((s) => (
+              <div key={s.key} className="rounded-lg border border-border-default bg-bg-app p-2.5">
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <span className="font-medium text-text-primary">{s.title}</span>
+                  <span className="rounded bg-accent/10 px-1.5 py-0.5 text-[10px] text-accent">
+                    {s.timeSlot} · {s.count} 次
+                  </span>
+                </div>
+                <p className="mb-2 text-[11px] leading-relaxed text-text-secondary">{s.explanation}</p>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleExecuteHabit(s)}
+                    className="flex-1 rounded-md bg-accent px-2 py-1 text-[11px] font-medium text-white hover:opacity-90"
+                  >
+                    立即执行
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDismissHabit(s.key)}
+                    className="rounded-md border border-border-default px-2 py-1 text-[11px] text-text-secondary hover:bg-bg-subtle"
+                  >
+                    不再提醒
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+    </div>
+  )
+}

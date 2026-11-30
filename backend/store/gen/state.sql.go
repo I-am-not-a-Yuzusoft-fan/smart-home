@@ -24,6 +24,30 @@ func (q *Queries) BumpPlanVersion(ctx context.Context) (int64, error) {
 	return version, err
 }
 
+const cleanupOldCommandLogs = `-- name: CleanupOldCommandLogs :execrows
+DELETE FROM command_log WHERE created_at < now() - interval '90 days'
+`
+
+func (q *Queries) CleanupOldCommandLogs(ctx context.Context) (int64, error) {
+	result, err := q.db.Exec(ctx, cleanupOldCommandLogs)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const cleanupOldStateHistory = `-- name: CleanupOldStateHistory :execrows
+DELETE FROM state_history WHERE recorded_at < now() - interval '30 days'
+`
+
+func (q *Queries) CleanupOldStateHistory(ctx context.Context) (int64, error) {
+	result, err := q.db.Exec(ctx, cleanupOldStateHistory)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const completeCommand = `-- name: CompleteCommand :exec
 UPDATE command_log
 SET status = $2, error = $3, error_code = $4, completed_at = $5, duration_ms = $6

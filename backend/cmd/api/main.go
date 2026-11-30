@@ -17,6 +17,7 @@ import (
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/api"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/control"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device"
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/policy"
 	itemstore "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 	storegen "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store/gen"
 )
@@ -75,6 +76,13 @@ func main() {
 	srv.SetHub(hub)
 	srv.SetSimEnv(simEnv)
 	srv.SetModeRunner(modeRunner)
+	llmClient := policy.NewLLMClient(policy.LoadLLMConfigFromEnv())
+	srv.SetButler(itemstore.NewButlerStore(pool), llmClient)
+	if llmClient.Configured() {
+		log.Info("智能管家已启用外部 LLM", "model", llmClient.Model())
+	} else {
+		log.Info("智能管家未配置外部 LLM 密钥，将使用本地关键词降级解析器")
+	}
 
 	// NFR-16: 每日定时清理超过 30 天的 state_history 与 90 天的 command_log
 	go func() {
