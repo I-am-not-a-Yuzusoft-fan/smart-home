@@ -457,26 +457,38 @@ export default function PlanPage({ user, onSignedOut }: Props) {
   const selectedItemType = selectedItem ? typeByKey.get(selectedItem.typeKey) : undefined
   const selectedRoom = plan.rooms.find((room) => room.hash === selectedRoomHash) ?? null
 
+  // 只轮换“设备”，家具不参与层级抖动；选中项固定最后（最上层）。
+  const rotatingDevices = useMemo(
+    () => items.filter((item) => item.kind === 'device' && item.id !== selectedItemId),
+    [items, selectedItemId],
+  )
+
+  const hasDeviceOverlap = useMemo(
+    () => items.some((item) => item.kind === 'device' && overlapsAny(item, items, typeByKey)),
+    [items, typeByKey],
+  )
+
   useEffect(() => {
-    if (items.length < 2) return
+    if (!hasDeviceOverlap || rotatingDevices.length < 2) return
     const timer = window.setInterval(() => setTopPhase((value) => value + 1), 2400)
     return () => window.clearInterval(timer)
-  }, [items.length])
+  }, [hasDeviceOverlap, rotatingDevices.length])
 
-  // 只做轻量轮换：非选中项整体转一格，选中项固定最后渲染（最上层）。
-  // 重叠关系只影响透明度，不参与排序——未来的 3D 渲染可以直接复用 selected 的语义。
+  // 轻量轮换：家具保持原顺序，设备整体转一格；选中项最后渲染。
+  // 重叠关系只影响设备透明度，不参与排序——未来 3D 渲染可复用 selected 语义。
   const renderedItems = useMemo(() => {
     const selected = items.find((item) => item.id === selectedItemId)
     const rest = items.filter((item) => item.id !== selectedItemId)
-    const offset = rest.length > 0 ? topPhase % rest.length : 0
-    const rotated = [...rest.slice(offset), ...rest.slice(0, offset)]
-    return [...rotated, ...(selected ? [selected] : [])]
+    const furniture = rest.filter((item) => item.kind !== 'device')
+    const devices = rest.filter((item) => item.kind === 'device')
+    const offset = devices.length > 0 ? topPhase % devices.length : 0
+    const rotatedDevices = [...devices.slice(offset), ...devices.slice(0, offset)]
+    return [...furniture, ...rotatedDevices, ...(selected ? [selected] : [])]
   }, [items, selectedItemId, topPhase])
 
-  const topNonSelectedId =
-    selectedItemId && renderedItems.length > 1
-      ? renderedItems[renderedItems.length - 2]?.id
-      : renderedItems[renderedItems.length - 1]?.id
+  const topNonSelectedId = [...renderedItems]
+    .reverse()
+    .find((item) => item.id !== selectedItemId && item.kind === 'device')?.id
 
   // 户型一变（撤销、别人改墙），选中的房间可能已经不在了；留着面板会指向幽灵。
   useEffect(() => {
@@ -3311,9 +3323,11 @@ function itemExtent(item: Item, typeByKey: Map<string, ItemType>) {
 }
 
 function overlapsAny(item: Item, items: Item[], typeByKey: Map<string, ItemType>) {
+  // 只对设备做透明度/轮换；灯在天花板上压着沙发、椅子塞在桌下都不是“设备重叠”。
+  if (item.kind !== 'device') return false
   const a = itemExtent(item, typeByKey)
   for (const other of items) {
-    if (other.id === item.id) continue
+    if (other.id === item.id || other.kind !== 'device') continue
     const b = itemExtent(other, typeByKey)
     if (Math.abs(item.x - other.x) < a.ex + b.ex && Math.abs(item.y - other.y) < a.ey + b.ey) {
       return true
@@ -3359,7 +3373,6 @@ function ItemShape({
   // 重叠轮换/选中切换时做一次短渐变，避免层级一跳一跳地闪。
   useEffect(() => {
     groupRef.current?.to({ opacity, duration: 0.35 })
-    labelRef.current?.to({ opacity, duration: 0.35 })
   }, [opacity])
   function syncLabel(node: Konva.Node) {
     const p = node.position()
