@@ -38,6 +38,8 @@ export default function MijiaBindingDialog({ item, onClose, onSave }: Props) {
   const [error, setError] = useState<string | null>(null)
   // 探测是异步的：用序号丢弃“输入已变、旧响应才回来”的结果。
   const probeSeq = useRef(0)
+  // 在途探测计数：旧请求结束后不能把新请求的“测试中”状态提前复位。
+  const inFlight = useRef(0)
 
   useEffect(() => {
     if (!item) return
@@ -70,6 +72,7 @@ export default function MijiaBindingDialog({ item, onClose, onSave }: Props) {
     }
     const seq = ++probeSeq.current
     const tested = { ...binding }
+    inFlight.current += 1
     setTesting(true)
     setError(null)
     try {
@@ -82,7 +85,8 @@ export default function MijiaBindingDialog({ item, onClose, onSave }: Props) {
       setProbe(null)
       setError(e instanceof Error ? e.message : '连接测试失败')
     } finally {
-      if (seq === probeSeq.current) setTesting(false)
+      inFlight.current = Math.max(0, inFlight.current - 1)
+      if (inFlight.current === 0) setTesting(false)
     }
   }
 
