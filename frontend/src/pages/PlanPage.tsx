@@ -355,8 +355,8 @@ export default function PlanPage({ user, onSignedOut }: Props) {
   const [items, setItems] = useState<Item[]>([])
   const [types, setTypes] = useState<ItemType[]>([])
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null)
-  // 重叠物品的轮换相位：非选中的重叠设备每隔几秒换一个到顶层，让下方那个可点也可看。
-  const [overlapTick, setOverlapTick] = useState(0)
+  // 非选中物品的轮换相位：每隔几秒换一个到顶层，让被压住的重叠设备也能被看到/点到。
+  const [topPhase, setTopPhase] = useState(0)
   // 房间按哈希选中：几何由后端推导，前端只认这个键。
   const [selectedRoomHash, setSelectedRoomHash] = useState<string | null>(null)
   const [filters, setFilters] = useState<ItemFilters>({ room: '', kind: '', q: '' })
@@ -457,72 +457,26 @@ export default function PlanPage({ user, onSignedOut }: Props) {
   const selectedItemType = selectedItem ? typeByKey.get(selectedItem.typeKey) : undefined
   const selectedRoom = plan.rooms.find((room) => room.hash === selectedRoomHash) ?? null
 
-  // 用中心点 + 旋转后的轴对齐包围盒近似判断重叠；18 台设备量级，O(n²) 足够。
-  const itemBoxes = useMemo(() => {
-    const boxes = new Map<string, { x: number; y: number; ex: number; ey: number }>()
-    for (const item of items) {
-      const type = typeByKey.get(item.typeKey)
-      const halfW = (type?.defaultWidth ?? 60) / 2
-      const halfD = (type?.defaultDepth ?? 60) / 2
-      const rad = ((item.rotation ?? 0) * Math.PI) / 180
-      boxes.set(item.id, {
-        x: item.x,
-        y: item.y,
-        ex: Math.abs(halfW * Math.cos(rad)) + Math.abs(halfD * Math.sin(rad)),
-        ey: Math.abs(halfW * Math.sin(rad)) + Math.abs(halfD * Math.cos(rad)),
-      })
-    }
-    return boxes
-  }, [items, typeByKey])
-
-  const overlapIds = useMemo(() => {
-    const boxes = [...itemBoxes.entries()]
-    const ids = new Set<string>()
-    for (let i = 0; i < boxes.length; i += 1) {
-      for (let j = i + 1; j < boxes.length; j += 1) {
-        const [aId, a] = boxes[i]
-        const [bId, b] = boxes[j]
-        if (Math.abs(a.x - b.x) < a.ex + b.ex && Math.abs(a.y - b.y) < a.ey + b.ey) {
-          ids.add(aId)
-          ids.add(bId)
-        }
-      }
-    }
-    return ids
-  }, [itemBoxes])
-
-  const overlapSignature = useMemo(() => [...overlapIds].sort().join('|'), [overlapIds])
-
   useEffect(() => {
-    setOverlapTick(0)
-  }, [overlapSignature])
-
-  useEffect(() => {
-    if (!overlapSignature) return
-    const timer = window.setInterval(() => setOverlapTick((value) => value + 1), 2400)
+    if (items.length < 2) return
+    const timer = window.setInterval(() => setTopPhase((value) => value + 1), 2400)
     return () => window.clearInterval(timer)
-  }, [overlapSignature])
+  }, [items.length])
 
-  const overlapItems = useMemo(
-    () =>
-      items
-        .filter((item) => item.id !== selectedItemId && overlapIds.has(item.id))
-        .sort((a, b) => a.id.localeCompare(b.id)),
-    [items, overlapIds, selectedItemId],
-  )
-  const spotlightId =
-    overlapItems.length > 0 ? overlapItems[overlapTick % overlapItems.length]?.id : null
-
-  // 选中项永远最后渲染（即最上层）；其余重叠项轮流到它下面的一层。
+  // 只做轻量轮换：非选中项整体转一格，选中项固定最后渲染（最上层）。
+  // 重叠关系只影响透明度，不参与排序——未来的 3D 渲染可以直接复用 selected 的语义。
   const renderedItems = useMemo(() => {
     const selected = items.find((item) => item.id === selectedItemId)
     const rest = items.filter((item) => item.id !== selectedItemId)
-    const plain = rest.filter((item) => !overlapIds.has(item.id))
-    const overlapping = rest.filter((item) => overlapIds.has(item.id))
-    const spotlight = overlapping.find((item) => item.id === spotlightId)
-    const others = overlapping.filter((item) => item.id !== spotlightId)
-    return [...plain, ...others, ...(spotlight ? [spotlight] : []), ...(selected ? [selected] : [])]
-  }, [items, overlapIds, selectedItemId, spotlightId])
+    const offset = rest.length > 0 ? topPhase % rest.length : 0
+    const rotated = [...rest.slice(offset), ...rest.slice(0, offset)]
+    return [...rotated, ...(selected ? [selected] : [])]
+  }, [items, selectedItemId, topPhase])
+
+  const topNonSelectedId =
+    selectedItemId && renderedItems.length > 1
+      ? renderedItems[renderedItems.length - 2]?.id
+      : renderedItems[renderedItems.length - 1]?.id
 
   // 户型一变（撤销、别人改墙），选中的房间可能已经不在了；留着面板会指向幽灵。
   useEffect(() => {
@@ -2450,8 +2404,8 @@ export default function PlanPage({ user, onSignedOut }: Props) {
               const opacity =
                 item.id === selectedItemId
                   ? 1
-                  : overlapIds.has(item.id)
-                    ? item.id === spotlightId
+                  : overlapsAny(item, items, typeByKey)
+                    ? item.id === topNonSelectedId
                       ? 0.92
                       : 0.55
                     : 1
@@ -3342,6 +3296,30 @@ function OpeningShape({
       )}
     </Group>
   )
+}
+
+/** 只用于重叠时的透明度判断：中心点 + 旋转后的轴对齐包围盒。 */
+function itemExtent(item: Item, typeByKey: Map<string, ItemType>) {
+  const type = typeByKey.get(item.typeKey)
+  const halfW = (type?.defaultWidth ?? 60) / 2
+  const halfD = (type?.defaultDepth ?? 60) / 2
+  const rad = ((item.rotation ?? 0) * Math.PI) / 180
+  return {
+    ex: Math.abs(halfW * Math.cos(rad)) + Math.abs(halfD * Math.sin(rad)),
+    ey: Math.abs(halfW * Math.sin(rad)) + Math.abs(halfD * Math.cos(rad)),
+  }
+}
+
+function overlapsAny(item: Item, items: Item[], typeByKey: Map<string, ItemType>) {
+  const a = itemExtent(item, typeByKey)
+  for (const other of items) {
+    if (other.id === item.id) continue
+    const b = itemExtent(other, typeByKey)
+    if (Math.abs(item.x - other.x) < a.ex + b.ex && Math.abs(item.y - other.y) < a.ey + b.ey) {
+      return true
+    }
+  }
+  return false
 }
 
 function ItemShape({
