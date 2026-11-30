@@ -463,16 +463,16 @@ export default function PlanPage({ user, onSignedOut }: Props) {
     [items, selectedItemId],
   )
 
-  const hasDeviceOverlap = useMemo(
-    () => items.some((item) => item.kind === 'device' && overlapsAny(item, items, typeByKey)),
-    [items, typeByKey],
+  const hasRotatingOverlap = useMemo(
+    () => rotatingDevices.some((item) => overlapsAny(item, rotatingDevices, typeByKey)),
+    [rotatingDevices, typeByKey],
   )
 
   useEffect(() => {
-    if (!hasDeviceOverlap || rotatingDevices.length < 2) return
+    if (!hasRotatingOverlap || rotatingDevices.length < 2) return
     const timer = window.setInterval(() => setTopPhase((value) => value + 1), 2400)
     return () => window.clearInterval(timer)
-  }, [hasDeviceOverlap, rotatingDevices.length])
+  }, [hasRotatingOverlap, rotatingDevices.length])
 
   // 轻量轮换：家具保持原顺序，设备整体转一格；选中项最后渲染。
   // 重叠关系只影响设备透明度，不参与排序——未来 3D 渲染可复用 selected 语义。
@@ -488,7 +488,12 @@ export default function PlanPage({ user, onSignedOut }: Props) {
 
   const topNonSelectedId = [...renderedItems]
     .reverse()
-    .find((item) => item.id !== selectedItemId && item.kind === 'device')?.id
+    .find(
+      (item) =>
+        item.id !== selectedItemId &&
+        item.kind === 'device' &&
+        overlapsAny(item, items, typeByKey),
+    )?.id
 
   // 户型一变（撤销、别人改墙），选中的房间可能已经不在了；留着面板会指向幽灵。
   useEffect(() => {
@@ -3310,28 +3315,55 @@ function OpeningShape({
   )
 }
 
-/** 只用于重叠时的透明度判断：中心点 + 旋转后的轴对齐包围盒。 */
-function itemExtent(item: Item, typeByKey: Map<string, ItemType>) {
-  const type = typeByKey.get(item.typeKey)
-  const halfW = (type?.defaultWidth ?? 60) / 2
-  const halfD = (type?.defaultDepth ?? 60) / 2
-  const rad = ((item.rotation ?? 0) * Math.PI) / 180
-  return {
-    ex: Math.abs(halfW * Math.cos(rad)) + Math.abs(halfD * Math.sin(rad)),
-    ey: Math.abs(halfW * Math.sin(rad)) + Math.abs(halfD * Math.cos(rad)),
-  }
+/** 设备重叠判断：两个可能旋转的矩形做 SAT，避免 AABB 对斜放设备的误判。 */
+type OBB = {
+  cx: number
+  cy: number
+  hw: number
+  hd: number
+  ux: number
+  uy: number
+  vx: number
+  vy: number
 }
 
-function overlapsAny(item: Item, items: Item[], typeByKey: Map<string, ItemType>) {
+function itemOBB(item: Item, typeByKey: Map<string, ItemType>): OBB {
+  const type = typeByKey.get(item.typeKey)
+  const hw = (type?.defaultWidth ?? 60) / 2
+  const hd = (type?.defaultDepth ?? 60) / 2
+  const rad = ((item.rotation ?? 0) * Math.PI) / 180
+  const cos = Math.cos(rad)
+  const sin = Math.sin(rad)
+  return { cx: item.x, cy: item.y, hw, hd, ux: cos, uy: sin, vx: -sin, vy: cos }
+}
+
+function obbsOverlap(a: OBB, b: OBB) {
+  const dx = b.cx - a.cx
+  const dy = b.cy - a.cy
+  const axes = [
+    [a.ux, a.uy],
+    [a.vx, a.vy],
+    [b.ux, b.uy],
+    [b.vx, b.vy],
+  ]
+  for (const [ax, ay] of axes) {
+    const distance = Math.abs(dx * ax + dy * ay)
+    const ra =
+      a.hw * Math.abs(a.ux * ax + a.uy * ay) + a.hd * Math.abs(a.vx * ax + a.vy * ay)
+    const rb =
+      b.hw * Math.abs(b.ux * ax + b.uy * ay) + b.hd * Math.abs(b.vx * ax + b.vy * ay)
+    if (distance > ra + rb) return false
+  }
+  return true
+}
+
+function overlapsAny(item: Item, candidates: Item[], typeByKey: Map<string, ItemType>) {
   // 只对设备做透明度/轮换；灯在天花板上压着沙发、椅子塞在桌下都不是“设备重叠”。
   if (item.kind !== 'device') return false
-  const a = itemExtent(item, typeByKey)
-  for (const other of items) {
+  const a = itemOBB(item, typeByKey)
+  for (const other of candidates) {
     if (other.id === item.id || other.kind !== 'device') continue
-    const b = itemExtent(other, typeByKey)
-    if (Math.abs(item.x - other.x) < a.ex + b.ex && Math.abs(item.y - other.y) < a.ey + b.ey) {
-      return true
-    }
+    if (obbsOverlap(a, itemOBB(other, typeByKey))) return true
   }
   return false
 }
