@@ -1,5 +1,5 @@
-import { SlidersHorizontal, Sparkles } from 'lucide-react'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent } from 'react'
+import { Loader2, SlidersHorizontal, Sparkles } from 'lucide-react'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent } from 'react'
 import { Circle, Group, Image as KonvaImage, Layer, Line, Path, Rect, Stage, Text } from 'react-konva'
 import type Konva from 'konva'
 import { toast } from 'sonner'
@@ -51,15 +51,19 @@ import {
 } from '../components/ui/alert-dialog.tsx'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/ui/tabs.tsx'
 import AppHeader, { type WorkspaceMode } from '../components/workspace/AppHeader.tsx'
-import CanvasFloatingBar from '../components/workspace/CanvasFloatingBar.tsx'
+import CanvasFloatingBar, { type CanvasViewMode } from '../components/workspace/CanvasFloatingBar.tsx'
 import CommandLogSheet from '../components/workspace/CommandLogSheet.tsx'
 import ImportExportDialog from '../components/workspace/ImportExportDialog.tsx'
 import RoomDeviceList from '../components/workspace/RoomDeviceList.tsx'
 import ShortcutHelpDialog from '../components/workspace/ShortcutHelpDialog.tsx'
+import { resolveRoomTextureSpec, useFloorTextureImages } from '../features/assets/textures.ts'
 import MascotLayer from '../features/mascot/MascotLayer.tsx'
 import ModesPanel from '../features/modes/ModesPanel.tsx'
+import { ItemArtwork2D } from '../features/plan/itemArtwork2d.tsx'
 import { useThemeStore } from '../lib/themeStore.ts'
 import { useCanvasTheme, type CanvasTheme } from '../lib/useCanvasTheme.ts'
+
+const Canvas3D = lazy(() => import('../features/scene3d/Canvas3D.tsx'))
 import { tidy, wallAngle, wallLength, withAngle, withEndpoint, withLength } from '../features/plan/edit.ts'
 import {
   arcCircle,
@@ -362,6 +366,9 @@ export default function PlanPage({ user, onSignedOut }: Props) {
   const [filters, setFilters] = useState<ItemFilters>({ room: '', kind: '', q: '' })
   const [showTypes, setShowTypes] = useState(false)
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('control')
+  const [viewMode, setViewMode] = useState<CanvasViewMode>('2d')
+  const [showTextures, setShowTextures] = useState(true)
+  const floorTextures = useFloorTextureImages(showTextures && viewMode === '2d')
   const [leftOpen, setLeftOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1280 : true))
   const [rightOpen, setRightOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1280 : true))
   const [rightTab, setRightTab] = useState<'modes' | 'device'>('modes')
@@ -1909,7 +1916,9 @@ export default function PlanPage({ user, onSignedOut }: Props) {
         mode={effectiveMode}
         onModeChange={(next) => {
           setWorkspaceMode(next)
-          if (next === 'control') {
+          if (next === 'edit') {
+            setViewMode('2d')
+          } else {
             setSelectedId(null)
             setSelectedRoomHash(null)
             setArcMode(false)
@@ -2154,6 +2163,34 @@ export default function PlanPage({ user, onSignedOut }: Props) {
             onSample={(sample) => void loadSample(sample)}
           />
         ) : null}
+        {viewMode === '3d' ? (
+          <Suspense
+            fallback={
+              <div className="flex h-full w-full items-center justify-center gap-2 text-xs text-text-muted">
+                <Loader2 className="h-4 w-4 animate-spin text-accent" />
+                <span>正在加载 3D 立体场景与开源模型…</span>
+              </div>
+            }
+          >
+            <Canvas3D
+              plan={plan}
+              items={items}
+              types={types}
+              selectedItemId={selectedItemId}
+              nowMs={nowMs}
+              onSelectItem={(id) => {
+                setSelectedItemId(id)
+                setSelectedId(null)
+                setSelectedRoomHash(null)
+                if (id) {
+                  setRightOpen(true)
+                  setRightTab('device')
+                }
+              }}
+              onFallbackTo2D={() => setViewMode('2d')}
+            />
+          </Suspense>
+        ) : (
         <Stage
           ref={stageRef}
           width={size.width}
@@ -2181,16 +2218,21 @@ export default function PlanPage({ user, onSignedOut }: Props) {
         >
           <Layer>{gridLines}</Layer>
 
-          {/* 房间画在墙下面：半透明填充，墙压在上面边界才清楚 */}
+          {/* 房间画在墙下面：支持 CC0 无缝贴图或简洁蓝图填充，墙压在上面边界才清楚 */}
           <Layer listening={false}>
-            {plan.rooms.map((room) => (
-              <RoomShape
-                key={room.hash}
-                room={room}
-                selected={room.hash === selectedRoomHash}
-                theme={canvasTheme}
-              />
-            ))}
+            {plan.rooms.map((room) => {
+              const texSpec = resolveRoomTextureSpec(room.kind)
+              return (
+                <RoomShape
+                  key={room.hash}
+                  room={room}
+                  selected={room.hash === selectedRoomHash}
+                  theme={canvasTheme}
+                  textureImage={showTextures ? floorTextures[texSpec.key] : undefined}
+                  textureScale={texSpec.patternScale2D}
+                />
+              )
+            })}
           </Layer>
 
           {/* 房间填充在底图下面、底图在墙下面：底图不压色，墙压在最上面才看得清边界 */}
@@ -2434,6 +2476,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
                   selected={item.id === selectedItemId}
                   draggable={effectiveMode === 'edit'}
                   isOn={isOn}
+                  liveValues={vals}
                   theme={canvasTheme}
                   scale={viewport.scale}
                   summary={summaryOf(item)}
@@ -2484,8 +2527,9 @@ export default function PlanPage({ user, onSignedOut }: Props) {
             )}
           </Layer>
         </Stage>
+        )}
 
-        {!loading && (arcMode || arcKeyHeld || bend) && (
+        {!loading && viewMode === '2d' && (arcMode || arcKeyHeld || bend) && (
           <div
             className="pointer-events-none absolute left-1/2 top-24 -translate-x-1/2 rounded px-3 py-1.5 text-xs"
             style={{ color: '#1f4fa8', background: 'rgba(255,255,255,0.92)', border: '1px solid #cfd8ea', borderRadius: 8 }}
@@ -2515,6 +2559,8 @@ export default function PlanPage({ user, onSignedOut }: Props) {
 
         <CanvasFloatingBar
           mode={effectiveMode}
+          viewMode={viewMode}
+          showTextures={showTextures}
           scale={viewport.scale}
           gridSnap={gridSnap}
           gridCm={GRID_CM}
@@ -2524,6 +2570,13 @@ export default function PlanPage({ user, onSignedOut }: Props) {
           canUndo={history.past.length > 0}
           canRedo={history.future.length > 0}
           saving={saving}
+          onViewModeChange={(next) => {
+            if (next === '3d' && effectiveMode === 'edit') {
+              setWorkspaceMode('control')
+            }
+            setViewMode(next)
+          }}
+          onToggleTextures={() => setShowTextures((v) => !v)}
           onZoomIn={() => zoomBy(1.2)}
           onZoomOut={() => zoomBy(1 / 1.2)}
           onFit={fitToContent}
@@ -2788,20 +2841,34 @@ function RoomShape({
   room,
   selected,
   theme,
+  textureImage,
+  textureScale = 0.34,
 }: {
   room: Room
   selected: boolean
   theme: CanvasTheme
+  textureImage?: HTMLImageElement
+  textureScale?: number
 }) {
   const points = room.ring.flatMap((p) => [p.x, p.y])
   return (
-    <Line
-      points={points}
-      closed
-      fill={selected ? theme.roomFillSelected : theme.roomFill}
-      stroke={selected ? theme.roomStrokeSelected : theme.roomStroke}
-      strokeWidth={selected ? 2 : 1}
-    />
+    <>
+      <Line
+        points={points}
+        closed
+        fill={textureImage ? undefined : selected ? theme.roomFillSelected : theme.roomFill}
+        fillPatternImage={textureImage}
+        fillPatternScaleX={textureScale}
+        fillPatternScaleY={textureScale}
+        fillPatternRepeat="repeat"
+        opacity={textureImage ? (selected ? 0.92 : 0.78) : 1}
+        stroke={selected ? theme.roomStrokeSelected : theme.roomStroke}
+        strokeWidth={selected ? 2 : 1}
+      />
+      {textureImage && selected ? (
+        <Line points={points} closed fill={theme.roomFillSelected} opacity={0.35} listening={false} />
+      ) : null}
+    </>
   )
 }
 
@@ -3374,6 +3441,7 @@ function ItemShape({
   selected,
   draggable,
   isOn,
+  liveValues,
   theme,
   scale,
   summary,
@@ -3386,6 +3454,7 @@ function ItemShape({
   selected: boolean
   draggable: boolean
   isOn: boolean
+  liveValues: Record<string, unknown>
   theme: CanvasTheme
   scale: number
   summary: string
@@ -3410,17 +3479,6 @@ function ItemShape({
     const p = node.position()
     labelRef.current?.position({ x: p.x - width / 2, y: p.y - 7 / scale })
   }
-  const fill =
-    item.kind === 'device'
-      ? isOn
-        ? theme.deviceOnGlow
-        : theme.deviceFill
-      : theme.furnitureFill
-  const stroke = selected
-    ? theme.selection
-    : isOn
-      ? theme.deviceOn
-      : theme.deviceOff
   return (
     <>
       <Group
@@ -3453,16 +3511,16 @@ function ItemShape({
           syncLabel(e.target)
         }}
       >
-        <Rect
+        <ItemArtwork2D
+          typeKey={item.typeKey}
+          kind={item.kind}
           width={width}
-          height={depth}
-          fill={fill}
-          stroke={stroke}
-          strokeWidth={(selected || isOn ? 2 : 1) / scale}
-          shadowColor={isOn ? theme.deviceOn : undefined}
-          shadowBlur={isOn ? 10 / scale : 0}
-          shadowOpacity={isOn ? 0.55 : 0}
-          cornerRadius={4 / scale}
+          depth={depth}
+          isOn={isOn}
+          liveValues={liveValues}
+          selected={selected}
+          hovered={hovered}
+          theme={theme}
         />
       </Group>
       {selected || hovered || (summary && scale >= 0.35) ? (
