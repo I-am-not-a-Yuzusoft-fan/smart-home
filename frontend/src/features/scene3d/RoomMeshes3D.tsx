@@ -1,13 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useFrame } from '@react-three/fiber'
+import { Html } from '@react-three/drei'
 import * as THREE from 'three'
 import type { Opening, Plan, Room, Wall } from '../../api/client.ts'
 import { getWallTextureSpec, resolveRoomTextureSpec, type TextureAssetKey } from '../assets/textures.ts'
+import { polygonCentroid } from '../plan/dimensions.ts'
 import {
   CM_TO_M,
   WALL_HEIGHT_CUTAWAY_M,
   WALL_HEIGHT_FULL_M,
   computeWallCutouts,
+  isExteriorWallSmartHidden,
   sampleArcWallCenterlineM,
   type PlanBoundsM,
 } from './geometry3d.ts'
@@ -137,34 +140,13 @@ function StraightWall3D({
   const thickM = Math.max(0.06, wall.thickness * CM_TO_M)
   const yaw = -Math.atan2(dz, dx)
 
-  // blueprint3d 风格智能避让：检测是否为外墙（中点靠近户型外包围盒边界），若是且面向相机则平滑缩矮
-  const midX = ((wall.ax + wall.bx) / 2) * CM_TO_M
-  const midZ = ((wall.ay + wall.by) / 2) * CM_TO_M
-  const isExterior =
-    Math.abs(midX - bounds.minX) < 0.25 ||
-    Math.abs(midX - bounds.maxX) < 0.25 ||
-    Math.abs(midZ - bounds.minZ) < 0.25 ||
-    Math.abs(midZ - bounds.maxZ) < 0.25
-
   const groupRef = useRef<THREE.Group>(null)
   const currentScaleY = useRef(1)
 
   useFrame(({ camera }, delta) => {
     if (!groupRef.current) return
-    let targetScale = 1
-    if (smartHide && isExterior) {
-      // 外法线指向户型外侧（从户型中心指向墙中点）
-      const outX = midX - bounds.centerX
-      const outZ = midZ - bounds.centerZ
-      const outLen = Math.hypot(outX, outZ) || 1
-      const camX = camera.position.x - midX
-      const camZ = camera.position.z - midZ
-      const camLen = Math.hypot(camX, camZ) || 1
-      const dot = (outX / outLen) * (camX / camLen) + (outZ / outLen) * (camZ / camLen)
-      if (dot > 0.22) {
-        targetScale = WALL_HEIGHT_CUTAWAY_M / Math.max(0.5, wallHeightM)
-      }
-    }
+    const hidden = smartHide && isExteriorWallSmartHidden(wall, bounds, camera.position.x, camera.position.z)
+    const targetScale = hidden ? WALL_HEIGHT_CUTAWAY_M / Math.max(0.5, wallHeightM) : 1
     const next = THREE.MathUtils.lerp(currentScaleY.current, targetScale, Math.min(1, delta * 9))
     currentScaleY.current = next
     groupRef.current.scale.y = next
@@ -356,16 +338,30 @@ export function RoomMeshes3D({ plan, bounds, wallMode, nightMode, isDarkTheme }:
 
   return (
     <group>
-      {/* 房间地板（按 room.kind 自动贴 CC0 无缝贴图） */}
+      {/* 房间地板（按 room.kind 自动贴 CC0 无缝贴图）+ 轻量地板房间铭牌 */}
       {plan.rooms.map((room) => {
         const spec = resolveRoomTextureSpec(room.kind)
+        const centroid = room.name ? polygonCentroid(room.ring) : null
         return (
-          <RoomFloor3D
-            key={room.hash}
-            room={room}
-            texture={textures[spec.key]}
-            fallbackColor={spec.fallbackColor}
-          />
+          <group key={room.hash}>
+            <RoomFloor3D
+              room={room}
+              texture={textures[spec.key]}
+              fallbackColor={spec.fallbackColor}
+            />
+            {room.name && centroid ? (
+              <Html
+                position={[centroid.x * CM_TO_M, 0.04, centroid.y * CM_TO_M]}
+                center
+                distanceFactor={15}
+                zIndexRange={[1, 0]}
+              >
+                <div className="pointer-events-none select-none whitespace-nowrap rounded-full bg-slate-900/45 px-2 py-0.5 text-[10px] font-medium tracking-wide text-white/90 backdrop-blur-[2px]">
+                  {room.name} · {room.areaM2.toFixed(1)}㎡
+                </div>
+              </Html>
+            ) : null}
+          </group>
         )
       })}
 

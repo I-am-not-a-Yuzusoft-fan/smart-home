@@ -131,6 +131,7 @@ export default function Canvas3D({
   const theme = useThemeStore((s) => s.theme)
   const liveStates = useLiveStore((s) => s.states)
   const typeByKey = useMemo(() => new Map(types.map((t) => [t.key, t])), [types])
+  const wallById = useMemo(() => new Map(plan.walls.map((w) => [w.id, w])), [plan.walls])
   const bounds = useMemo(() => computePlanBoundsM(plan), [plan])
 
   const webglOk = useMemo(() => hasWebGL2(), [])
@@ -305,6 +306,9 @@ export default function Canvas3D({
                 key={item.id}
                 item={item}
                 type={typ}
+                hostWall={item.wallId ? wallById.get(item.wallId) : undefined}
+                bounds={bounds}
+                smartWallHide={wallMode === 'smart'}
                 wallHeightM={wallHeightM}
                 extraElevationM={tabletopElevM}
                 isOn={isOn}

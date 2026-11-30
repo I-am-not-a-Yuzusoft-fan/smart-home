@@ -147,3 +147,31 @@ export function computePlanBoundsM(plan: Pick<Plan, 'corners' | 'walls'>): PlanB
     span,
   }
 }
+
+/**
+ * 判断一面直墙在「智能避让」模式下是否属于挡在相机与房间中心之间的近处外墙。
+ * 供 StraightWall3D 与挂在该外墙上的窗帘/推窗器/灯带共用同一判据，确保缩放完全同步。
+ */
+export function isExteriorWallSmartHidden(
+  wall: Wall,
+  bounds: PlanBoundsM,
+  camX: number,
+  camZ: number,
+): boolean {
+  const midX = ((wall.ax + wall.bx) / 2) * CM_TO_M
+  const midZ = ((wall.ay + wall.by) / 2) * CM_TO_M
+  const isExterior =
+    Math.abs(midX - bounds.minX) < 0.25 ||
+    Math.abs(midX - bounds.maxX) < 0.25 ||
+    Math.abs(midZ - bounds.minZ) < 0.25 ||
+    Math.abs(midZ - bounds.maxZ) < 0.25
+  if (!isExterior) return false
+
+  const outX = midX - bounds.centerX
+  const outZ = midZ - bounds.centerZ
+  const outLen = Math.hypot(outX, outZ) || 1
+  const vx = camX - midX
+  const vz = camZ - midZ
+  const vLen = Math.hypot(vx, vz) || 1
+  return (outX / outLen) * (vx / vLen) + (outZ / outLen) * (vz / vLen) > 0.22
+}

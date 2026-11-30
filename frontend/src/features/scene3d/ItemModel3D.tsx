@@ -2,19 +2,25 @@ import { Component, Suspense, useEffect, useMemo, useRef, useState, type ReactNo
 import { useFrame } from '@react-three/fiber'
 import { Html, useGLTF } from '@react-three/drei'
 import * as THREE from 'three'
-import type { Item, ItemType } from '../../api/client.ts'
+import type { Item, ItemType, Wall } from '../../api/client.ts'
 import { resolveModelSpec, type ModelSpec } from '../assets/modelCatalog.ts'
 import {
   CM_TO_M,
+  WALL_HEIGHT_CUTAWAY_M,
   colorTempToHex,
   computeItemElevationM,
+  isExteriorWallSmartHidden,
   planPointTo3D,
   planRotationTo3DYaw,
+  type PlanBoundsM,
 } from './geometry3d.ts'
 
 type Props = {
   item: Item
   type?: ItemType
+  hostWall?: Wall
+  bounds: PlanBoundsM
+  smartWallHide: boolean
   wallHeightM: number
   extraElevationM?: number
   isOn: boolean
@@ -419,6 +425,9 @@ function ProceduralItemMesh({
 export function ItemModel3D({
   item,
   type,
+  hostWall,
+  bounds,
+  smartWallHide,
   wallHeightM,
   extraElevationM = 0,
   isOn,
@@ -430,6 +439,8 @@ export function ItemModel3D({
   onSelect,
 }: Props) {
   const [hovered, setHovered] = useState(false)
+  const rootRef = useRef<THREE.Group>(null)
+  const wallSyncScaleY = useRef(1)
 
   useEffect(() => {
     if (!hovered) return
@@ -446,6 +457,21 @@ export function ItemModel3D({
   const pos = planPointTo3D(item.x, item.y)
   const elevationM = computeItemElevationM(item.typeKey, mount, wallHeightM) + extraElevationM
   const yaw = planRotationTo3DYaw(item.rotation)
+
+  // 当挂在外墙上的窗帘/推窗器/灯带遇到「智能避让外墙」缩矮时，同步平滑缩放高度与标高，不突兀悬空
+  useFrame(({ camera }, delta) => {
+    if (!rootRef.current) return
+    const shouldShrink =
+      smartWallHide &&
+      Boolean(hostWall) &&
+      (mount === 'wall' || item.typeKey === 'curtain' || item.typeKey === 'smart_window' || item.typeKey === 'light_strip') &&
+      isExteriorWallSmartHidden(hostWall!, bounds, camera.position.x, camera.position.z)
+    const targetScale = shouldShrink ? WALL_HEIGHT_CUTAWAY_M / Math.max(0.5, wallHeightM) : 1
+    const next = THREE.MathUtils.lerp(wallSyncScaleY.current, targetScale, Math.min(1, delta * 9))
+    wallSyncScaleY.current = next
+    rootRef.current.scale.y = next
+    rootRef.current.position.y = elevationM * next
+  })
 
   const lampColor = item.typeKey === 'lamp' ? colorTempToHex(typeof liveValues.color_temp === 'number' ? liveValues.color_temp : 2800) : undefined
   const lampBrightness = typeof liveValues.brightness === 'number' ? liveValues.brightness : 50
@@ -469,6 +495,7 @@ export function ItemModel3D({
 
   return (
     <group
+      ref={rootRef}
       position={[pos.x, elevationM, pos.z]}
       rotation={[0, yaw, 0]}
       onClick={(e) => {
