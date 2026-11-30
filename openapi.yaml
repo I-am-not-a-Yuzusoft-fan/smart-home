@@ -1078,7 +1078,7 @@ paths:
         "200":
           description: 解析与校验结果（confirm / clarify / rejected / unparseable）
         "400":
-          $ref: "#/components/responses/ValidationFailed"
+          $ref: "#/components/responses/InvalidRequest"
         "401":
           $ref: "#/components/responses/Unauthenticated"
 
@@ -1090,7 +1090,7 @@ paths:
         "200":
           description: 逐条执行结果（ok / partial / rejected）
         "400":
-          $ref: "#/components/responses/ValidationFailed"
+          $ref: "#/components/responses/InvalidRequest"
         "401":
           $ref: "#/components/responses/Unauthenticated"
 
@@ -1112,7 +1112,7 @@ paths:
         "204":
           description: 已记录忽略
         "400":
-          $ref: "#/components/responses/ValidationFailed"
+          $ref: "#/components/responses/InvalidRequest"
         "401":
           $ref: "#/components/responses/Unauthenticated"
 
@@ -1130,7 +1130,7 @@ paths:
         "204":
           description: 已记录忽略
         "400":
-          $ref: "#/components/responses/ValidationFailed"
+          $ref: "#/components/responses/InvalidRequest"
         "401":
           $ref: "#/components/responses/Unauthenticated"
 

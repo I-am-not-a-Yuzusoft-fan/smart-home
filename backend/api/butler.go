@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/api/gen"
@@ -372,8 +371,24 @@ type butlerDismissRequest struct {
 	Key string `json:"key"`
 }
 
-// DismissButlerSuggestion 持久化忽略指定习惯建议，后续不再推送（FR-9.5）。
-func (s *Server) DismissButlerSuggestion(w http.ResponseWriter, r *http.Request) {
+// DismissButlerSuggestion 持久化忽略指定习惯建议（路径传 key，匹配 OpenAPI 契约）。
+func (s *Server) DismissButlerSuggestion(w http.ResponseWriter, r *http.Request, key string) {
+	if unescaped, err := url.PathUnescape(strings.TrimSpace(key)); err == nil {
+		key = strings.TrimSpace(unescaped)
+	}
+	s.dismissButlerSuggestionKey(w, r, key)
+}
+
+// DismissButlerSuggestionByBody 持久化忽略指定习惯建议（请求体传 key）。
+func (s *Server) DismissButlerSuggestionByBody(w http.ResponseWriter, r *http.Request) {
+	var body butlerDismissRequest
+	if !decodeJSONBody(w, r, &body) {
+		return
+	}
+	s.dismissButlerSuggestionKey(w, r, strings.TrimSpace(body.Key))
+}
+
+func (s *Server) dismissButlerSuggestionKey(w http.ResponseWriter, r *http.Request, key string) {
 	if s.butler == nil {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -384,20 +399,6 @@ func (s *Server) DismissButlerSuggestion(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	userID := uuid.UUID(acct.ID)
-
-	key := strings.TrimSpace(chi.URLParam(r, "key"))
-	if key != "" {
-		if unescaped, err := url.PathUnescape(key); err == nil {
-			key = strings.TrimSpace(unescaped)
-		}
-	}
-	if key == "" {
-		var body butlerDismissRequest
-		if !decodeJSONBody(w, r, &body) {
-			return
-		}
-		key = strings.TrimSpace(body.Key)
-	}
 	if key == "" || len(key) > 256 {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "建议标识不能为空且长度不超过 256")
 		return
