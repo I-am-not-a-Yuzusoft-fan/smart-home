@@ -32,6 +32,22 @@ func newTestServer(t *testing.T) http.Handler {
 	return newTestServerWith(t, device.NewSimulatorAdapter(10*time.Millisecond, 0), time.Second)
 }
 
+// newMultiAdapterServer 用注册表 + 复合适配器构造服务端，覆盖按 driver 路由的接缝。
+func newMultiAdapterServer(t *testing.T, timeout time.Duration) http.Handler {
+	t.Helper()
+	simAdapter := device.NewSimulatorAdapter(10*time.Millisecond, 0)
+	registry := device.NewRegistry()
+	if err := registry.Register(device.NewSimulatorDriver(simAdapter)); err != nil {
+		t.Fatalf("注册模拟器驱动失败: %v", err)
+	}
+	multi := device.NewMultiAdapter(registry)
+	t.Cleanup(func() {
+		_ = multi.Close()
+		_ = registry.Close()
+	})
+	return newTestServerWith(t, multi, timeout)
+}
+
 // newTestServerWith 允许替换设备适配器与命令超时，用来覆盖失败/超时路径。
 func newTestServerWith(t *testing.T, adapter device.Adapter, timeout time.Duration) http.Handler {
 	t.Helper()

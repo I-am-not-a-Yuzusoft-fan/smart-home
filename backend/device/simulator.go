@@ -22,6 +22,9 @@ type Command struct {
 	Value         any
 	Source        string
 	Driver        string
+	// Binding 是物品的非敏感绑定信息（型号、device id、IP 等），由控制层从 item.attrs.binding 取出。
+	// 凭据不进这里，也不入库。
+	Binding Binding
 }
 
 type Adapter interface {

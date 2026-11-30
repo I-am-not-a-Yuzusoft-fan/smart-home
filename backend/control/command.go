@@ -106,16 +106,18 @@ type SimulatorConfig struct {
 }
 
 func (h *Handler) GetSimulatorConfig() SimulatorConfig {
-	if sim, ok := h.adapter.(*device.SimulatorAdapter); ok && sim != nil {
-		c := sim.Config()
-		return SimulatorConfig{DelayMs: c.DelayMs, FailureRate: c.FailureRate}
+	// 不按具体模拟器类型断言：复合 Adapter 通过可选能力把同一个模拟器透出来。
+	sim, ok := device.AsTunableSimulator(h.adapter)
+	if !ok {
+		return SimulatorConfig{}
 	}
-	return SimulatorConfig{}
+	c := sim.Config()
+	return SimulatorConfig{DelayMs: c.DelayMs, FailureRate: c.FailureRate}
 }
 
 func (h *Handler) UpdateSimulatorConfig(delayMs int, failureRate float64) (SimulatorConfig, bool) {
-	sim, ok := h.adapter.(*device.SimulatorAdapter)
-	if !ok || sim == nil {
+	sim, ok := device.AsTunableSimulator(h.adapter)
+	if !ok {
 		return SimulatorConfig{}, false
 	}
 	c := sim.UpdateConfig(time.Duration(delayMs)*time.Millisecond, failureRate)
@@ -328,7 +330,7 @@ func (h *Handler) Handle(ctx context.Context, command Command) (CommandResult, e
 	value, dispatchErr := h.adapter.Dispatch(execCtx, device.Command{
 		RequestID: command.RequestID, ItemID: command.ItemID,
 		CapabilityKey: command.CapabilityKey, Value: command.Value, Source: source,
-		Driver: typ.Driver.String,
+		Driver: typ.Driver.String, Binding: bindingOf(item.Attrs),
 	})
 	if dispatchErr != nil {
 		status := "failed"
@@ -415,6 +417,34 @@ func text(v pgtype.Text) string {
 	}
 	return ""
 }
+
+// BindingAttrsKey 是 item.attrs 里存放设备连接绑定的键。
+//
+// attrs 是通用 JSONB（未来还可能放材质、模型等展示字段），不能让改一个外观
+// 属性就触发驱动重连；绑定只认这个子对象，且只放非敏感信息。
+const BindingAttrsKey = "binding"
+
+// bindingOf 把物品 attrs 里的 binding 子对象投影成驱动需要的绑定信息。
+// 形状不对时按空绑定处理，由驱动在 Open/Probe 时给出可识别错误。
+func bindingOf(raw json.RawMessage) device.Binding {
+	if len(raw) == 0 {
+		return nil
+	}
+	var attrs map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &attrs); err != nil {
+		return nil
+	}
+	rawBinding, ok := attrs[BindingAttrsKey]
+	if !ok {
+		return nil
+	}
+	var binding device.Binding
+	if err := json.Unmarshal(rawBinding, &binding); err != nil {
+		return nil
+	}
+	return binding
+}
+
 func pgUUID(id uuid.UUID) pgtype.UUID { return pgtype.UUID{Bytes: id, Valid: true} }
 func pgText(v string) pgtype.Text     { return pgtype.Text{String: v, Valid: v != ""} }
 func pgTextPtr(v *string) pgtype.Text {

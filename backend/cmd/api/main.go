@@ -49,10 +49,25 @@ func main() {
 		os.Exit(1)
 	}
 
+	// 驱动注册表：模拟器是内置驱动；米家等插件在各自包里注册，控制层不感知。
 	simAdapter := device.NewSimulatorAdapter(cfg.simulatorDelay, cfg.simulatorFailureRate)
+	registry := device.NewRegistry()
+	if err := registry.Register(device.NewSimulatorDriver(simAdapter)); err != nil {
+		log.Error("注册内置模拟器驱动失败", "err", err)
+		os.Exit(1)
+	}
+	adapter := device.NewMultiAdapter(registry)
+	defer func() {
+		if err := adapter.Close(); err != nil {
+			log.Warn("关闭设备适配器失败", "err", err)
+		}
+		if err := registry.Close(); err != nil {
+			log.Warn("关闭驱动失败", "err", err)
+		}
+	}()
 	commandHandler := control.NewCommandHandler(
 		pool,
-		simAdapter,
+		adapter,
 		cfg.commandTimeout,
 	)
 	hub := api.NewHub(storegen.New(pool))
