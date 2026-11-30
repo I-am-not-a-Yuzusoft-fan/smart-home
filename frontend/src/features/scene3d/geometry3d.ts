@@ -48,7 +48,7 @@ export function computeWallCutouts(wall: Wall, openings: Opening[], wallHeightM:
     const endM = Math.min(lengthM - margin, (op.offset + op.width) * CM_TO_M)
     if (endM - startM < 0.05) continue
 
-    const sillM = Math.max(0, op.sill * CM_TO_M)
+    const sillM = Math.max(0.005, op.sill * CM_TO_M)
     const topM = Math.min(wallHeightM - 0.02, (op.sill + op.height) * CM_TO_M)
     if (topM - sillM < 0.05) continue
 

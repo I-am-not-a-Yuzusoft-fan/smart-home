@@ -2136,15 +2136,17 @@ export default function PlanPage({ user, onSignedOut }: Props) {
             </div>
           </div>
         )}
-        {/* 提示放左上角：仅在编辑模式显示画墙提示，运行模式显示精简操控提示 */}
-        <div
-          className="surface-glass pointer-events-none absolute left-3 top-2.5 rounded-full border px-3 py-1 text-[11px] text-text-muted transition-opacity duration-300"
-          style={{ opacity: hintDimmed ? 0.35 : 0.92 }}
-        >
-          {effectiveMode === 'edit'
-            ? `${arcModifier} 拖出弧 · 拖拽画墙 · Delete 删墙 · 空格平移 · 滚轮缩放 · ? 快捷键`
-            : '点击设备操控 · 空格/中键平移 · 滚轮缩放 · 按 ? 查看快捷键'}
-        </div>
+        {/* 提示放左上角：仅在 2D 视图显示，避免与 3D 顶部视角控制浮条重叠 */}
+        {viewMode === '2d' ? (
+          <div
+            className="surface-glass pointer-events-none absolute left-3 top-2.5 rounded-full border px-3 py-1 text-[11px] text-text-muted transition-opacity duration-300"
+            style={{ opacity: hintDimmed ? 0.35 : 0.92 }}
+          >
+            {effectiveMode === 'edit'
+              ? `${arcModifier} 拖出弧 · 拖拽画墙 · Delete 删墙 · 空格平移 · 滚轮缩放 · ? 快捷键`
+              : '点击设备操控 · 空格/中键平移 · 滚轮缩放 · 按 ? 查看快捷键'}
+          </div>
+        ) : null}
         {effectiveMode === 'edit' && showUnderlay ? (
           <UnderlayPanel
             underlay={plan.underlay}
@@ -2573,6 +2575,10 @@ export default function PlanPage({ user, onSignedOut }: Props) {
           onViewModeChange={(next) => {
             if (next === '3d' && effectiveMode === 'edit') {
               setWorkspaceMode('control')
+              setSelectedId(null)
+              setSelectedRoomHash(null)
+              setArcMode(false)
+              setShowUnderlay(false)
             }
             setViewMode(next)
           }}

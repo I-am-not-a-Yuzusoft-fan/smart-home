@@ -1,4 +1,4 @@
-import { Component, Suspense, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Component, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useFrame } from '@react-three/fiber'
 import { Html, useGLTF } from '@react-three/drei'
 import * as THREE from 'three'
@@ -90,6 +90,8 @@ function ProceduralItemMesh({
   spec,
   widthM,
   depthM,
+  wallHeightM,
+  elevationM,
   isOn,
   liveValues,
   nightMode,
@@ -98,6 +100,8 @@ function ProceduralItemMesh({
   spec: ModelSpec
   widthM: number
   depthM: number
+  wallHeightM: number
+  elevationM: number
   isOn: boolean
   liveValues: Record<string, unknown>
   nightMode: boolean
@@ -228,19 +232,20 @@ function ProceduralItemMesh({
     case 'ac': {
       const mode = typeof liveValues.mode === 'string' ? liveValues.mode : 'cool'
       const ledColor = !isOn ? '#64748b' : mode === 'heat' ? '#f97316' : mode === 'fan' ? '#10b981' : '#38bdf8'
+      const bodyD = Math.max(0.22, depthM)
       return (
         <group>
           <mesh position={[0, 0.16, 0]} castShadow receiveShadow>
-            <boxGeometry args={[Math.max(0.72, widthM), 0.28, Math.max(0.22, depthM)]} />
+            <boxGeometry args={[Math.max(0.72, widthM), 0.28, bodyD]} />
             <meshStandardMaterial color="#f8fafc" roughness={0.35} />
           </mesh>
           {/* 出风口导风板 */}
-          <mesh position={[0, 0.05, depthM * 0.45]} rotation={[isOn ? 0.45 : 0, 0, 0]}>
+          <mesh position={[0, 0.05, bodyD * 0.45]} rotation={[isOn ? 0.45 : 0, 0, 0]}>
             <boxGeometry args={[Math.max(0.62, widthM * 0.88), 0.04, 0.04]} />
             <meshStandardMaterial color="#cbd5e1" />
           </mesh>
           {/* 模式指示灯 */}
-          <mesh position={[widthM * 0.35, 0.18, depthM * 0.51]}>
+          <mesh position={[widthM * 0.35, 0.18, bodyD * 0.51]}>
             <boxGeometry args={[0.08, 0.025, 0.01]} />
             <meshStandardMaterial color={ledColor} emissive={isOn ? ledColor : '#000000'} emissiveIntensity={1.5} />
           </mesh>
@@ -283,7 +288,8 @@ function ProceduralItemMesh({
       const pos = Math.max(0, Math.min(100, numVal('position', 0)))
       const closedFrac = 1 - (pos / 100) * 0.72
       const panelW = (widthM / 2) * closedFrac
-      const h = typeKey === 'curtain' ? 2.25 : 1.15
+      const baseH = typeKey === 'curtain' ? 2.25 : 1.15
+      const h = Math.max(0.32, Math.min(baseH, wallHeightM - elevationM - 0.04))
       const fill = typeKey === 'curtain' ? '#e5ddd3' : '#7dd3fc'
       return (
         <group>
@@ -422,6 +428,15 @@ export function ItemModel3D({
   onSelect,
 }: Props) {
   const [hovered, setHovered] = useState(false)
+
+  useEffect(() => {
+    if (!hovered) return
+    document.body.style.cursor = 'pointer'
+    return () => {
+      document.body.style.cursor = ''
+    }
+  }, [hovered])
+
   const spec = resolveModelSpec(type, item.typeKey)
   const widthM = Math.max(0.12, (type?.defaultWidth ?? 60) * CM_TO_M)
   const depthM = Math.max(0.12, (type?.defaultDepth ?? 60) * CM_TO_M)
@@ -439,6 +454,8 @@ export function ItemModel3D({
       spec={spec}
       widthM={widthM}
       depthM={depthM}
+      wallHeightM={wallHeightM}
+      elevationM={elevationM}
       isOn={isOn}
       liveValues={liveValues}
       nightMode={nightMode}
@@ -459,11 +476,9 @@ export function ItemModel3D({
       onPointerOver={(e) => {
         e.stopPropagation()
         setHovered(true)
-        document.body.style.cursor = 'pointer'
       }}
       onPointerOut={() => {
         setHovered(false)
-        document.body.style.cursor = 'auto'
       }}
     >
       {spec.strategy === 'glb' && spec.glbUrl ? (
