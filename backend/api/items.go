@@ -138,6 +138,10 @@ func (s *Server) CreateItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, msg)
 		return
 	}
+	if msg, ok := validateAttrsNoCredentials(body.Attrs); !ok {
+		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, msg)
+		return
+	}
 	attrs, err := marshalAttrs(body.Attrs)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "attrs 必须是 JSON 对象")
@@ -256,6 +260,10 @@ func (s *Server) UpdateItem(w http.ResponseWriter, r *http.Request, id openapi_t
 		update.Status = status
 	}
 	if body.Attrs != nil {
+		if msg, ok := validateAttrsNoCredentials(body.Attrs); !ok {
+			writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, msg)
+			return
+		}
 		attrs, err := marshalAttrs(body.Attrs)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "attrs 必须是 JSON 对象")
@@ -436,6 +444,51 @@ func itemStatusValue(status *gen.ItemInputStatus) *string {
 	}
 	value := string(*status)
 	return &value
+}
+
+// validateAttrsNoCredentials 守住「凭据不进库」：attrs 是自由 JSONB，
+// 不能靠各处驱动自觉；在写库前统一拒绝 token/password/secret 这类键。
+func validateAttrsNoCredentials(attrs *map[string]interface{}) (string, bool) {
+	if attrs == nil {
+		return "", true
+	}
+	if containsCredentialKey(*attrs) {
+		return "attrs 不能包含 token、password、secret 等凭据：凭据只放本地未入库配置", false
+	}
+	return "", true
+}
+
+func containsCredentialKey(value any) bool {
+	switch v := value.(type) {
+	case map[string]interface{}:
+		for key, child := range v {
+			if isCredentialKey(key) || containsCredentialKey(child) {
+				return true
+			}
+		}
+	case []interface{}:
+		for _, child := range v {
+			if containsCredentialKey(child) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isCredentialKey 覆盖 accessToken / auth_token / apiKey / client_secret 等常见变体，
+// 而不是只认四个精确键名。
+func isCredentialKey(key string) bool {
+	normalized := strings.NewReplacer("_", "", "-", "", " ", "").Replace(strings.ToLower(strings.TrimSpace(key)))
+	if normalized == "" {
+		return false
+	}
+	for _, marker := range []string{"token", "password", "passwd", "secret", "credential", "apikey"} {
+		if strings.Contains(normalized, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func marshalAttrs(attrs *map[string]interface{}) (json.RawMessage, error) {

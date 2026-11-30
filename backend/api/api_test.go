@@ -96,6 +96,7 @@ type commandRow struct {
 	Status    string
 	Error     *string
 	ErrorCode *string
+	Source    string
 }
 
 func commandLogOf(t *testing.T, requestID string) commandRow {
@@ -108,8 +109,8 @@ func commandLogOf(t *testing.T, requestID string) commandRow {
 	defer pool.Close()
 	var row commandRow
 	err = pool.QueryRow(context.Background(),
-		`SELECT status, error, error_code FROM command_log WHERE request_id = $1`, requestID).
-		Scan(&row.Status, &row.Error, &row.ErrorCode)
+		`SELECT status, error, error_code, source FROM command_log WHERE request_id = $1`, requestID).
+		Scan(&row.Status, &row.Error, &row.ErrorCode, &row.Source)
 	if err != nil {
 		t.Fatalf("查询命令 %s 失败: %v", requestID, err)
 	}

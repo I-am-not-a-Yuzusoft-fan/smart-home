@@ -142,13 +142,15 @@ func (h *Handler) CleanupRetention(ctx context.Context) (int64, int64, error) {
 func (h *Handler) Handle(ctx context.Context, command Command) (CommandResult, error) {
 	q := storegen.New(h.pool)
 	requestID := pgUUID(command.RequestID)
-	if existing, err := q.GetCommandByRequestID(ctx, requestID); err == nil {
+	existing, err := q.GetCommandByRequestID(ctx, requestID)
+	switch {
+	case err == nil:
 		if existing.Status == "ok" {
-			var value any
-			_ = json.Unmarshal(existing.Target, &value)
-			return CommandResult{RequestID: command.RequestID, Status: "ok", Value: value}, nil
+			return replayOK(ctx, q, command, existing)
 		}
 		return CommandResult{}, &CommandError{Code: replayErrorCode(existing), Message: text(existing.Error)}
+	case !errors.Is(err, pgx.ErrNoRows):
+		return CommandResult{}, err
 	}
 
 	item, err := q.GetItem(ctx, pgUUID(command.ItemID))
@@ -248,13 +250,36 @@ func (h *Handler) Handle(ctx context.Context, command Command) (CommandResult, e
 	}
 
 	// FR-5.9 手动接管让位：
-	// - 手动命令：先记录 (itemId, capabilityKey) 的手动时刻与本房间环境基线，再下发；
+	// - 手动命令：先落让位记录，让并发自动策略立即让位；命令失败时回滚到之前的记录，
+	//   「点了但设备没响应」不能占据窗口去压后续自动策略。
 	// - 自动策略命令：检查是否仍在 30 分钟让位窗口内且未触发环境突变解除，受抑则拒绝并留痕。
+	var (
+		manualAt        time.Time
+		manualBaseline  policy.EnvReadings
+		manualHasEnv    bool
+		manualPrevious  YieldEntry
+		manualHadPrev   bool
+		manualRecorded  bool
+		manualCommitted bool
+	)
 	if h.yields != nil {
 		now := h.yields.Now()
 		if source == "manual" {
-			baseline, hasBaseline := readRoomEnvReadings(ctx, h.pool, item.RoomHash, false)
-			h.yields.RecordManual(command.ItemID, command.CapabilityKey, baseline, hasBaseline, now)
+			manualAt = now
+			manualBaseline, manualHasEnv = readRoomEnvReadings(ctx, h.pool, item.RoomHash, false)
+			manualPrevious, manualHadPrev = h.yields.Get(command.ItemID, command.CapabilityKey)
+			h.yields.RecordManual(command.ItemID, command.CapabilityKey, manualBaseline, manualHasEnv, manualAt)
+			manualRecorded = true
+			defer func() {
+				if manualRecorded && !manualCommitted {
+					if manualHadPrev {
+						h.yields.RecordManual(command.ItemID, command.CapabilityKey,
+							manualPrevious.Baseline, manualPrevious.HasBaseline, manualPrevious.ManualAt)
+					} else {
+						h.yields.Clear(command.ItemID, command.CapabilityKey)
+					}
+				}
+			}()
 		} else if source == "automation" {
 			if entry, exists := h.yields.Get(command.ItemID, command.CapabilityKey); exists {
 				current, _ := readRoomEnvReadings(ctx, h.pool, item.RoomHash, false)
@@ -336,7 +361,14 @@ func (h *Handler) Handle(ctx context.Context, command Command) (CommandResult, e
 		status := "failed"
 		code := "DEVICE_UNAVAILABLE"
 		message := "设备不可用"
-		if errors.Is(dispatchErr, device.ErrTimeout) {
+		var validationErr *device.ValidationError
+		switch {
+		case errors.As(dispatchErr, &validationErr):
+			// 驱动在进协议前就判定配置/能力不合法：是 400，不是 503。
+			status = "rejected"
+			code = "VALIDATION_FAILED"
+			message = validationErr.Message
+		case errors.Is(dispatchErr, device.ErrTimeout):
 			status = "timeout"
 			code = "DEVICE_TIMEOUT"
 			message = "设备没有响应，请稍后重试"
@@ -354,17 +386,29 @@ func (h *Handler) Handle(ctx context.Context, command Command) (CommandResult, e
 		return CommandResult{}, &CommandError{Code: code, Message: message}
 	}
 
+	// 能回读的驱动返回 ReportedValue：状态/历史/广播的来源是 device 实测值，
+	// 而不是「命令已发送」的执行者来源。只发不读的驱动仍沿用 manual/automation。
+	reported := false
+	if reportedValue, ok := value.(device.ReportedValue); ok {
+		value = reportedValue.Value
+		reported = true
+	}
+	stateSource := source
+	if reported {
+		stateSource = "device"
+	}
+
 	valueJSON, _ := json.Marshal(value)
 	completedAt := time.Now()
 	if err := txq.UpsertState(ctx, storegen.UpsertStateParams{
 		ItemID: pgUUID(command.ItemID), CapabilityKey: command.CapabilityKey,
-		Value: valueJSON, Source: source, UpdatedAt: pgTime(completedAt),
+		Value: valueJSON, Source: stateSource, UpdatedAt: pgTime(completedAt),
 	}); err != nil {
 		return CommandResult{}, err
 	}
 	if err := txq.InsertHistory(ctx, storegen.InsertHistoryParams{
 		ItemID: pgUUID(command.ItemID), CapabilityKey: command.CapabilityKey,
-		Value: valueJSON, Source: source, RecordedAt: pgTime(completedAt),
+		Value: valueJSON, Source: stateSource, RecordedAt: pgTime(completedAt),
 	}); err != nil {
 		return CommandResult{}, err
 	}
@@ -377,10 +421,13 @@ func (h *Handler) Handle(ctx context.Context, command Command) (CommandResult, e
 	if err := tx.Commit(ctx); err != nil {
 		return CommandResult{}, err
 	}
+	if manualRecorded {
+		manualCommitted = true
+	}
 	if h.broadcaster != nil {
 		h.broadcaster.Broadcast(StateMessage{
 			ItemID: command.ItemID, CapabilityKey: command.CapabilityKey,
-			Value: value, Source: source, UpdatedAt: completedAt,
+			Value: value, Source: stateSource, UpdatedAt: completedAt,
 		})
 	}
 	return CommandResult{RequestID: command.RequestID, Status: "ok", Value: value}, nil
@@ -392,6 +439,33 @@ type CommandError struct {
 }
 
 func (e *CommandError) Error() string { return e.Message }
+
+// replayOK 返回首次成功命令的幂等结果。
+//
+// 回读驱动可能返回与 target 不同的实测值（例如按协议档位收敛），而 command_log
+// 只存 target。重放时优先读当前 capability_state，至少不会退回 target；
+// 若两次请求之间状态被别的命令更新，返回的是更新后的已确认值（当前实现不持久化
+// 首次结果，严格幂等需要额外的结果列/表，本 spec 不新增迁移）。状态读不到再退回 target。
+func replayOK(ctx context.Context, q *storegen.Queries, command Command, existing storegen.GetCommandByRequestIDRow) (CommandResult, error) {
+	var value any
+	found := false
+	if existing.ItemID.Valid && existing.CapabilityKey.Valid {
+		if state, err := q.GetState(ctx, storegen.GetStateParams{
+			ItemID:        existing.ItemID,
+			CapabilityKey: existing.CapabilityKey.String,
+		}); err == nil {
+			if err := json.Unmarshal(state.Value, &value); err == nil {
+				found = true
+			}
+		}
+	}
+	if !found {
+		if err := json.Unmarshal(existing.Target, &value); err != nil {
+			return CommandResult{}, err
+		}
+	}
+	return CommandResult{RequestID: command.RequestID, Status: "ok", Value: value}, nil
+}
 
 // replayErrorCode 返回首次执行时的错误码。
 // 老数据没有 error_code 列，退回按 status 推一个最接近的码。

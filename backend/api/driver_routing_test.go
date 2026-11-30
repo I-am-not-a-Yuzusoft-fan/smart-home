@@ -12,9 +12,10 @@ import (
 )
 
 type stateRow struct {
-	CapabilityKey string `json:"capabilityKey"`
-	Value         any    `json:"value"`
-	Source        string `json:"source"`
+	CapabilityKey string    `json:"capabilityKey"`
+	Value         any       `json:"value"`
+	Source        string    `json:"source"`
+	UpdatedAt     time.Time `json:"updatedAt"`
 }
 
 func itemStates(t *testing.T, h http.Handler, cookie *http.Cookie, itemID string) []stateRow {

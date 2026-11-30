@@ -17,6 +17,7 @@ import (
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/api"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/control"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device"
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device/mijialan"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/policy"
 	itemstore "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 	storegen "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store/gen"
@@ -56,6 +57,12 @@ func main() {
 		log.Error("注册内置模拟器驱动失败", "err", err)
 		os.Exit(1)
 	}
+	// 米家台灯插件：#78 使用本地测试设备，#80 再替换为真实局域网传输。
+	if err := registry.Register(mijialan.NewDriver()); err != nil {
+		log.Error("注册 mijia-lan 驱动失败", "err", err)
+		os.Exit(1)
+	}
+	log.Info("已注册设备驱动", "drivers", registry.Names())
 	adapter := device.NewMultiAdapter(registry)
 	defer func() {
 		if err := adapter.Close(); err != nil {

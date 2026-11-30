@@ -1,0 +1,180 @@
+package mijialan
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device"
+)
+
+func dispatch(t *testing.T, adapter *Adapter, key string, value any) any {
+	t.Helper()
+	result, err := adapter.Dispatch(context.Background(), device.Command{
+		RequestID: uuid.New(), ItemID: uuid.New(), CapabilityKey: key, Value: value,
+	})
+	if err != nil {
+		t.Fatalf("能力项 %q 下发失败: %v", key, err)
+	}
+	reported, ok := result.(device.ReportedValue)
+	if !ok {
+		t.Fatalf("能力项 %q 应返回设备回读值，实际 %T %v", key, result, result)
+	}
+	return reported.Value
+}
+
+func TestAdapterMapsCapabilitiesAndReportsBack(t *testing.T) {
+	transport := NewTestTransport()
+	adapter := NewAdapter(transport)
+
+	if got := dispatch(t, adapter, "on", true); got != true {
+		t.Fatalf("on 回读应为 true，实际 %#v", got)
+	}
+	if state := transport.State(); !state.Power {
+		t.Fatalf("测试设备应已开灯，实际 %+v", state)
+	}
+	if got := dispatch(t, adapter, "brightness", float64(60)); got != 60 {
+		t.Fatalf("brightness 回读应为 60，实际 %#v", got)
+	}
+	if got := dispatch(t, adapter, "color_temp", float64(5000)); got != 5000 {
+		t.Fatalf("color_temp 回读应为 5000，实际 %#v", got)
+	}
+
+	state := transport.State()
+	if state.Brightness != 60 || state.ColorTemp != 5000 {
+		t.Fatalf("测试设备状态未更新: %+v", state)
+	}
+}
+
+func TestAdapterClampsProtocolUnits(t *testing.T) {
+	transport := NewTestTransport()
+	adapter := NewAdapter(transport)
+
+	if got := dispatch(t, adapter, "brightness", float64(0)); got != 1 {
+		t.Fatalf("brightness 0 应映射到协议最低档 1，实际 %#v", got)
+	}
+	if got := dispatch(t, adapter, "brightness", float64(120)); got != 100 {
+		t.Fatalf("brightness 120 应收敛到 100，实际 %#v", got)
+	}
+	if got := dispatch(t, adapter, "color_temp", float64(2000)); got != 2700 {
+		t.Fatalf("color_temp 2000 应收敛到 2700，实际 %#v", got)
+	}
+	if got := dispatch(t, adapter, "color_temp", float64(7000)); got != 6500 {
+		t.Fatalf("color_temp 7000 应收敛到 6500，实际 %#v", got)
+	}
+}
+
+func TestAdapterRejectsUnknownCapabilityAndBadValues(t *testing.T) {
+	adapter := NewAdapter(NewTestTransport())
+
+	_, err := adapter.Dispatch(context.Background(), device.Command{
+		RequestID: uuid.New(), ItemID: uuid.New(), CapabilityKey: "fan_speed", Value: "high",
+	})
+	if err == nil || !strings.Contains(err.Error(), "不支持能力项") {
+		t.Fatalf("未知能力项应被拒绝，实际 %v", err)
+	}
+	assertValidationError(t, err)
+
+	for _, tc := range []struct {
+		key   string
+		value any
+	}{
+		{"on", "true"},
+		{"brightness", "50"},
+		{"color_temp", nil},
+	} {
+		if _, err := adapter.Dispatch(context.Background(), device.Command{
+			RequestID: uuid.New(), ItemID: uuid.New(), CapabilityKey: tc.key, Value: tc.value,
+		}); err == nil {
+			t.Fatalf("能力项 %q 的错误值 %#v 应被拒绝", tc.key, tc.value)
+		} else {
+			assertValidationError(t, err)
+		}
+	}
+}
+
+func assertValidationError(t *testing.T, err error) {
+	t.Helper()
+	var validationErr *device.ValidationError
+	if !errors.As(err, &validationErr) {
+		t.Fatalf("应为 *device.ValidationError，实际 %T %v", err, err)
+	}
+}
+
+func TestAdapterNormalizesOfflineAndTimeoutWithoutChangingState(t *testing.T) {
+	transport := NewTestTransport()
+	adapter := NewAdapter(transport)
+
+	for _, tc := range []struct {
+		mode Mode
+		err  error
+	}{
+		{ModeOffline, device.ErrUnavailable},
+		{ModeTimeout, device.ErrTimeout},
+	} {
+		transport.SetMode(tc.mode)
+		_, err := adapter.Dispatch(context.Background(), device.Command{
+			RequestID: uuid.New(), ItemID: uuid.New(), CapabilityKey: "on", Value: true,
+		})
+		if !errors.Is(err, tc.err) {
+			t.Fatalf("%s 应归一化为 %v，实际 %v", tc.mode, tc.err, err)
+		}
+		if state := transport.State(); state.Power {
+			t.Fatalf("%s 时不应改状态: %+v", tc.mode, state)
+		}
+	}
+}
+
+func TestDriverNameRegistryAndProbe(t *testing.T) {
+	driver := NewDriver()
+	if driver.Name() != DriverName {
+		t.Fatalf("驱动名应为 %q，实际 %q", DriverName, driver.Name())
+	}
+	registry := device.NewRegistry()
+	if err := registry.Register(driver); err != nil {
+		t.Fatalf("注册 mijia-lan 驱动失败: %v", err)
+	}
+	if got, ok := registry.Get(DriverName); !ok || got.Name() != DriverName {
+		t.Fatalf("注册表应能识别 %q: %v %v", DriverName, got, ok)
+	}
+
+	result, err := driver.Probe(context.Background(), device.Binding{})
+	if err != nil || !result.OK {
+		t.Fatalf("在线测试设备探测应成功，实际 %+v %v", result, err)
+	}
+
+	offline := NewDriverWithTransport(func(device.Binding) Transport {
+		transport := NewTestTransport()
+		transport.SetMode(ModeOffline)
+		return transport
+	})
+	result, err = offline.Probe(context.Background(), device.Binding{})
+	if err != nil || result.OK || result.Code != "DEVICE_UNAVAILABLE" {
+		t.Fatalf("离线测试设备探测应区分 DEVICE_UNAVAILABLE，实际 %+v %v", result, err)
+	}
+}
+
+func TestDriverRejectsCredentialInBinding(t *testing.T) {
+	driver := NewDriver()
+	_, err := driver.Open(context.Background(), device.Binding{"token": "super-secret-token"})
+	if err == nil {
+		t.Fatal("绑定里出现 token 应被拒绝")
+	}
+	assertValidationError(t, err)
+	if strings.Contains(err.Error(), "super-secret-token") {
+		t.Fatalf("错误信息不能回显凭据: %v", err)
+	}
+	if _, err := driver.Open(context.Background(), device.Binding{"model": 42}); err == nil {
+		t.Fatal("绑定字段类型错误应被拒绝")
+	} else {
+		assertValidationError(t, err)
+	}
+	if _, err := driver.Open(context.Background(), device.Binding{
+		"model": "mjctd02yl", "deviceId": "123", "ip": "192.168.1.20",
+	}); err != nil {
+		t.Fatalf("合法绑定应能打开适配器: %v", err)
+	}
+}
