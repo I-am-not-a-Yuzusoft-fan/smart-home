@@ -1,12 +1,23 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { useFrame } from '@react-three/fiber'
 import * as THREE from 'three'
 import type { Opening, Plan, Room, Wall } from '../../api/client.ts'
 import { getWallTextureSpec, resolveRoomTextureSpec, type TextureAssetKey } from '../assets/textures.ts'
-import { CM_TO_M, computeWallCutouts, sampleArcWallCenterlineM } from './geometry3d.ts'
+import {
+  CM_TO_M,
+  WALL_HEIGHT_CUTAWAY_M,
+  WALL_HEIGHT_FULL_M,
+  computeWallCutouts,
+  sampleArcWallCenterlineM,
+  type PlanBoundsM,
+} from './geometry3d.ts'
+
+export type WallViewMode = 'smart' | 'full' | 'cutaway'
 
 type Props = {
   plan: Plan
-  wallHeightM: number
+  bounds: PlanBoundsM
+  wallMode: WallViewMode
   nightMode: boolean
   isDarkTheme: boolean
 }
@@ -107,18 +118,57 @@ function StraightWall3D({
   wallHeightM,
   wallTexture,
   wallTint,
+  capColor,
+  smartHide,
+  bounds,
 }: {
   wall: Wall
   openings: Opening[]
   wallHeightM: number
   wallTexture?: THREE.Texture
   wallTint: string
+  capColor: string
+  smartHide: boolean
+  bounds: PlanBoundsM
 }) {
   const dx = (wall.bx - wall.ax) * CM_TO_M
   const dz = (wall.by - wall.ay) * CM_TO_M
   const lengthM = Math.hypot(dx, dz)
   const thickM = Math.max(0.06, wall.thickness * CM_TO_M)
   const yaw = -Math.atan2(dz, dx)
+
+  // blueprint3d 风格智能避让：检测是否为外墙（中点靠近户型外包围盒边界），若是且面向相机则平滑缩矮
+  const midX = ((wall.ax + wall.bx) / 2) * CM_TO_M
+  const midZ = ((wall.ay + wall.by) / 2) * CM_TO_M
+  const isExterior =
+    Math.abs(midX - bounds.minX) < 0.25 ||
+    Math.abs(midX - bounds.maxX) < 0.25 ||
+    Math.abs(midZ - bounds.minZ) < 0.25 ||
+    Math.abs(midZ - bounds.maxZ) < 0.25
+
+  const groupRef = useRef<THREE.Group>(null)
+  const currentScaleY = useRef(1)
+
+  useFrame(({ camera }, delta) => {
+    if (!groupRef.current) return
+    let targetScale = 1
+    if (smartHide && isExterior) {
+      // 外法线指向户型外侧（从户型中心指向墙中点）
+      const outX = midX - bounds.centerX
+      const outZ = midZ - bounds.centerZ
+      const outLen = Math.hypot(outX, outZ) || 1
+      const camX = camera.position.x - midX
+      const camZ = camera.position.z - midZ
+      const camLen = Math.hypot(camX, camZ) || 1
+      const dot = (outX / outLen) * (camX / camLen) + (outZ / outLen) * (camZ / camLen)
+      if (dot > 0.22) {
+        targetScale = WALL_HEIGHT_CUTAWAY_M / Math.max(0.5, wallHeightM)
+      }
+    }
+    const next = THREE.MathUtils.lerp(currentScaleY.current, targetScale, Math.min(1, delta * 9))
+    currentScaleY.current = next
+    groupRef.current.scale.y = next
+  })
 
   const cutouts = useMemo(
     () => computeWallCutouts(wall, openings, wallHeightM),
@@ -161,7 +211,7 @@ function StraightWall3D({
   if (!geometry) return null
 
   return (
-    <group position={[wall.ax * CM_TO_M, 0, wall.ay * CM_TO_M]} rotation={[0, yaw, 0]}>
+    <group ref={groupRef} position={[wall.ax * CM_TO_M, 0, wall.ay * CM_TO_M]} rotation={[0, yaw, 0]}>
       <mesh geometry={geometry} castShadow receiveShadow>
         <meshStandardMaterial
           map={wallTexture ?? null}
@@ -169,6 +219,11 @@ function StraightWall3D({
           roughness={0.88}
           metalness={0.02}
         />
+      </mesh>
+      {/* 建筑剖面墙顶封顶线（Wall Top Cap），增强鸟瞰户型轮廓可读性 */}
+      <mesh position={[lengthM / 2, wallHeightM + 0.012, 0]}>
+        <boxGeometry args={[lengthM + thickM * 0.6, 0.024, thickM + 0.014]} />
+        <meshStandardMaterial color={capColor} roughness={0.65} />
       </mesh>
 
       {/* 门窗洞口装饰框、半透明玻璃与木门扇 */}
@@ -292,10 +347,12 @@ function ArcWall3D({
   )
 }
 
-export function RoomMeshes3D({ plan, wallHeightM, nightMode, isDarkTheme }: Props) {
+export function RoomMeshes3D({ plan, bounds, wallMode, nightMode, isDarkTheme }: Props) {
   const textures = useThreeTextures()
   const wallSpec = getWallTextureSpec()
   const wallTint = nightMode || isDarkTheme ? '#cbd5e1' : wallSpec.fallbackColor
+  const capColor = nightMode || isDarkTheme ? '#334155' : '#475569'
+  const wallHeightM = wallMode === 'cutaway' ? WALL_HEIGHT_CUTAWAY_M : WALL_HEIGHT_FULL_M
 
   return (
     <group>
@@ -312,7 +369,7 @@ export function RoomMeshes3D({ plan, wallHeightM, nightMode, isDarkTheme }: Prop
         )
       })}
 
-      {/* 墙体（直墙挖门窗洞 + 弧墙挤出） */}
+      {/* 墙体（直墙挖门窗洞 + 建筑封顶边 + 智能外墙避让 + 弧墙挤出） */}
       {plan.walls.map((wall) =>
         Math.abs(wall.arcExtent) >= 0.5 ? (
           <ArcWall3D
@@ -330,6 +387,9 @@ export function RoomMeshes3D({ plan, wallHeightM, nightMode, isDarkTheme }: Prop
             wallHeightM={wallHeightM}
             wallTexture={textures.wall_plaster}
             wallTint={wallTint}
+            capColor={capColor}
+            smartHide={wallMode === 'smart'}
+            bounds={bounds}
           />
         ),
       )}

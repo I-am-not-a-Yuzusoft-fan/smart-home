@@ -5,6 +5,7 @@ import { Box, Eye, Layers, Moon, Sun, Tag } from 'lucide-react'
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib'
 import type { Item, ItemType, Plan } from '../../api/client.ts'
 import { liveValuesFor, stateSummary } from '../control/live.ts'
+import { resolveTabletopElevationM } from '../plan/collision.ts'
 import { useThemeStore } from '../../lib/themeStore.ts'
 import { useLiveStore } from '../../store/liveState.ts'
 import {
@@ -14,7 +15,7 @@ import {
   type PlanBoundsM,
 } from './geometry3d.ts'
 import { ItemModel3D } from './ItemModel3D.tsx'
-import { RoomMeshes3D } from './RoomMeshes3D.tsx'
+import { RoomMeshes3D, type WallViewMode } from './RoomMeshes3D.tsx'
 
 export type CameraPreset = 'isometric' | 'top' | 'indoor'
 
@@ -121,7 +122,7 @@ export default function Canvas3D({
   onSelectItem,
   onFallbackTo2D,
 }: Props) {
-  const [cutaway, setCutaway] = useState(false)
+  const [wallMode, setWallMode] = useState<WallViewMode>('smart')
   const [nightMode, setNightMode] = useState(false)
   const [showAllLabels, setShowAllLabels] = useState(false)
   const [preset, setPreset] = useState<CameraPreset>('isometric')
@@ -149,7 +150,7 @@ export default function Canvas3D({
     )
   }
 
-  const wallHeightM = cutaway ? WALL_HEIGHT_CUTAWAY_M : WALL_HEIGHT_FULL_M
+  const wallHeightM = wallMode === 'cutaway' ? WALL_HEIGHT_CUTAWAY_M : WALL_HEIGHT_FULL_M
   const isDarkTheme = theme === 'ark-hud'
   const effectiveNight = nightMode || isDarkTheme
 
@@ -202,17 +203,28 @@ export default function Canvas3D({
 
           <span className="mx-0.5 h-3.5 w-px bg-border-default" />
 
-          <button
-            type="button"
-            onClick={() => setCutaway((v) => !v)}
-            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
-              cutaway ? 'bg-accent text-white' : 'text-text-secondary hover:bg-bg-subtle'
-            }`}
-            title="在完整层高 (2.8m) 与矮墙剖面 (1.15m) 之间切换，避免外墙遮挡"
-          >
-            <Layers className="h-3 w-3" />
-            <span>{cutaway ? '矮墙剖面' : '完整墙高'}</span>
-          </button>
+          <div className="inline-flex items-center rounded-md bg-bg-subtle p-0.5">
+            {(
+              [
+                ['smart', '智能避让'],
+                ['full', '完整墙高'],
+                ['cutaway', '矮墙剖面'],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setWallMode(id)}
+                className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors ${
+                  wallMode === id ? 'bg-accent text-white' : 'text-text-secondary hover:text-text-primary'
+                }`}
+                title="智能避让：旋转视角时自动降低挡在镜头前的近处外墙"
+              >
+                {id === 'smart' ? <Layers className="h-3 w-3" /> : null}
+                <span>{label}</span>
+              </button>
+            ))}
+          </div>
 
           <button
             type="button"
@@ -276,7 +288,8 @@ export default function Canvas3D({
 
           <RoomMeshes3D
             plan={plan}
-            wallHeightM={wallHeightM}
+            bounds={bounds}
+            wallMode={wallMode}
             nightMode={nightMode}
             isDarkTheme={isDarkTheme}
           />
@@ -286,12 +299,14 @@ export default function Canvas3D({
             const vals = item.kind === 'device' ? liveValuesFor(liveStates, item.id, typ, nowMs) : {}
             const isOn = vals.power === true || vals.on === true
             const summary = item.kind === 'device' ? stateSummary(typ, vals) : ''
+            const tabletopElevM = resolveTabletopElevationM(item, items, typeByKey)
             return (
               <ItemModel3D
                 key={item.id}
                 item={item}
                 type={typ}
                 wallHeightM={wallHeightM}
+                extraElevationM={tabletopElevM}
                 isOn={isOn}
                 liveValues={vals}
                 summary={summary}

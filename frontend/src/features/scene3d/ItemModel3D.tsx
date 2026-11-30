@@ -16,6 +16,7 @@ type Props = {
   item: Item
   type?: ItemType
   wallHeightM: number
+  extraElevationM?: number
   isOn: boolean
   liveValues: Record<string, unknown>
   summary: string
@@ -419,6 +420,7 @@ export function ItemModel3D({
   item,
   type,
   wallHeightM,
+  extraElevationM = 0,
   isOn,
   liveValues,
   summary,
@@ -442,7 +444,7 @@ export function ItemModel3D({
   const depthM = Math.max(0.12, (type?.defaultDepth ?? 60) * CM_TO_M)
   const mount = type?.mount ?? 'floor'
   const pos = planPointTo3D(item.x, item.y)
-  const elevationM = computeItemElevationM(item.typeKey, mount, wallHeightM)
+  const elevationM = computeItemElevationM(item.typeKey, mount, wallHeightM) + extraElevationM
   const yaw = planRotationTo3DYaw(item.rotation)
 
   const lampColor = item.typeKey === 'lamp' ? colorTempToHex(typeof liveValues.color_temp === 'number' ? liveValues.color_temp : 2800) : undefined

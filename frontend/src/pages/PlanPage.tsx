@@ -60,6 +60,7 @@ import { resolveRoomTextureSpec, useFloorTextureImages } from '../features/asset
 import MascotLayer from '../features/mascot/MascotLayer.tsx'
 import ModesPanel from '../features/modes/ModesPanel.tsx'
 import { ItemArtwork2D } from '../features/plan/itemArtwork2d.tsx'
+import { checkItemPlacementCollision, snapFloorItemToWall } from '../features/plan/collision.ts'
 import { useThemeStore } from '../lib/themeStore.ts'
 import { useCanvasTheme, type CanvasTheme } from '../lib/useCanvasTheme.ts'
 
@@ -1655,14 +1656,54 @@ export default function PlanPage({ user, onSignedOut }: Props) {
       }
       return
     }
-    const inferredRoom = inferNamedRoom(x, y)
+    const forcePlace = Boolean((e.evt as MouseEvent | undefined)?.altKey)
+    const typ = typeByKey.get(item.typeKey)
+    let finalX = x
+    let finalY = y
+    let finalRot = item.rotation
+    if (!forcePlace && typ) {
+      const snapped = snapFloorItemToWall(
+        item.typeKey,
+        x,
+        y,
+        typ.defaultDepth,
+        item.rotation,
+        planRef.current.walls,
+      )
+      if (snapped.snapped) {
+        finalX = Math.round(snapped.x)
+        finalY = Math.round(snapped.y)
+        finalRot = snapped.rotation
+        node.position({ x: finalX, y: finalY })
+      }
+      const check = checkItemPlacementCollision(
+        { id: item.id, typeKey: item.typeKey, x: finalX, y: finalY, rotation: finalRot },
+        items,
+        planRef.current.walls,
+        planRef.current.openings,
+        typeByKey,
+      )
+      if (!check.ok) {
+        node.position({ x: item.x, y: item.y })
+        toast.warning(`${check.reason}（按住 Alt 可强制放置）`)
+        return
+      }
+    }
+    const inferredRoom = inferNamedRoom(finalX, finalY)
     setItems((current) =>
       current.map((row) =>
-        row.id === item.id ? { ...row, x, y, ...(inferredRoom ? { roomHash: inferredRoom } : {}) } : row,
+        row.id === item.id
+          ? { ...row, x: finalX, y: finalY, rotation: finalRot, ...(inferredRoom ? { roomHash: inferredRoom } : {}) }
+          : row,
       ),
     )
     try {
-      await updateItemFields(item.id, { x, y, ...(inferredRoom ? { roomHash: inferredRoom } : {}) })
+      await updateItemFields(item.id, {
+        x: finalX,
+        y: finalY,
+        rotation: finalRot,
+        ...(inferredRoom ? { roomHash: inferredRoom } : {}),
+      })
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存物品位置失败')
       void load()
@@ -1713,8 +1754,38 @@ export default function PlanPage({ user, onSignedOut }: Props) {
       return
     }
     try {
-      const inferredRoom = inferNamedRoom(x, y)
-      const created = await createItem({ typeKey, name: typ.name, roomHash: inferredRoom, x, y, rotation: 0 })
+      const forcePlace = e.altKey
+      let finalX = x
+      let finalY = y
+      let finalRot = 0
+      if (!forcePlace) {
+        const snapped = snapFloorItemToWall(typeKey, x, y, typ.defaultDepth, 0, planRef.current.walls)
+        if (snapped.snapped) {
+          finalX = Math.round(snapped.x)
+          finalY = Math.round(snapped.y)
+          finalRot = snapped.rotation
+        }
+        const check = checkItemPlacementCollision(
+          { typeKey, x: finalX, y: finalY, rotation: finalRot },
+          items,
+          planRef.current.walls,
+          planRef.current.openings,
+          typeByKey,
+        )
+        if (!check.ok) {
+          toast.warning(`无法放置：${check.reason}（按住 Alt 可强制放置）`)
+          return
+        }
+      }
+      const inferredRoom = inferNamedRoom(finalX, finalY)
+      const created = await createItem({
+        typeKey,
+        name: typ.name,
+        roomHash: inferredRoom,
+        x: finalX,
+        y: finalY,
+        rotation: finalRot,
+      })
       setItems((current) => [...current, created])
       setSelectedItemId(created.id)
       setSelectedId(null)
