@@ -1,8 +1,8 @@
 // Package mijialan 是米家 Wi-Fi/MIoT 台灯的编译期驱动插件。
 //
 // 它只实现设备层契约：由控制层按 item_type.driver=mijia-lan 路由命令，
-// 插件本身不写数据库、不广播、不直接暴露 HTTP。传输层可替换：#78 默认用
-// 进程内测试设备，#80 再替换为真实局域网协议。
+// 插件本身不写数据库、不广播、不直接暴露 HTTP。传输层可替换：当前默认用
+// 进程内测试设备；真实硬件（MJTD01SYL）核验后暂缓，详见 docs/notes/13。
 package mijialan
 
 import (
@@ -16,6 +16,12 @@ import (
 // DriverName 是 item_type.driver 上的稳定驱动名。
 const DriverName = "mijia-lan"
 
+// Options 是驱动的可注入依赖；#80 用真实传输替换 NewTransport。
+type Options struct {
+	NewTransport func(binding device.Binding) Transport
+	Tokens       TokenStore
+}
+
 // Driver 是米家台灯驱动工厂。
 type Driver struct {
 	newTransport func(binding device.Binding) Transport
@@ -23,23 +29,31 @@ type Driver struct {
 
 // NewDriver 构造默认驱动：使用进程内本地测试设备，不依赖真实硬件。
 func NewDriver() *Driver {
-	return NewDriverWithTransport(func(device.Binding) Transport {
-		return NewTestTransport()
-	})
+	return NewDriverWithOptions(Options{})
 }
 
-// NewDriverWithTransport 允许 #80 或测试替换传输层。
-func NewDriverWithTransport(factory func(binding device.Binding) Transport) *Driver {
+// NewDriverWithOptions 允许注入传输工厂与本地 token 存储。
+func NewDriverWithOptions(options Options) *Driver {
+	factory := options.NewTransport
 	if factory == nil {
-		factory = func(device.Binding) Transport { return NewTestTransport() }
+		factory = func(device.Binding) Transport {
+			transport := NewTestTransport()
+			transport.SetTokenStore(options.Tokens)
+			return transport
+		}
 	}
 	return &Driver{newTransport: factory}
+}
+
+// NewDriverWithTransport 允许 #80 或测试只替换传输层。
+func NewDriverWithTransport(factory func(binding device.Binding) Transport) *Driver {
+	return NewDriverWithOptions(Options{NewTransport: factory})
 }
 
 func (d *Driver) Name() string { return DriverName }
 
 func (d *Driver) Probe(ctx context.Context, binding device.Binding) (device.ProbeResult, error) {
-	if err := validateBinding(binding); err != nil {
+	if err := validateProbeBinding(binding); err != nil {
 		return device.ProbeResult{}, err
 	}
 	transport := d.newTransport(binding)
@@ -51,7 +65,8 @@ func (d *Driver) Probe(ctx context.Context, binding device.Binding) (device.Prob
 }
 
 func (d *Driver) Open(_ context.Context, binding device.Binding) (device.Adapter, error) {
-	if err := validateBinding(binding); err != nil {
+	// 未完成型号/deviceId/IP 接线的设备不进入控制路径；前端也不显示控制。
+	if err := validateProbeBinding(binding); err != nil {
 		return nil, err
 	}
 	transport := d.newTransport(binding)
@@ -62,6 +77,20 @@ func (d *Driver) Open(_ context.Context, binding device.Binding) (device.Adapter
 }
 
 func (d *Driver) Close() error { return nil }
+
+// validateProbeBinding 在通用绑定校验之外要求接入向导的三个必填项。
+func validateProbeBinding(binding device.Binding) error {
+	if err := validateBinding(binding); err != nil {
+		return err
+	}
+	for _, key := range []string{"model", "deviceId", "ip"} {
+		value, ok := binding[key].(string)
+		if !ok || strings.TrimSpace(value) == "" {
+			return device.NewValidationError("接入绑定缺少 %s", key)
+		}
+	}
+	return nil
+}
 
 // validateBinding 守住「绑定只放非敏感信息」：token 必须留在本地未入库配置。
 // #78 的本地测试设备不要求 model/deviceId/ip；#79 的接入向导会补必填校验。

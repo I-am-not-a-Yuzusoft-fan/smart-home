@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"syscall"
 	"time"
@@ -57,8 +58,14 @@ func main() {
 		log.Error("注册内置模拟器驱动失败", "err", err)
 		os.Exit(1)
 	}
-	// 米家台灯插件：#78 使用本地测试设备，#80 再替换为真实局域网传输。
-	if err := registry.Register(mijialan.NewDriver()); err != nil {
+	// 米家台灯插件：当前用本地测试设备跑通接入/探测。真实硬件（MJTD01SYL）核验后暂缓：
+	// 该型号是 Yeelight 系，只有部分固件可开 LAN Control，否则只剩 HomeKit；见 docs/notes/13。
+	// token 只从本地未入库文件读取；本地测试设备不做 token 校验，真实传输将来再用它认证。
+	tokenFile := env("MIJIA_CREDENTIALS_FILE", filepath.Join(".cache", "mijia-credentials.json"))
+	log.Info("米家凭据文件", "path", tokenFile)
+	if err := registry.Register(mijialan.NewDriverWithOptions(mijialan.Options{
+		Tokens: mijialan.NewFileTokenStore(tokenFile),
+	})); err != nil {
 		log.Error("注册 mijia-lan 驱动失败", "err", err)
 		os.Exit(1)
 	}

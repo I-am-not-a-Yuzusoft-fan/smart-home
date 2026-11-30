@@ -2,6 +2,8 @@ package mijialan
 
 import (
 	"context"
+	"net"
+	"strings"
 	"sync"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device"
@@ -24,6 +26,18 @@ type TestTransport struct {
 	state  State
 	mode   Mode
 	closed bool
+
+	// 测试用：只有设置了 validToken 才校验 token，方便本地零配置演示；
+	// API/单测用 SetValidToken + TokenStore 模拟 token 缺失/错误。
+	tokens     TokenStore
+	validToken string
+}
+
+// supportedModels 是本地测试设备认可的型号。真实支持范围由 #80 按硬件核实。
+var supportedModels = map[string]bool{
+	"mjtd01yl":  true,
+	"mjtd02yl":  true,
+	"test-lamp": true,
 }
 
 // NewTestTransport 返回一台初始为关、亮度 50、色温 4500K 的测试台灯。
@@ -32,6 +46,20 @@ func NewTestTransport() *TestTransport {
 		state: State{Power: false, Brightness: 50, ColorTemp: 4500},
 		mode:  ModeOnline,
 	}
+}
+
+// SetTokenStore 让测试设备按 deviceId 读取本地 token。
+func (t *TestTransport) SetTokenStore(store TokenStore) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.tokens = store
+}
+
+// SetValidToken 开启测试 token 校验；空字符串表示不校验（本地演示）。
+func (t *TestTransport) SetValidToken(token string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.validToken = token
 }
 
 // SetMode 切换在线/离线/超时，供演示与测试失败路径。
@@ -55,7 +83,7 @@ func (t *TestTransport) State() State {
 	return t.state
 }
 
-func (t *TestTransport) Probe(_ context.Context, _ device.Binding) (device.ProbeResult, error) {
+func (t *TestTransport) Probe(_ context.Context, binding device.Binding) (device.ProbeResult, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closed {
@@ -66,9 +94,28 @@ func (t *TestTransport) Probe(_ context.Context, _ device.Binding) (device.Probe
 		return device.ProbeResult{OK: false, Code: "DEVICE_UNAVAILABLE", Message: "测试设备离线"}, nil
 	case ModeTimeout:
 		return device.ProbeResult{OK: false, Code: "DEVICE_TIMEOUT", Message: "测试设备没有响应"}, nil
-	default:
-		return device.ProbeResult{OK: true, Message: "测试设备可用"}, nil
 	}
+
+	model, _ := binding["model"].(string)
+	if !supportedModels[strings.ToLower(strings.TrimSpace(model))] {
+		return device.ProbeResult{OK: false, Code: "UNSUPPORTED_MODEL", Message: "该型号不支持局域网控制"}, nil
+	}
+	ip, _ := binding["ip"].(string)
+	if net.ParseIP(strings.TrimSpace(ip)) == nil {
+		// 格式错误是输入问题，不是网络不可达；让向导提示改 IP，而不是去查网络。
+		return device.ProbeResult{OK: false, Code: "VALIDATION_FAILED", Message: "IP 格式不正确"}, nil
+	}
+	if t.validToken != "" {
+		deviceID, _ := binding["deviceId"].(string)
+		token := ""
+		if t.tokens != nil {
+			token, _ = t.tokens.Token(deviceID)
+		}
+		if token != t.validToken {
+			return device.ProbeResult{OK: false, Code: "AUTH_FAILED", Message: "token 缺失或与本地配置不匹配"}, nil
+		}
+	}
+	return device.ProbeResult{OK: true, Message: "测试设备可用"}, nil
 }
 
 func (t *TestTransport) Send(ctx context.Context, command Command) (State, error) {

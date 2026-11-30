@@ -3,6 +3,8 @@ package mijialan
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -10,6 +12,10 @@ import (
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device"
 )
+
+func validBinding() device.Binding {
+	return device.Binding{"model": "MJTD01YL", "deviceId": "test-lamp-1", "ip": "192.168.1.20"}
+}
 
 func dispatch(t *testing.T, adapter *Adapter, key string, value any) any {
 	t.Helper()
@@ -141,7 +147,7 @@ func TestDriverNameRegistryAndProbe(t *testing.T) {
 		t.Fatalf("注册表应能识别 %q: %v %v", DriverName, got, ok)
 	}
 
-	result, err := driver.Probe(context.Background(), device.Binding{})
+	result, err := driver.Probe(context.Background(), validBinding())
 	if err != nil || !result.OK {
 		t.Fatalf("在线测试设备探测应成功，实际 %+v %v", result, err)
 	}
@@ -151,10 +157,69 @@ func TestDriverNameRegistryAndProbe(t *testing.T) {
 		transport.SetMode(ModeOffline)
 		return transport
 	})
-	result, err = offline.Probe(context.Background(), device.Binding{})
+	result, err = offline.Probe(context.Background(), validBinding())
 	if err != nil || result.OK || result.Code != "DEVICE_UNAVAILABLE" {
 		t.Fatalf("离线测试设备探测应区分 DEVICE_UNAVAILABLE，实际 %+v %v", result, err)
 	}
+}
+
+func TestProbeClassifiesModelIPAndToken(t *testing.T) {
+	tokens := staticTokens{"test-lamp-1": "good-token"}
+	newDriver := func() *Driver {
+		return NewDriverWithOptions(Options{
+			Tokens: tokens,
+			NewTransport: func(device.Binding) Transport {
+				transport := NewTestTransport()
+				transport.SetTokenStore(tokens)
+				transport.SetValidToken("good-token")
+				return transport
+			},
+		})
+	}
+
+	cases := []struct {
+		name    string
+		binding device.Binding
+		code    string
+		ok      bool
+	}{
+		{"success", validBinding(), "", true},
+		{"unsupported model", device.Binding{"model": "unknown-model", "deviceId": "test-lamp-1", "ip": "192.168.1.20"}, "UNSUPPORTED_MODEL", false},
+		{"invalid ip format", device.Binding{"model": "MJTD01YL", "deviceId": "test-lamp-1", "ip": "not-an-ip"}, "VALIDATION_FAILED", false},
+		{"wrong token", device.Binding{"model": "MJTD01YL", "deviceId": "other-device", "ip": "192.168.1.20"}, "AUTH_FAILED", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := newDriver().Probe(context.Background(), tc.binding)
+			if err != nil {
+				t.Fatalf("探测不应返回内部错误: %v", err)
+			}
+			if result.OK != tc.ok || result.Code != tc.code {
+				t.Fatalf("期望 ok=%v code=%q，实际 %+v", tc.ok, tc.code, result)
+			}
+		})
+	}
+}
+
+func TestFileTokenStoreTrimsDeviceIDAndHidesMissing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mijia-credentials.json")
+	if err := os.WriteFile(path, []byte(`{"test-lamp-1":"good-token"}`), 0o600); err != nil {
+		t.Fatalf("写临时凭据文件失败: %v", err)
+	}
+	store := NewFileTokenStore(path)
+	if token, ok := store.Token("  test-lamp-1  "); !ok || token != "good-token" {
+		t.Fatalf("deviceId 两侧空格应被忽略，实际 token=%q ok=%v", token, ok)
+	}
+	if _, ok := store.Token("missing"); ok {
+		t.Fatal("不存在的 deviceId 不应取到 token")
+	}
+}
+
+type staticTokens map[string]string
+
+func (s staticTokens) Token(deviceID string) (string, bool) {
+	token, ok := s[deviceID]
+	return token, ok
 }
 
 func TestDriverRejectsCredentialInBinding(t *testing.T) {

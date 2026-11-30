@@ -331,6 +331,30 @@ export const updateItem = (id: string, input: ItemUpdate) =>
 export const deleteItem = (id: string) =>
   request<void>(`/api/items/${encodeURIComponent(id)}`, { method: 'DELETE' })
 
+/** 网络设备的非敏感绑定；token 只存在本地未入库配置，不经过这里。 */
+export type DeviceBinding = {
+  model: string
+  deviceId: string
+  ip: string
+}
+
+/** 连接探测结果：ok=false 时用 code 区分不可达/鉴权/型号不支持。 */
+export type DeviceProbeResult = {
+  ok: boolean
+  code?: string
+  message: string
+}
+
+/**
+ * 用待保存（或已保存）的绑定调用插件 Probe。
+ * 探测是配置/诊断入口：不写状态、历史或命令日志。
+ */
+export const probeItem = (id: string, binding: DeviceBinding) =>
+  request<DeviceProbeResult>(`/api/items/${encodeURIComponent(id)}/probe`, {
+    method: 'POST',
+    body: JSON.stringify({ binding }),
+  })
+
 /**
  * 整份替换户型（撤销/重做）。
  *

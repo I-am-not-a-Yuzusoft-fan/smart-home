@@ -74,6 +74,13 @@ func newMijiaServer(t *testing.T, pool *mijiaTransportPool, timeout time.Duratio
 	return newTestServerWith(t, multi, timeout)
 }
 
+const mijiaItemTemplate = `{"typeKey":"mijia_desk_lamp","name":"%s","x":%d,"y":%d,` +
+	`"attrs":{"binding":{"model":"MJTD01YL","deviceId":"test-lamp-1","ip":"192.168.1.20"}}}`
+
+func testMijiaBinding() device.Binding {
+	return device.Binding{"model": "MJTD01YL", "deviceId": "test-lamp-1", "ip": "192.168.1.20"}
+}
+
 type historyRow struct {
 	CapabilityKey string    `json:"capabilityKey"`
 	Value         any       `json:"value"`
@@ -162,10 +169,7 @@ func TestMijiaLampVerticalChain(t *testing.T) {
 	h := newMijiaServer(t, newMijiaTransportPool(), time.Second)
 	admin := loginAs(t, h, "zhang")
 
-	item := createItem(t, h, admin, `{
-	  "typeKey":"mijia_desk_lamp","name":"米家台灯","roomHash":"`+seedRoomHash+`",
-	  "x":120,"y":120
-	}`)
+	item := createItem(t, h, admin, fmt.Sprintf(mijiaItemTemplate, "米家台灯", 120, 120))
 	t.Cleanup(func() { do(t, h, http.MethodDelete, "/api/items/"+item.ID, "", admin) })
 
 	srv := httptest.NewServer(h)
@@ -257,9 +261,7 @@ func TestMijiaLampFailureOnlyWritesCommandLog(t *testing.T) {
 	h := newMijiaServer(t, pool, time.Second)
 	admin := loginAs(t, h, "zhang")
 
-	item := createItem(t, h, admin, `{
-	  "typeKey":"mijia_desk_lamp","name":"米家台灯故障","x":140,"y":140
-	}`)
+	item := createItem(t, h, admin, fmt.Sprintf(mijiaItemTemplate, "米家台灯故障", 140, 140))
 	t.Cleanup(func() { do(t, h, http.MethodDelete, "/api/items/"+item.ID, "", admin) })
 
 	// 先成功一次，确保 MultiAdapter 已为该物品打开并缓存适配器。
@@ -267,7 +269,7 @@ func TestMijiaLampFailureOnlyWritesCommandLog(t *testing.T) {
 		t.Fatalf("准备命令应 202，实际 %d：%s", w.Code, w.Body.String())
 	}
 	before := itemStates(t, h, admin, item.ID)
-	transport := pool.get(nil)
+	transport := pool.get(testMijiaBinding())
 	if transport == nil {
 		t.Fatal("首次命令后应已为该绑定创建测试传输")
 	}
@@ -314,9 +316,7 @@ func TestMijiaLampFailureOnlyWritesCommandLog(t *testing.T) {
 func TestMijiaLampIdempotentReplayReturnsReportedValue(t *testing.T) {
 	h := newMijiaServer(t, newMijiaTransportPool(), time.Second)
 	admin := loginAs(t, h, "zhang")
-	item := createItem(t, h, admin, `{
-	  "typeKey":"mijia_desk_lamp","name":"米家台灯重放","x":160,"y":160
-	}`)
+	item := createItem(t, h, admin, fmt.Sprintf(mijiaItemTemplate, "米家台灯重放", 160, 160))
 	t.Cleanup(func() { do(t, h, http.MethodDelete, "/api/items/"+item.ID, "", admin) })
 
 	requestID := uuid.NewString()
@@ -350,6 +350,26 @@ func commandResultValue(t *testing.T, w *httptest.ResponseRecorder) any {
 		t.Fatalf("命令响应不是合法 JSON：%v（%s）", err, w.Body.String())
 	}
 	return body.Value
+}
+
+// 未完成接入绑定的设备不能控制：命令在 Open 阶段被校验拦下，不写状态。
+func TestMijiaLampWithoutBindingIsNotControllable(t *testing.T) {
+	h := newMijiaServer(t, newMijiaTransportPool(), time.Second)
+	admin := loginAs(t, h, "zhang")
+	item := createItem(t, h, admin, `{"typeKey":"mijia_desk_lamp","name":"未接入台灯","x":200,"y":200}`)
+	t.Cleanup(func() { do(t, h, http.MethodDelete, "/api/items/"+item.ID, "", admin) })
+
+	requestID, w := sendMijiaCommand(t, h, admin, item.ID, "on", "true")
+	if w.Code != http.StatusBadRequest || errorCode(t, w) != "VALIDATION_FAILED" {
+		t.Fatalf("未绑定设备应 400 VALIDATION_FAILED，实际 %d：%s", w.Code, w.Body.String())
+	}
+	row := commandLogOf(t, requestID)
+	if row.Status != "rejected" || row.ErrorCode == nil || *row.ErrorCode != "VALIDATION_FAILED" {
+		t.Fatalf("未绑定设备应写 rejected + VALIDATION_FAILED，实际 %+v", row)
+	}
+	if state := stateForKey(t, itemStates(t, h, admin, item.ID), "on"); state.Value != false {
+		t.Fatalf("未绑定设备不应改状态，实际 %+v", state)
+	}
 }
 
 // 绑定字段类型错误是配置错误，应返回 400 VALIDATION_FAILED，而不是 503。

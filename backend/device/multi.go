@@ -117,6 +117,18 @@ func (m *MultiAdapter) entryFor(itemID uuid.UUID) (*itemEntry, error) {
 	return entry, nil
 }
 
+// Probe 用驱动工厂探测绑定，不创建/缓存 Adapter，也不触碰状态与命令日志。
+func (m *MultiAdapter) Probe(ctx context.Context, driverName string, binding Binding) (ProbeResult, error) {
+	if driverName == "" {
+		return ProbeResult{}, NewValidationError("类型没有配置 driver")
+	}
+	driver, ok := m.registry.Get(driverName)
+	if !ok {
+		return ProbeResult{}, NewValidationError("未知驱动 %q", driverName)
+	}
+	return driver.Probe(ctx, binding)
+}
+
 // TunableSimulator 从已注册驱动里取得模拟器调参能力，供 /api/sim/config 复用。
 func (m *MultiAdapter) TunableSimulator() (TunableSimulator, bool) {
 	for _, name := range m.registry.Names() {

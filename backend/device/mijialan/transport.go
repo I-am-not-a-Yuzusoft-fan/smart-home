@@ -25,8 +25,9 @@ type State struct {
 
 // Transport 是协议实现的可替换边界。
 //
-// #78 只提供本地测试设备；#80 会用真实米家局域网传输替换它，
-// Adapter / 驱动契约、控制层与数据库都不需要改。
+// 当前只提供本地测试设备。真实硬件（MJTD01SYL）核验后暂缓：该型号是 Yeelight 系，
+// 只有部分固件可开 LAN Control，否则只剩 HomeKit；详见 docs/notes/13。
+// 将来拿到可 LAN 控制的设备，只需实现本接口并注册，控制层与数据库都不需要改。
 type Transport interface {
 	Probe(ctx context.Context, binding device.Binding) (device.ProbeResult, error)
 	Send(ctx context.Context, command Command) (State, error)

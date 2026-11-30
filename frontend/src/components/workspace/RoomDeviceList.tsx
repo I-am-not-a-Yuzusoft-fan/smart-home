@@ -4,6 +4,7 @@ import { toast } from 'sonner'
 import { sendItemCommand, type Item, type ItemType, type Room } from '../../api/client.ts'
 import { liveValuesFor, stateSummary } from '../../features/control/live.ts'
 import { useNow } from '../../features/control/useNow.ts'
+import { deviceReady } from '../../features/device/binding.ts'
 import { ItemIcon } from '../../lib/icons.tsx'
 import { cn } from '../../lib/utils.ts'
 import { useLiveStore } from '../../store/liveState.ts'
@@ -183,11 +184,14 @@ export default function RoomDeviceList({
                 <ul className="space-y-1">
                   {group.items.map((dev) => {
                     const typ = typeByKey.get(dev.typeKey)
-                    const vals = liveValuesFor(liveStates, dev.id, typ, nowMs)
-                    const summary = stateSummary(typ, vals)
-                    const powerCap = typ?.capabilities.find(
-                      (c) => c.writable && c.type === 'bool' && (c.key === 'power' || c.key === 'on'),
-                    )
+                    const ready = deviceReady(dev, typ)
+                    const vals = ready ? liveValuesFor(liveStates, dev.id, typ, nowMs) : {}
+                    const summary = ready ? stateSummary(typ, vals) : '未接入'
+                    const powerCap = ready
+                      ? typ?.capabilities.find(
+                          (c) => c.writable && c.type === 'bool' && (c.key === 'power' || c.key === 'on'),
+                        )
+                      : undefined
                     const isOn = powerCap ? vals[powerCap.key] === true : false
                     const selected = dev.id === selectedItemId
 

@@ -4,9 +4,11 @@ import { toast } from 'sonner'
 import { listItemStates, sendItemCommand, type Item, type ItemType, type Room } from '../api/client.ts'
 import { isCapabilityStale, liveValuesFor, mergeControlValues } from '../features/control/live.ts'
 import { useNow } from '../features/control/useNow.ts'
+import { deviceReady, isMijiaType, mijiaBindingOf } from '../features/device/binding.ts'
 import { ItemIcon } from '../lib/icons.tsx'
 import { useLiveStore } from '../store/liveState.ts'
 import CapabilityForm, { type CapabilityValues } from './CapabilityForm.tsx'
+import MijiaBindingDialog from './MijiaBindingDialog.tsx'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -41,6 +43,7 @@ type Props = {
       rotation?: number
       wallId?: string
       wallOffset?: number
+      attrs?: Record<string, unknown>
     },
   ) => Promise<void>
   onDelete: (id: string) => Promise<void>
@@ -69,6 +72,7 @@ export default function ItemInspector({
   const [controlState, setControlState] = useState<'idle' | 'sending' | 'ok' | 'error'>('idle')
   const [stateUpdatedAt, setStateUpdatedAt] = useState<Record<string, string>>({})
   const [propsOpen, setPropsOpen] = useState(mode === 'edit')
+  const [bindingOpen, setBindingOpen] = useState(false)
   const nowMs = useNow()
 
   const liveStates = useLiveStore((store) => store.states)
@@ -99,6 +103,7 @@ export default function ItemInspector({
     setError(null)
     setControlState('idle')
     setDraftValues({})
+    setBindingOpen(false)
     if (item.kind === 'device') {
       void listItemStates(item.id)
         .then((states) => {
@@ -140,6 +145,9 @@ export default function ItemInspector({
   }
 
   const namedRooms = rooms.filter((room) => room.name)
+  const mijia = isMijiaType(type)
+  const ready = deviceReady(item, type)
+  const binding = mijiaBindingOf(item)
   const writableCaps = (type?.capabilities ?? []).filter((c) => c.writable)
   const hasStale = Boolean(
     type?.capabilities.some((capability) => isCapabilityStale(capability, updatedAtOf(capability.key), nowMs)),
@@ -253,8 +261,39 @@ export default function ItemInspector({
         </div>
       ) : null}
 
+      {/* 网络设备接入：只有 mijia-lan 显示；家具/模拟器不出现这些字段。 */}
+      {item.kind === 'device' && mijia && isAdmin ? (
+        <section className="space-y-2 rounded-[var(--radius-md)] border border-border-default bg-bg-subtle/40 p-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold text-text-secondary">设备接入</h3>
+            <Badge variant={ready ? 'success' : 'warning'}>{ready ? '已绑定' : '未接入'}</Badge>
+          </div>
+          {ready ? (
+            <p className="break-all text-[11px] leading-relaxed text-text-muted">
+              型号 {binding.model} · device {binding.deviceId} · IP {binding.ip}
+            </p>
+          ) : (
+            <p className="text-[11px] leading-relaxed text-text-muted">
+              填写型号、device ID 与 IP 并测试连接后才能控制这盏灯。token 由本地未入库配置提供。
+            </p>
+          )}
+          <Button variant="soft" size="xs" onClick={() => setBindingOpen(true)}>
+            {ready ? '编辑绑定' : '填写绑定'}
+          </Button>
+        </section>
+      ) : null}
+
+      {item.kind === 'device' && mijia && !ready && !isAdmin ? (
+        <div
+          role="status"
+          className="rounded-[var(--radius-sm)] border border-status-warning/30 bg-status-warning-soft px-2.5 py-1.5 text-[11px] text-status-warning"
+        >
+          未接入：请联系管理员完成型号、device ID 与 IP 绑定后再控制。
+        </div>
+      ) : null}
+
       {/* 设备控制区（运行模式下放在最顶部） */}
-      {item.kind === 'device' && type ? (
+      {item.kind === 'device' && type && ready ? (
         <section className="space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-xs font-semibold text-text-secondary">实时控制与状态</h3>
@@ -462,6 +501,16 @@ export default function ItemInspector({
           ) : null}
         </section>
       ) : null}
+
+      <MijiaBindingDialog
+        item={bindingOpen ? item : null}
+        onClose={() => setBindingOpen(false)}
+        onSave={async (next) => {
+          await onUpdate(item.id, { attrs: { ...(item.attrs ?? {}), binding: next } })
+          setBindingOpen(false)
+          toast.success('设备绑定已保存')
+        }}
+      />
     </div>
   )
 }
