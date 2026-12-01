@@ -38,6 +38,12 @@ type Driver interface {
 	Close() error
 }
 
+// Pairer 是驱动的可选能力：需要一次性配对流程的设备（如 HomeKit）实现它。
+// setupCode 是短期凭据，只在调用中使用，不得持久化或回显。
+type Pairer interface {
+	Pair(ctx context.Context, binding Binding, setupCode string) (ProbeResult, error)
+}
+
 var (
 	// ErrDriverExists 表示同名驱动已注册。
 	ErrDriverExists = errors.New("驱动已注册")

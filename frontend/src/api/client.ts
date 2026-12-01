@@ -345,14 +345,33 @@ export type DeviceProbeResult = {
   message: string
 }
 
+/** HomeKit 的非敏感绑定；设置码/配对密钥不在这里。 */
+export type HomekitBinding = {
+  accessoryId: string
+  name: string
+  ip: string
+  /** 配对完成标记：由接入向导在配对+测试成功后写入，仅用于前端是否展示控制。 */
+  paired?: boolean
+}
+
 /**
  * 用待保存（或已保存）的绑定调用插件 Probe。
  * 探测是配置/诊断入口：不写状态、历史或命令日志。
  */
-export const probeItem = (id: string, binding: DeviceBinding) =>
+export const probeItem = (id: string, binding: DeviceBinding | HomekitBinding) =>
   request<DeviceProbeResult>(`/api/items/${encodeURIComponent(id)}/probe`, {
     method: 'POST',
     body: JSON.stringify({ binding }),
+  })
+
+/**
+ * HomeKit 一次性配对：setupCode 只用于本次请求，不落库/不回显。
+ * 配对密钥由后端本地 store 保存。
+ */
+export const pairHomekitItem = (id: string, binding: HomekitBinding, setupCode: string) =>
+  request<DeviceProbeResult>(`/api/items/${encodeURIComponent(id)}/homekit/pair`, {
+    method: 'POST',
+    body: JSON.stringify({ binding, setupCode }),
   })
 
 /**

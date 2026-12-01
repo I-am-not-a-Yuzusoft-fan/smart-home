@@ -9,7 +9,7 @@ INSERT INTO app_user (id, username, display_name, password_hash, role) VALUES
   ('00000000-0000-4000-8000-000000000001', 'zhang', '张先生', '$2a$12$vCKdg0kYy.teFm0UFH6GIux0GDDz3tGuGNg2P8MI29OXdZq4ErO/O', 'admin'),
   ('00000000-0000-4000-8000-000000000002', 'li',    '李女士', '$2a$12$vCKdg0kYy.teFm0UFH6GIux0GDDz3tGuGNg2P8MI29OXdZq4ErO/O', 'member');
 
--- 类型模板（覆盖 6 大类：照明 / 暖通空调 / 遮阳门窗 / 影音厨电 / 环境传感 / 客厅卧室家具，共 23 个模板）
+-- 类型模板（覆盖 6 大类：照明 / 暖通空调 / 遮阳门窗 / 影音厨电 / 环境传感 / 客厅卧室家具，共 24 个模板）
 -- capabilities 的 options 一律是 {value,label} 对象：value 入库，label 给人看。
 INSERT INTO item_type (key, kind, name, icons, default_width, default_depth, capabilities, driver) VALUES
   ('sofa', 'furniture', '沙发', 'sofa', 180, 80, '[]'::jsonb, NULL),
@@ -33,6 +33,10 @@ INSERT INTO item_type (key, kind, name, icons, default_width, default_depth, cap
    '[{"key":"on","name":"开关","type":"bool","writable":true,"history":true,"default":false},
      {"key":"brightness","name":"亮度","type":"number","unit":"%","min":0,"max":100,"step":1,"writable":true,"history":true,"default":50},
      {"key":"color_temp","name":"色温","type":"number","unit":"K","min":2700,"max":6500,"step":100,"writable":true,"history":true,"default":4500}]'::jsonb, 'mijia-lan'),
+  ('homekit_desk_lamp', 'device', 'HomeKit 台灯', 'lamp', 24, 24,
+   '[{"key":"on","name":"开关","type":"bool","writable":true,"history":true,"default":false},
+     {"key":"brightness","name":"亮度","type":"number","unit":"%","min":0,"max":100,"step":1,"writable":true,"history":true,"default":50},
+     {"key":"color_temp","name":"色温","type":"number","unit":"K","min":2700,"max":6500,"step":100,"writable":true,"history":true,"default":4500}]'::jsonb, 'homekit-lan'),
   ('light_strip', 'device', '氛围灯带', 'lightbulb', 120, 10,
    '[{"key":"on","name":"开关","type":"bool","writable":true,"history":true,"default":false},
      {"key":"brightness","name":"亮度","type":"number","unit":"%","min":0,"max":100,"step":1,"writable":true,"history":true,"default":40},

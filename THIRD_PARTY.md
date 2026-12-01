@@ -28,6 +28,14 @@
 | `frontend/public/models/bed.glb`（可选） | `bedDouble.glb` | `bed`（双人床，缺失时自动程序化兜底） | CC0 1.0 |
 | `frontend/public/models/tv.glb`（可选） | `televisionModern.glb` | `smart_tv`（智能电视，缺失时自动程序化兜底） | CC0 1.0 |
 
-## 3. 原创程序化模型与 2D 俯视矢量图例
+## 3. Go 依赖：HomeKit 控制器
+
+| 模块 | 版本 | 用途 | 许可 |
+|---|---|---|---|
+| `github.com/shabunin/hkontroller` | v0.2.0 | HomeKit IP 配件（HAP）pair-setup / pair-verify、加密会话、特征读写；`homekit-lan` 插件使用 | Apache-2.0（derived from `github.com/brutella/hap`） |
+
+来源：<https://github.com/shabunin/hkontroller>。本项目只通过其公开 API 集成，未复制或修改其源码；许可证文本随 Go module 分发。
+
+## 4. 原创程序化模型与 2D 俯视矢量图例
 
 其余智能家居设备（吸顶灯、氛围灯带、空调、旋转落地扇、双开窗帘、电动推窗器、智能门锁、加湿器、空气净化器、智能插座、4 类传感器）及运行时自定义类型（FR-2.4）的 3D 复合模型与 2D 建筑俯视矢量图例均为本仓库原创代码生成（MIT）。
