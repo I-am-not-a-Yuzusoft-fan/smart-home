@@ -33,8 +33,10 @@
 | 模块 | 版本 | 用途 | 许可 |
 |---|---|---|---|
 | `github.com/shabunin/hkontroller` | v0.2.0 | HomeKit IP 配件（HAP）pair-setup / pair-verify、加密会话、特征读写；`homekit-lan` 插件使用 | Apache-2.0（derived from `github.com/brutella/hap`） |
+| `github.com/miekg/dns` | v1.1.73 | 向不主动组播的 HomeKit 配件发单播 mDNS 查询 | BSD-3-Clause |
+| `github.com/shabunin/dnssd` | v1.2.15-0.20261022152643-c00f6182bb5f | 在 loopback 上注册 HomeKit 配件的本地 mDNS 代理（fork of `brutella/dnssd`） | MIT |
 
-来源：<https://github.com/shabunin/hkontroller>。本项目只通过其公开 API 集成，未复制或修改其源码；许可证文本随 Go module 分发。
+来源：<https://github.com/shabunin/hkontroller>、<https://github.com/miekg/dns>、<https://github.com/shabunin/dnssd>。本项目只通过其公开 API 集成，未复制或修改其源码；许可证文本随 Go module 分发。
 
 ## 4. 原创程序化模型与 2D 俯视矢量图例
 

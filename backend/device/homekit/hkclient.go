@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/shabunin/dnssd"
 	"github.com/shabunin/hkontroller"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device"
@@ -21,6 +23,12 @@ type hkClient struct {
 	mu         sync.Mutex // 保护 started
 	started    bool
 	changed    chan struct{} // 有新配件被发现时发信号（容量 1，允许合并）
+
+	proxyMu     sync.Mutex
+	responder   dnssd.Responder
+	proxyCtx    context.Context
+	proxyCancel context.CancelFunc
+	proxies     map[string]bool
 }
 
 // NewHkClient 用本地未入库的 pairing store 构造 HAP 客户端。
@@ -163,16 +171,26 @@ func (c *hkClient) Open(ctx context.Context, accessoryID string) (Session, error
 	}
 	if !d.IsVerified() {
 		if err := d.PairVerify(); err != nil {
+			log.Printf("homekit: Open PairVerify %s 失败: %v", accessoryID, err)
 			return nil, normalizeError(err)
 		}
 	}
 	if err := d.GetAccessories(); err != nil {
+		log.Printf("homekit: Open GetAccessories %s 失败: %v", accessoryID, err)
 		return nil, normalizeError(err)
 	}
 	return &hkSession{device: d}, nil
 }
 
 func (c *hkClient) Close() error {
+	c.proxyMu.Lock()
+	if c.proxyCancel != nil {
+		c.proxyCancel()
+	}
+	c.responder = nil
+	c.proxies = nil
+	c.proxyMu.Unlock()
+
 	c.controller.StopDiscovery()
 	for _, d := range c.controller.GetAllDevices() {
 		_ = d.Close()
@@ -225,13 +243,14 @@ func (s *hkSession) Lightbulb(_ context.Context) (Lightbulb, error) {
 			continue
 		}
 		colorTemp := service.GetCharacteristic(hkontroller.CType_ColorTemperature)
+		// CharacteristicDescription 在 service 里通常只带 iid；aid 属于 accessory。
 		bulb := Lightbulb{
-			On:           characteristicOf(on),
-			Brightness:   characteristicOf(brightness),
+			On:           characteristicOf(on, accessory.Id),
+			Brightness:   characteristicOf(brightness, accessory.Id),
 			HasColorTemp: colorTemp != nil,
 		}
 		if colorTemp != nil {
-			bulb.ColorTemp = characteristicOf(colorTemp)
+			bulb.ColorTemp = characteristicOf(colorTemp, accessory.Id)
 		}
 		return bulb, nil
 	}
@@ -288,8 +307,8 @@ func (s *hkSession) ensureVerified(ctx context.Context) error {
 // 进程退出时 hkClient.Close 统一关闭 Device。
 func (s *hkSession) Close() error { return nil }
 
-func characteristicOf(c *hkontroller.CharacteristicDescription) Characteristic {
-	out := Characteristic{Aid: c.Aid, Iid: c.Iid}
+func characteristicOf(c *hkontroller.CharacteristicDescription, aid uint64) Characteristic {
+	out := Characteristic{Aid: aid, Iid: c.Iid}
 	if min, ok := asFloat(c.MinValue); ok {
 		out.Min = min
 		out.HasMin = true

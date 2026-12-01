@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"math"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device"
@@ -23,10 +24,12 @@ func (a *Adapter) Dispatch(ctx context.Context, command device.Command) (any, er
 		return nil, err
 	}
 	if err := a.session.Write(ctx, characteristic, value); err != nil {
+		log.Printf("homekit: 写 %s (aid=%d iid=%d value=%v) 失败: %v", command.CapabilityKey, characteristic.Aid, characteristic.Iid, value, err)
 		return nil, err
 	}
 	raw, err := a.session.Read(ctx, characteristic)
 	if err != nil {
+		log.Printf("homekit: 读 %s (aid=%d iid=%d) 失败: %v", command.CapabilityKey, characteristic.Aid, characteristic.Iid, err)
 		return nil, err
 	}
 	reported, err := normalize(raw)

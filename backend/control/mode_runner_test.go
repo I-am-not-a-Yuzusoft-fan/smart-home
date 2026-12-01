@@ -545,7 +545,9 @@ func TestModeRunnerTimeoutTerminatesRemainingSteps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start 失败: %v", err)
 	}
-	final := waitRunDone(t, runner, uuid.UUID(detail.Run.ID.Bytes), 5*time.Second)
+	// 超时本身是 120ms；`go test ./...` 并行跑其它包时 DB/CPU 负载会把落库推后，
+	// 这里只等任务结束再断言，不限制它必须在 5s 内完成。
+	final := waitRunDone(t, runner, uuid.UUID(detail.Run.ID.Bytes), 15*time.Second)
 	if final.Run.Status != control.RunStatusFailed {
 		t.Fatalf("超时后 run.status 应为 failed，实际 %q", final.Run.Status)
 	}

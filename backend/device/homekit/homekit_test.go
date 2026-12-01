@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shabunin/hkontroller"
+
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device"
 )
 
@@ -95,6 +97,21 @@ func testLightbulb() Lightbulb {
 		Brightness:   Characteristic{Aid: 1, Iid: 11, Min: 0, Max: 100, HasMin: true, HasMax: true},
 		ColorTemp:    Characteristic{Aid: 1, Iid: 12, Min: 140, Max: 500, HasMin: true, HasMax: true},
 		HasColorTemp: true,
+	}
+}
+
+func TestCharacteristicOfUsesAccessoryAid(t *testing.T) {
+	// service 里的 CharacteristicDescription 只带 iid；aid 必须从 accessory 补。
+	characteristic := characteristicOf(&hkontroller.CharacteristicDescription{Iid: 12, Permissions: []string{"pr", "pw"}}, 7)
+	if characteristic.Aid != 7 || characteristic.Iid != 12 {
+		t.Fatalf("特征引用应为 7.12，实际 %d.%d", characteristic.Aid, characteristic.Iid)
+	}
+	if characteristic.RequiresResponse {
+		t.Fatal("没有 wr 权限不应要求 write-response")
+	}
+	withResponse := characteristicOf(&hkontroller.CharacteristicDescription{Iid: 13, Permissions: []string{"pr", "wr"}}, 7)
+	if !withResponse.RequiresResponse {
+		t.Fatal("wr 权限应要求 write-response")
 	}
 }
 

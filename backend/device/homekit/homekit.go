@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
@@ -170,6 +171,7 @@ func (d *Driver) Open(ctx context.Context, binding device.Binding) (device.Adapt
 	}
 	session, err := d.client.Open(ctx, accessory.ID)
 	if err != nil {
+		log.Printf("homekit: 打开配件 %s 失败: %v", accessory.ID, err)
 		return nil, err
 	}
 	bulb, err := session.Lightbulb(ctx)
@@ -216,6 +218,15 @@ func (d *Driver) find(ctx context.Context, binding device.Binding) (*Accessory, 
 		}
 	default:
 		return nil, device.NewValidationError("HomeKit 绑定至少需要 accessoryId、name 或 ip 之一")
+	}
+	// 有些配件不主动发 mDNS 组播，只在 loopback 上代理它的单播信息，
+	// 让 HAP 客户端能在本机发现并连接到真实 IP。
+	if strings.TrimSpace(ip) != "" {
+		if proxier, ok := d.client.(interface{ EnsureProxy(string, int) error }); ok {
+			if err := proxier.EnsureProxy(ip, 80); err != nil {
+				log.Printf("homekit: 为 %s 建立 mDNS 代理失败: %v", ip, err)
+			}
+		}
 	}
 	accessories, err := d.client.Discover(ctx, timeout, matches)
 	if err != nil {
