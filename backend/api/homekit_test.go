@@ -60,8 +60,8 @@ type fakeHomekitSession struct {
 func (s *fakeHomekitSession) Lightbulb(context.Context) (homekit.Lightbulb, error) {
 	return homekit.Lightbulb{
 		On:           homekit.Characteristic{Aid: 1, Iid: 10},
-		Brightness:   homekit.Characteristic{Aid: 1, Iid: 11, Min: 0, Max: 100, HasRange: true},
-		ColorTemp:    homekit.Characteristic{Aid: 1, Iid: 12, Min: 140, Max: 500, HasRange: true},
+		Brightness:   homekit.Characteristic{Aid: 1, Iid: 11, Min: 0, Max: 100, HasMin: true, HasMax: true},
+		ColorTemp:    homekit.Characteristic{Aid: 1, Iid: 12, Min: 140, Max: 500, HasMin: true, HasMax: true},
 		HasColorTemp: true,
 	}, nil
 }

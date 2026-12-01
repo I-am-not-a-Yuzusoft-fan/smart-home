@@ -92,8 +92,8 @@ func (s *fakeSession) Close() error {
 func testLightbulb() Lightbulb {
 	return Lightbulb{
 		On:           Characteristic{Aid: 1, Iid: 10},
-		Brightness:   Characteristic{Aid: 1, Iid: 11, Min: 0, Max: 100, HasRange: true},
-		ColorTemp:    Characteristic{Aid: 1, Iid: 12, Min: 140, Max: 500, HasRange: true},
+		Brightness:   Characteristic{Aid: 1, Iid: 11, Min: 0, Max: 100, HasMin: true, HasMax: true},
+		ColorTemp:    Characteristic{Aid: 1, Iid: 12, Min: 140, Max: 500, HasMin: true, HasMax: true},
 		HasColorTemp: true,
 	}
 }
@@ -188,6 +188,11 @@ func TestDriverProbeStates(t *testing.T) {
 		t.Fatalf("连接/验证失败应 AUTH_FAILED，实际 %+v %v", result, err)
 	}
 
+	driver = NewDriver(&fakeClient{accessories: []fakeAccessory{{id: "AA", name: "Lamp", ip: "192.168.4.2", paired: true}}, openErr: device.ErrTimeout})
+	if result, err := driver.Probe(context.Background(), device.Binding{"accessoryId": "AA"}); err != nil || result.OK || result.Code != "DEVICE_TIMEOUT" {
+		t.Fatalf("连接超时应 DEVICE_TIMEOUT，实际 %+v %v", result, err)
+	}
+
 	driver = NewDriver(&fakeClient{accessories: []fakeAccessory{{id: "AA", name: "Lamp", ip: "192.168.4.2", paired: true}}})
 	if result, err := driver.Probe(context.Background(), device.Binding{"name": "Lamp"}); err != nil || !result.OK {
 		t.Fatalf("已配对可用配件应成功，实际 %+v %v", result, err)
@@ -213,6 +218,14 @@ func TestDriverPairDoesNotEchoSetupCode(t *testing.T) {
 	}
 	if _, err := driver.Pair(context.Background(), device.Binding{"setupCode": code, "ip": "192.168.4.2"}, code); err == nil {
 		t.Fatal("绑定里出现设置码应被拒绝")
+	}
+
+	timeoutDriver := NewDriver(&fakeClient{
+		accessories: []fakeAccessory{{id: "AA", name: "Lamp", ip: "192.168.4.2"}},
+		pairErr:     device.ErrTimeout,
+	})
+	if result, err := timeoutDriver.Pair(context.Background(), device.Binding{"ip": "192.168.4.2"}, code); err != nil || result.Code != "DEVICE_TIMEOUT" {
+		t.Fatalf("配对超时应 DEVICE_TIMEOUT，实际 %+v %v", result, err)
 	}
 }
 

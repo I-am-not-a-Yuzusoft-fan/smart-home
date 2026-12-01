@@ -57,8 +57,11 @@ func (a *Adapter) mapWrite(key string, value any) (Characteristic, any, func(any
 			return Characteristic{}, nil, nil, device.NewValidationError("能力项 %q 需要数值", key)
 		}
 		brightness := clampInt(int(math.Round(number)), 0, 100)
-		if a.bulb.Brightness.HasRange {
-			brightness = clampInt(brightness, int(math.Round(a.bulb.Brightness.Min)), int(math.Round(a.bulb.Brightness.Max)))
+		if a.bulb.Brightness.HasMin {
+			brightness = maxInt(brightness, int(math.Round(a.bulb.Brightness.Min)))
+		}
+		if a.bulb.Brightness.HasMax {
+			brightness = minInt(brightness, int(math.Round(a.bulb.Brightness.Max)))
 		}
 		return a.bulb.Brightness, brightness, asBrightnessValue, nil
 	case "color_temp":
@@ -97,14 +100,10 @@ func asBrightnessValue(raw any) (any, error) {
 // colorTempToDevice 处理 HomeKit 的色温单位：standard HAP 用 mireds（1e6/K）。
 // 如果配件声明的范围明显是 Kelvin（>1000），则按 Kelvin 直接写。
 func colorTempToDevice(kelvin float64, characteristic Characteristic) int {
-	if characteristic.HasRange && characteristic.Max > 1000 {
-		return clampInt(int(math.Round(kelvin)), int(math.Round(characteristic.Min)), int(math.Round(characteristic.Max)))
+	if characteristic.HasMax && characteristic.Max > 1000 {
+		return clampCharacteristic(int(math.Round(kelvin)), characteristic)
 	}
-	mired := int(math.Round(1_000_000 / kelvin))
-	if characteristic.HasRange {
-		mired = clampInt(mired, int(math.Round(characteristic.Min)), int(math.Round(characteristic.Max)))
-	}
-	return mired
+	return clampCharacteristic(int(math.Round(1_000_000/kelvin)), characteristic)
 }
 
 func colorTempFromDevice(raw any, characteristic Characteristic) (any, error) {
@@ -112,10 +111,34 @@ func colorTempFromDevice(raw any, characteristic Characteristic) (any, error) {
 	if !ok || number <= 0 {
 		return nil, fmt.Errorf("设备返回的色温不是正数: %T", raw)
 	}
-	if characteristic.HasRange && characteristic.Max > 1000 {
+	if characteristic.HasMax && characteristic.Max > 1000 {
 		return int(math.Round(number)), nil
 	}
 	return int(math.Round(1_000_000 / number)), nil
+}
+
+func clampCharacteristic(value int, characteristic Characteristic) int {
+	if characteristic.HasMin {
+		value = maxInt(value, int(math.Round(characteristic.Min)))
+	}
+	if characteristic.HasMax {
+		value = minInt(value, int(math.Round(characteristic.Max)))
+	}
+	return value
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 func asFloat(value any) (float64, bool) {

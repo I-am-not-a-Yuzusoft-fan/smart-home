@@ -93,7 +93,9 @@ func (c *hkClient) Discover(ctx context.Context, timeout time.Duration, match fu
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, device.ErrTimeout
+			// 发现窗口被上层命令预算截断：返回已发现列表，让调用方判定“未找到”，
+			// 而不是把配置/发现问题误报成设备超时。
+			return c.discovered(), nil
 		case <-c.changed:
 			timer.Stop()
 		case <-timer.C:
@@ -134,14 +136,14 @@ func (c *hkClient) Pair(ctx context.Context, accessoryID, setupCode string) (Acc
 	}
 	if !d.IsPaired() {
 		if err := d.PairSetup(formatSetupCode(setupCode)); err != nil {
-			return Accessory{}, err
+			return Accessory{}, classifyPairError(err)
 		}
 	}
 	if err := d.PairVerify(); err != nil {
-		return Accessory{}, err
+		return Accessory{}, classifyPairError(err)
 	}
 	if err := d.GetAccessories(); err != nil {
-		return Accessory{}, err
+		return Accessory{}, normalizeError(err)
 	}
 	return accessoryOf(d), nil
 }
@@ -159,8 +161,10 @@ func (c *hkClient) Open(ctx context.Context, accessoryID string) (Session, error
 	if !d.IsPaired() {
 		return nil, device.NewValidationError("HomeKit 配件尚未配对")
 	}
-	if err := d.PairVerify(); err != nil {
-		return nil, normalizeError(err)
+	if !d.IsVerified() {
+		if err := d.PairVerify(); err != nil {
+			return nil, normalizeError(err)
+		}
 	}
 	if err := d.GetAccessories(); err != nil {
 		return nil, normalizeError(err)
@@ -170,6 +174,9 @@ func (c *hkClient) Open(ctx context.Context, accessoryID string) (Session, error
 
 func (c *hkClient) Close() error {
 	c.controller.StopDiscovery()
+	for _, d := range c.controller.GetAllDevices() {
+		_ = d.Close()
+	}
 	return nil
 }
 
@@ -276,22 +283,20 @@ func (s *hkSession) ensureVerified(ctx context.Context) error {
 	return nil
 }
 
-func (s *hkSession) Close() error {
-	if s.device == nil {
-		return nil
-	}
-	return s.device.Close()
-}
+// Close 只释放本次会话引用，不关闭 controller 缓存的 Device 连接：
+// 探测与命令共享同一配件连接，探测结束不能把在途命令的连接关掉。
+// 进程退出时 hkClient.Close 统一关闭 Device。
+func (s *hkSession) Close() error { return nil }
 
 func characteristicOf(c *hkontroller.CharacteristicDescription) Characteristic {
 	out := Characteristic{Aid: c.Aid, Iid: c.Iid}
 	if min, ok := asFloat(c.MinValue); ok {
 		out.Min = min
-		out.HasRange = true
+		out.HasMin = true
 	}
 	if max, ok := asFloat(c.MaxValue); ok {
 		out.Max = max
-		out.HasRange = true
+		out.HasMax = true
 	}
 	for _, permission := range c.Permissions {
 		if permission == "wr" {
@@ -300,6 +305,15 @@ func characteristicOf(c *hkontroller.CharacteristicDescription) Characteristic {
 		}
 	}
 	return out
+}
+
+func classifyPairError(err error) error {
+	var setupErr *hkontroller.PairSetupError
+	var verifyErr *hkontroller.PairVerifyError
+	if errors.As(err, &setupErr) || errors.As(err, &verifyErr) {
+		return fmt.Errorf("%w: %v", errAuthFailed, err)
+	}
+	return normalizeError(err)
 }
 
 func normalizeError(err error) error {

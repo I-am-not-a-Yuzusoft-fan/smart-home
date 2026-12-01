@@ -40,7 +40,8 @@ type Characteristic struct {
 	Iid              uint64
 	Min              float64
 	Max              float64
-	HasRange         bool
+	HasMin           bool
+	HasMax           bool
 	RequiresResponse bool
 }
 
@@ -95,13 +96,33 @@ func (d *Driver) Probe(ctx context.Context, binding device.Binding) (device.Prob
 	}
 	session, err := d.client.Open(ctx, accessory.ID)
 	if err != nil {
-		return device.ProbeResult{OK: false, Code: "AUTH_FAILED", Message: "配对验证失败或设备不可达"}, nil
+		return probeFailure(err, "配对验证失败或设备鉴权失败"), nil
 	}
 	defer func() { _ = session.Close() }()
 	if _, err := session.Lightbulb(ctx); err != nil {
-		return device.ProbeResult{OK: false, Code: "UNSUPPORTED_ACCESSORY", Message: "配件没有可用的 Lightbulb 服务"}, nil
+		switch {
+		case errors.Is(err, errNoLightbulb):
+			return device.ProbeResult{OK: false, Code: "UNSUPPORTED_ACCESSORY", Message: "配件没有可用的 Lightbulb 服务"}, nil
+		case errors.Is(err, device.ErrTimeout):
+			return device.ProbeResult{OK: false, Code: "DEVICE_TIMEOUT", Message: "设备没有响应，请稍后重试"}, nil
+		case errors.Is(err, device.ErrUnavailable):
+			return device.ProbeResult{OK: false, Code: "DEVICE_UNAVAILABLE", Message: "设备不可达"}, nil
+		default:
+			return device.ProbeResult{OK: false, Code: "UNSUPPORTED_ACCESSORY", Message: "配件能力读取失败"}, nil
+		}
 	}
 	return device.ProbeResult{OK: true, Message: "HomeKit 配件可用"}, nil
+}
+
+func probeFailure(err error, fallbackMessage string) device.ProbeResult {
+	switch {
+	case errors.Is(err, device.ErrTimeout):
+		return device.ProbeResult{OK: false, Code: "DEVICE_TIMEOUT", Message: "设备没有响应，请稍后重试"}
+	case errors.Is(err, device.ErrUnavailable):
+		return device.ProbeResult{OK: false, Code: "DEVICE_UNAVAILABLE", Message: "设备不可达"}
+	default:
+		return device.ProbeResult{OK: false, Code: "AUTH_FAILED", Message: fallbackMessage}
+	}
 }
 
 // Pair 是可选配对能力；setupCode 只在此调用中使用，不落库/不回显。
@@ -121,7 +142,14 @@ func (d *Driver) Pair(ctx context.Context, binding device.Binding, setupCode str
 		return device.ProbeResult{OK: false, Code: "DEVICE_UNAVAILABLE", Message: "未发现匹配的 HomeKit 配件"}, nil
 	}
 	if _, err := d.client.Pair(ctx, accessory.ID, code); err != nil {
-		return device.ProbeResult{OK: false, Code: "AUTH_FAILED", Message: "配对失败：设置码错误或设备拒绝"}, nil
+		switch {
+		case errors.Is(err, device.ErrTimeout):
+			return device.ProbeResult{OK: false, Code: "DEVICE_TIMEOUT", Message: "配对超时，请检查设备与网络"}, nil
+		case errors.Is(err, device.ErrUnavailable):
+			return device.ProbeResult{OK: false, Code: "DEVICE_UNAVAILABLE", Message: "设备不可达，无法配对"}, nil
+		default:
+			return device.ProbeResult{OK: false, Code: "AUTH_FAILED", Message: "配对失败：设置码错误或设备拒绝"}, nil
+		}
 	}
 	return device.ProbeResult{OK: true, Message: "配对成功"}, nil
 }
@@ -170,14 +198,24 @@ func (d *Driver) find(ctx context.Context, binding device.Binding) (*Accessory, 
 	id, _ := binding[BindingAccessoryID].(string)
 	name, _ := binding[BindingName].(string)
 	ip, _ := binding[BindingIP].(string)
-	matches := func(accessory Accessory) bool {
-		if id != "" && strings.EqualFold(strings.TrimSpace(id), accessory.ID) {
-			return true
+	// 强标识优先：accessoryId > IP > name。HomeKit 允许配件重名，
+	// 同时给出 name 和 IP 时不能让 name 命中的另一台灯覆盖 IP。
+	var matches func(Accessory) bool
+	switch {
+	case strings.TrimSpace(id) != "":
+		matches = func(accessory Accessory) bool {
+			return strings.EqualFold(strings.TrimSpace(id), accessory.ID)
 		}
-		if name != "" && strings.EqualFold(strings.TrimSpace(name), accessory.Name) {
-			return true
+	case strings.TrimSpace(ip) != "":
+		matches = func(accessory Accessory) bool {
+			return strings.TrimSpace(ip) == accessory.IP
 		}
-		return ip != "" && strings.TrimSpace(ip) == accessory.IP
+	case strings.TrimSpace(name) != "":
+		matches = func(accessory Accessory) bool {
+			return strings.EqualFold(strings.TrimSpace(name), accessory.Name)
+		}
+	default:
+		return nil, device.NewValidationError("HomeKit 绑定至少需要 accessoryId、name 或 ip 之一")
 	}
 	accessories, err := d.client.Discover(ctx, timeout, matches)
 	if err != nil {
@@ -221,4 +259,7 @@ func normalizeSetupCode(code string) string {
 	return ""
 }
 
-var errNoLightbulb = errors.New("no lightbulb service")
+var (
+	errNoLightbulb = errors.New("no lightbulb service")
+	errAuthFailed  = errors.New("homekit authentication failed")
+)

@@ -23,6 +23,16 @@ func TestItemAttrsRejectCredentials(t *testing.T) {
 		t.Fatalf("错误响应不能回显凭据：%s", created.Body.String())
 	}
 
+	setupCodeBody := `{"typeKey":"sofa","name":"凭据测试沙发3","x":15,"y":15,
+	  "attrs":{"binding":{"ip":"192.168.4.2","setupCode":"11122333"}}}`
+	setupCode := do(t, h, http.MethodPost, "/api/items", setupCodeBody, admin)
+	if setupCode.Code != http.StatusBadRequest || errorCode(t, setupCode) != "VALIDATION_FAILED" {
+		t.Fatalf("带 setupCode 的创建应 400 VALIDATION_FAILED，实际 %d：%s", setupCode.Code, setupCode.Body.String())
+	}
+	if strings.Contains(setupCode.Body.String(), "11122333") {
+		t.Fatalf("错误响应不能回显设置码：%s", setupCode.Body.String())
+	}
+
 	item := createItem(t, h, admin, `{"typeKey":"sofa","name":"凭据测试沙发2","x":20,"y":20}`)
 	t.Cleanup(func() { do(t, h, http.MethodDelete, "/api/items/"+item.ID, "", admin) })
 
