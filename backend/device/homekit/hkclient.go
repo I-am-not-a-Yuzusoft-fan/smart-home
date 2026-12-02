@@ -172,7 +172,7 @@ func (c *hkClient) Open(ctx context.Context, accessoryID string) (Session, error
 	if !d.IsVerified() {
 		if err := d.PairVerify(); err != nil {
 			log.Printf("homekit: Open PairVerify %s 失败: %v", accessoryID, err)
-			return nil, normalizeError(err)
+			return nil, classifyPairError(err)
 		}
 	}
 	if err := d.GetAccessories(); err != nil {

@@ -53,9 +53,6 @@ func (s *Server) Router() http.Handler {
 	r.Get("/api/plan/underlay/image", s.ServeUnderlayImage)
 	r.Get("/api/items/export", s.ExportItems)
 	r.Post("/api/items/import", s.ImportItems)
-	// 连接探测/配对是配置/诊断入口，不是业务命令：不写状态/历史/命令日志。
-	r.Post("/api/items/{id}/probe", s.ProbeItem)
-	r.Post("/api/items/{id}/homekit/pair", s.PairItem)
 	r.Get("/api/sim/config", s.GetSimConfig)
 	r.Put("/api/sim/config", s.UpdateSimConfig)
 	r.Get("/api/wall/snapshot", s.GetWallSnapshot)

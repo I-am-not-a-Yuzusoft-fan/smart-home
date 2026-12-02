@@ -91,6 +91,33 @@ func (s *fakeSession) Close() error {
 	return nil
 }
 
+func TestClassifyPairVerifyErrorMapsToAuthFailed(t *testing.T) {
+	verifyErr := &hkontroller.PairVerifyError{}
+	classified := classifyPairError(verifyErr)
+	if !errors.Is(classified, errAuthFailed) {
+		t.Fatalf("PairVerifyError 应归一化为 errAuthFailed，实际 %v", classified)
+	}
+	if errors.Is(classified, device.ErrUnavailable) {
+		t.Fatalf("PairVerifyError 不应被误判为 ErrUnavailable，实际 %v", classified)
+	}
+
+	client := &fakeClient{
+		accessories: []fakeAccessory{{id: "AA:BB:CC:DD:EE:FF", ip: "192.168.4.2", paired: true}},
+		openErr:     classified,
+	}
+	drv := NewDriver(client)
+	outcome, err := drv.Probe(context.Background(), device.Binding{
+		"accessoryId": "AA:BB:CC:DD:EE:FF",
+		"ip":          "192.168.4.2",
+	})
+	if err != nil {
+		t.Fatalf("Probe 不应返回系统错误: %v", err)
+	}
+	if outcome.OK || outcome.Code != "AUTH_FAILED" {
+		t.Fatalf("PairVerify 失败应返回 AUTH_FAILED，实际 %+v", outcome)
+	}
+}
+
 func testLightbulb() Lightbulb {
 	return Lightbulb{
 		On:           Characteristic{Aid: 1, Iid: 10},

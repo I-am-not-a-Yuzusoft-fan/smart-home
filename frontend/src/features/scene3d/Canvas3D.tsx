@@ -5,6 +5,7 @@ import { Box, Eye, Layers, Moon, Sun, Tag } from 'lucide-react'
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib'
 import type { Item, ItemType, Plan } from '../../api/client.ts'
 import { liveValuesFor, stateSummary } from '../control/live.ts'
+import { deviceReady } from '../device/binding.ts'
 import { resolveTabletopElevationM } from '../plan/collision.ts'
 import { useThemeStore } from '../../lib/themeStore.ts'
 import { useLiveStore } from '../../store/liveState.ts'
@@ -298,9 +299,10 @@ export default function Canvas3D({
 
           {items.map((item) => {
             const typ = typeByKey.get(item.typeKey)
-            const vals = item.kind === 'device' ? liveValuesFor(liveStates, item.id, typ, nowMs) : {}
-            const isOn = vals.power === true || vals.on === true
-            const summary = item.kind === 'device' ? stateSummary(typ, vals) : ''
+            const ready = item.kind !== 'device' || deviceReady(item, typ)
+            const vals = item.kind === 'device' && ready ? liveValuesFor(liveStates, item.id, typ, nowMs) : {}
+            const isOn = ready && (vals.power === true || vals.on === true)
+            const summary = item.kind === 'device' ? (ready ? stateSummary(typ, vals) : '未接入') : ''
             const tabletopElevM = resolveTabletopElevationM(item, items, typeByKey)
             return (
               <ItemModel3D
