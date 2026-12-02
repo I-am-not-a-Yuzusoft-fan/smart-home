@@ -37,9 +37,13 @@ for _ in $(seq 1 60); do
 done
 
 if ! docker exec smarthome-db psql -U postgres -d smarthome -tAc \
-  "SELECT 1 FROM information_schema.tables WHERE table_name = 'app_user'" | grep -q 1; then
-  echo "==> 首次启动：建表并写入演示数据"
+  "SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'app_user'" | grep -q 1; then
+  echo "==> 首次启动：执行全量迁移（sql/0*.sql）并写入演示数据"
   bash scripts/reset.sh
+elif ! docker exec smarthome-db psql -U postgres -d smarthome -tAc \
+  "SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'butler_dismissed_suggestion'" | grep -q 1; then
+  echo "⚠️  检测到已有本地数据库缺少最新迁移表（butler_dismissed_suggestion）。" >&2
+  echo "    为避免覆盖本地已画户型，未自动清库；请先导出需要保留的数据后执行：bash scripts/reset.sh" >&2
 fi
 
 # 先装前端依赖：node_modules 不入库，干净克隆上没有它
