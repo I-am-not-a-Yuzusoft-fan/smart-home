@@ -37,6 +37,8 @@ import {
 } from '../api/client.ts'
 import ItemInspector from '../components/ItemInspector.tsx'
 import ItemSidebar, { type ItemFilters } from '../components/ItemSidebar.tsx'
+import MijiaBindingDialog from '../components/MijiaBindingDialog.tsx'
+import { deviceReady, isMijiaType } from '../features/device/binding.ts'
 import { UnderlayPanel } from '../components/UnderlayPanel.tsx'
 import TypeManager from '../components/TypeManager.tsx'
 import {
@@ -360,6 +362,8 @@ export default function PlanPage({ user, onSignedOut }: Props) {
   const [items, setItems] = useState<Item[]>([])
   const [types, setTypes] = useState<ItemType[]>([])
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null)
+  // 新布放的网络设备先落库，再打开接入对话框；取消则保留为“未接入”。
+  const [bindingItem, setBindingItem] = useState<Item | null>(null)
   // 非选中物品的轮换相位：每隔几秒换一个到顶层，让被压住的重叠设备也能被看到/点到。
   const [topPhase, setTopPhase] = useState(0)
   // 房间按哈希选中：几何由后端推导，前端只认这个键。
@@ -459,6 +463,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
   const summaryOf = (item: Item) => {
     if (item.kind !== 'device') return ''
     const type = typeByKey.get(item.typeKey)
+    if (!deviceReady(item, type)) return '未接入'
     return stateSummary(type, liveValuesFor(liveStates, item.id, type, nowMs))
   }
   const selectedItem = items.find((item) => item.id === selectedItemId) ?? null
@@ -1605,6 +1610,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
       rotation?: number
       wallId?: string
       wallOffset?: number
+      attrs?: Record<string, unknown>
     },
   ) {
     const saved = await updateItem(id, patch)
@@ -1747,6 +1753,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
         setSelectedItemId(created.id)
         setSelectedId(null)
         setSelectedRoomHash(null)
+        if (isMijiaType(typ)) setBindingItem(created)
         setError(null)
       } catch (err) {
         setError(err instanceof Error ? err.message : '布放失败')
@@ -1789,6 +1796,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
       setItems((current) => [...current, created])
       setSelectedItemId(created.id)
       setSelectedId(null)
+      if (isMijiaType(typ)) setBindingItem(created)
       setError(null)
     } catch (err) {
       setError(err instanceof Error ? err.message : '布放失败')
@@ -2531,7 +2539,10 @@ export default function PlanPage({ user, onSignedOut }: Props) {
           <Layer listening={!bend}>
             {renderedItems.map((item) => {
               const typ = typeByKey.get(item.typeKey)
-              const vals = item.kind === 'device' ? liveValuesFor(liveStates, item.id, typ, nowMs) : {}
+              const vals =
+                item.kind === 'device' && deviceReady(item, typ)
+                  ? liveValuesFor(liveStates, item.id, typ, nowMs)
+                  : {}
               const isOn = vals.power === true || vals.on === true
               const opacity =
                 item.id === selectedItemId
@@ -2727,6 +2738,20 @@ export default function PlanPage({ user, onSignedOut }: Props) {
           }}
         />
       ) : null}
+
+      <MijiaBindingDialog
+        item={bindingItem}
+        onClose={() => setBindingItem(null)}
+        onSave={async (binding) => {
+          if (!bindingItem) return
+          const saved = await updateItem(bindingItem.id, {
+            attrs: { ...(bindingItem.attrs ?? {}), binding },
+          })
+          setItems((current) => current.map((row) => (row.id === saved.id ? saved : row)))
+          setBindingItem(null)
+          toast.success('设备绑定已保存')
+        }}
+      />
 
       <AlertDialog
         open={Boolean(pendingWallDelete)}

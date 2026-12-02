@@ -1058,6 +1058,29 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /api/items/{id}/probe:
+    post:
+      operationId: probeItem
+      summary: 连接探测（仅管理员，不写状态/历史/命令日志）
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: 探测结果（含 ok / code / message）
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
   /api/butler/probe:
     post:
       operationId: probeButler

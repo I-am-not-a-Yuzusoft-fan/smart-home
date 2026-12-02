@@ -3,6 +3,7 @@ import { useMemo } from 'react'
 import type { Item, ItemKind, ItemType, Room } from '../api/client.ts'
 import { liveValuesFor, stateSummary } from '../features/control/live.ts'
 import { useNow } from '../features/control/useNow.ts'
+import { deviceReady } from '../features/device/binding.ts'
 import { ItemIcon } from '../lib/icons.tsx'
 import { cn } from '../lib/utils.ts'
 import { useLiveStore } from '../store/liveState.ts'
@@ -43,8 +44,10 @@ export default function ItemSidebar({
   const nowMs = useNow()
   const typeByKey = useMemo(() => new Map(types.map((typ) => [typ.key, typ])), [types])
   const summaryOf = (item: Item) => {
+    if (item.kind !== 'device') return ''
     const type = typeByKey.get(item.typeKey)
-    return item.kind === 'device' ? stateSummary(type, liveValuesFor(liveStates, item.id, type, nowMs)) : ''
+    if (!deviceReady(item, type)) return '未接入'
+    return stateSummary(type, liveValuesFor(liveStates, item.id, type, nowMs))
   }
   const visibleItems = useMemo(() => {
     const q = filters.q.trim().toLowerCase()

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"syscall"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/api"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/control"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device"
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device/mijialan"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/policy"
 	itemstore "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 	storegen "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store/gen"
@@ -49,10 +51,37 @@ func main() {
 		os.Exit(1)
 	}
 
+	// 驱动注册表：模拟器是内置驱动；米家等插件在各自包里注册，控制层不感知。
 	simAdapter := device.NewSimulatorAdapter(cfg.simulatorDelay, cfg.simulatorFailureRate)
+	registry := device.NewRegistry()
+	if err := registry.Register(device.NewSimulatorDriver(simAdapter)); err != nil {
+		log.Error("注册内置模拟器驱动失败", "err", err)
+		os.Exit(1)
+	}
+	// 米家台灯插件：当前用本地测试设备跑通接入/探测。真实硬件（MJTD01SYL）核验后暂缓：
+	// 该型号是 Yeelight 系，只有部分固件可开 LAN Control，否则只剩 HomeKit；见 docs/notes/13。
+	// token 只从本地未入库文件读取；本地测试设备不做 token 校验，真实传输将来再用它认证。
+	tokenFile := env("MIJIA_CREDENTIALS_FILE", filepath.Join(".cache", "mijia-credentials.json"))
+	log.Info("米家凭据文件", "path", tokenFile)
+	if err := registry.Register(mijialan.NewDriverWithOptions(mijialan.Options{
+		Tokens: mijialan.NewFileTokenStore(tokenFile),
+	})); err != nil {
+		log.Error("注册 mijia-lan 驱动失败", "err", err)
+		os.Exit(1)
+	}
+	log.Info("已注册设备驱动", "drivers", registry.Names())
+	adapter := device.NewMultiAdapter(registry)
+	defer func() {
+		if err := adapter.Close(); err != nil {
+			log.Warn("关闭设备适配器失败", "err", err)
+		}
+		if err := registry.Close(); err != nil {
+			log.Warn("关闭驱动失败", "err", err)
+		}
+	}()
 	commandHandler := control.NewCommandHandler(
 		pool,
-		simAdapter,
+		adapter,
 		cfg.commandTimeout,
 	)
 	hub := api.NewHub(storegen.New(pool))

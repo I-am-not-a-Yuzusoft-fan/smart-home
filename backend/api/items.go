@@ -138,6 +138,13 @@ func (s *Server) CreateItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, msg)
 		return
 	}
+	if !requireAdminForBinding(w, r, body.Attrs) {
+		return
+	}
+	if msg, ok := validateAttrsNoCredentials(body.Attrs); !ok {
+		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, msg)
+		return
+	}
 	attrs, err := marshalAttrs(body.Attrs)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "attrs 必须是 JSON 对象")
@@ -256,6 +263,13 @@ func (s *Server) UpdateItem(w http.ResponseWriter, r *http.Request, id openapi_t
 		update.Status = status
 	}
 	if body.Attrs != nil {
+		if !requireAdminForBindingUpdate(w, r, existing.Attrs, body.Attrs) {
+			return
+		}
+		if msg, ok := validateAttrsNoCredentials(body.Attrs); !ok {
+			writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, msg)
+			return
+		}
 		attrs, err := marshalAttrs(body.Attrs)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "attrs 必须是 JSON 对象")
@@ -436,6 +450,98 @@ func itemStatusValue(status *gen.ItemInputStatus) *string {
 	}
 	value := string(*status)
 	return &value
+}
+
+// requireAdminForBinding 把设备接入绑定限定给管理员：家庭成员只操作设备，
+// 不通过修改物品属性改 IP/型号。其他 attrs（展示属性）不受影响。
+func requireAdminForBinding(w http.ResponseWriter, r *http.Request, attrs *map[string]interface{}) bool {
+	if attrs == nil {
+		return true
+	}
+	if _, ok := (*attrs)["binding"]; !ok {
+		return true
+	}
+	account, ok := AccountFrom(r.Context())
+	if !ok || account.Role != "admin" {
+		writeError(w, http.StatusForbidden, gen.FORBIDDEN, "仅管理员可修改设备绑定")
+		return false
+	}
+	return true
+}
+
+// requireAdminForBindingUpdate 额外检查已有 attrs：PATCH attrs 是整对象替换，
+// 成员即使只发 {"attrs":{}} 也能把已有绑定清掉，所以“已有绑定”也要求管理员。
+func requireAdminForBindingUpdate(w http.ResponseWriter, r *http.Request, existing json.RawMessage, incoming *map[string]interface{}) bool {
+	incomingHasBinding := false
+	if incoming != nil {
+		_, incomingHasBinding = (*incoming)["binding"]
+	}
+	if !incomingHasBinding && !rawAttrsHasBinding(existing) {
+		return true
+	}
+	account, ok := AccountFrom(r.Context())
+	if !ok || account.Role != "admin" {
+		writeError(w, http.StatusForbidden, gen.FORBIDDEN, "仅管理员可修改设备绑定")
+		return false
+	}
+	return true
+}
+
+func rawAttrsHasBinding(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var attrs map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &attrs); err != nil {
+		return false
+	}
+	_, ok := attrs["binding"]
+	return ok
+}
+
+// validateAttrsNoCredentials 守住「凭据不进库」：attrs 是自由 JSONB，
+// 不能靠各处驱动自觉；在写库前统一拒绝 token/password/secret 这类键。
+func validateAttrsNoCredentials(attrs *map[string]interface{}) (string, bool) {
+	if attrs == nil {
+		return "", true
+	}
+	if containsCredentialKey(*attrs) {
+		return "attrs 不能包含 token、password、secret 等凭据：凭据只放本地未入库配置", false
+	}
+	return "", true
+}
+
+func containsCredentialKey(value any) bool {
+	switch v := value.(type) {
+	case map[string]interface{}:
+		for key, child := range v {
+			if isCredentialKey(key) || containsCredentialKey(child) {
+				return true
+			}
+		}
+	case []interface{}:
+		for _, child := range v {
+			if containsCredentialKey(child) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isCredentialKey 覆盖 accessToken / auth_token / apiKey / client_secret 等常见变体，
+// 而不是只认四个精确键名。
+func isCredentialKey(key string) bool {
+	normalized := strings.NewReplacer("_", "", "-", "", " ", "").Replace(strings.ToLower(strings.TrimSpace(key)))
+	if normalized == "" {
+		return false
+	}
+	for _, marker := range []string{"token", "password", "passwd", "secret", "credential", "apikey"} {
+		if strings.Contains(normalized, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func marshalAttrs(attrs *map[string]interface{}) (json.RawMessage, error) {

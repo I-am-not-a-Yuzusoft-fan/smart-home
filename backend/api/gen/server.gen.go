@@ -1772,6 +1772,9 @@ type ServerInterface interface {
 	// ListItemHistory 按时间倒序读取物品状态变化历史
 	// (GET /api/items/{id}/history)
 	ListItemHistory(w http.ResponseWriter, r *http.Request, id openapi_types.UUID, params ListItemHistoryParams)
+	// ProbeItem 连接探测（仅管理员，不写状态/历史/命令日志）
+	// (POST /api/items/{id}/probe)
+	ProbeItem(w http.ResponseWriter, r *http.Request, id openapi_types.UUID)
 	// ListItemStates 读取物品当前能力状态
 	// (GET /api/items/{id}/states)
 	ListItemStates(w http.ResponseWriter, r *http.Request, id openapi_types.UUID)
@@ -1997,6 +2000,12 @@ func (_ Unimplemented) SendItemCommand(w http.ResponseWriter, r *http.Request, i
 // ListItemHistory 按时间倒序读取物品状态变化历史
 // (GET /api/items/{id}/history)
 func (_ Unimplemented) ListItemHistory(w http.ResponseWriter, r *http.Request, id openapi_types.UUID, params ListItemHistoryParams) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// ProbeItem 连接探测（仅管理员，不写状态/历史/命令日志）
+// (POST /api/items/{id}/probe)
+func (_ Unimplemented) ProbeItem(w http.ResponseWriter, r *http.Request, id openapi_types.UUID) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -2712,6 +2721,32 @@ func (siw *ServerInterfaceWrapper) ListItemHistory(w http.ResponseWriter, r *htt
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.ListItemHistory(w, r, id, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ProbeItem operation middleware
+func (siw *ServerInterfaceWrapper) ProbeItem(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id openapi_types.UUID
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ProbeItem(w, r, id)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -3516,6 +3551,9 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 	})
 	r.Group(func(r chi.Router) {
 		r.Post(options.BaseURL+"/api/runs/{id}/cancel", wrapper.CancelRun)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/api/items/{id}/probe", wrapper.ProbeItem)
 	})
 	r.Group(func(r chi.Router) {
 		r.Post(options.BaseURL+"/api/butler/probe", wrapper.ProbeButler)

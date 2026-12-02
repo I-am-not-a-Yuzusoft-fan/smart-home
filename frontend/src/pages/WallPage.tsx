@@ -4,6 +4,7 @@ import { getWallSnapshot, type Item, type WallScreenSnapshot } from '../api/clie
 import { Badge } from '../components/ui/badge.tsx'
 import { Button } from '../components/ui/button.tsx'
 import { liveValuesFor, stateSummary } from '../features/control/live.ts'
+import { deviceReady } from '../features/device/binding.ts'
 import { ItemIcon } from '../lib/icons.tsx'
 
 const SEASON_TEXT: Record<string, string> = {
@@ -61,6 +62,9 @@ export default function WallPage() {
   const deviceView = useCallback(
     (dev: Item) => {
       const typ = typeMap.get(dev.typeKey)
+      if (!deviceReady(dev, typ)) {
+        return { typ, isOn: false, summary: '未接入' }
+      }
       const vals = liveValuesFor(liveStateMap, dev.id, typ, nowMs)
       const isOn = vals.on === true || vals.power === true
       const summary = stateSummary(typ, vals) || '待机'

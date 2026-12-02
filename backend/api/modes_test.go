@@ -117,11 +117,9 @@ func TestModeRunStreamsRunStepsOverWSAndCompletes(t *testing.T) {
 		t.Fatalf("期望至少 8 条 run_step 与 3 条 state 广播，实际 run_step=%d state=%d", seenRunStep, seenState)
 	}
 
-	// GET /api/runs/{id} 应返回完整已完成状态（供刷新恢复）
-	w = do(t, h, http.MethodGet, "/api/runs/"+started.ID, "", cookie)
-	if w.Code != http.StatusOK {
-		t.Fatalf("GET /api/runs/{id} 应 200，实际 %d", w.Code)
-	}
+	// GET /api/runs/{id} 应返回完整已完成状态（供刷新恢复）。
+	// WS 的最后一条 run_step 可能先于 run 行落终态广播（现有实现的顺序），
+	// 所以这里轮询到终态，避免 CI 在 broadcast 与 CompleteRun 之间抢跑。
 	var detail struct {
 		Status string `json:"status"`
 		Steps  []struct {
@@ -129,8 +127,22 @@ func TestModeRunStreamsRunStepsOverWSAndCompletes(t *testing.T) {
 			Status string `json:"status"`
 		} `json:"steps"`
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &detail); err != nil {
-		t.Fatalf("解析 Run 详情失败: %v", err)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		w = do(t, h, http.MethodGet, "/api/runs/"+started.ID, "", cookie)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET /api/runs/{id} 应 200，实际 %d", w.Code)
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &detail); err != nil {
+			t.Fatalf("解析 Run 详情失败: %v", err)
+		}
+		if detail.Status != "running" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("最终状态应为 ok，实际 %q（等待落库超时）", detail.Status)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if detail.Status != "ok" {
 		t.Fatalf("最终状态应为 ok，实际 %q", detail.Status)
