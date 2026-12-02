@@ -22,10 +22,11 @@ import (
 )
 
 const (
-	defaultXiaomiAccountBase = "https://account.xiaomi.com"
-	xiaomiUserAgent          = "Android-7.1.1-1.0.0-ONEPLUS A3010-136-1234567890ABCDEF APP/xiaomi.smarthome APPV/62830"
-	xiaomiJSONPrefix         = "&&&START&&&"
-	maxQRImageBytes          = 512 << 10
+	defaultXiaomiAccountBase  = "https://account.xiaomi.com"
+	xiaomiUserAgent           = "Android-7.1.1-1.0.0-ONEPLUS A3010-136-1234567890ABCDEF APP/xiaomi.smarthome APPV/62830"
+	xiaomiJSONPrefix          = "&&&START&&&"
+	xiaomiCodeLongPollTimeout = 70016
+	maxQRImageBytes           = 512 << 10
 )
 
 // QRLoginInit 是一次米家扫码登录的初始化结果。
@@ -165,13 +166,14 @@ func (c *XiaomiCloudClient) WaitQRAndFetchDevices(ctx context.Context, pollURL s
 	jar, _ := cookiejar.New(nil)
 	pollClient := &http.Client{Jar: jar}
 
-	var lpResp struct {
+	type lpPayload struct {
 		Code      int         `json:"code"`
 		UserID    json.Number `json:"userId"`
 		SSecurity string      `json:"ssecurity"`
 		Location  string      `json:"location"`
 		Desc      string      `json:"desc"`
 	}
+	var lpResp lpPayload
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -201,17 +203,20 @@ func (c *XiaomiCloudClient) WaitQRAndFetchDevices(ctx context.Context, pollURL s
 		_ = resp.Body.Close()
 		cancel()
 		if readErr != nil {
+			time.Sleep(1 * time.Second)
 			continue
 		}
-		if err := decodeXiaomiJSON(raw, &lpResp); err != nil {
+		var current lpPayload
+		if err := decodeXiaomiJSON(raw, &current); err != nil {
+			time.Sleep(1 * time.Second)
 			continue
 		}
-		if lpResp.Code == 0 && lpResp.Location != "" && lpResp.SSecurity != "" {
+		if current.Code == 0 && current.Location != "" && current.SSecurity != "" {
+			lpResp = current
 			break
 		}
-		// 70016 / 超时等继续或退出
-		if lpResp.Code != 0 && lpResp.Code != 70016 {
-			return nil, fmt.Errorf("扫码登录未通过: code=%d %s", lpResp.Code, lpResp.Desc)
+		if current.Code != 0 && current.Code != xiaomiCodeLongPollTimeout {
+			return nil, fmt.Errorf("扫码登录未通过: code=%d %s", current.Code, current.Desc)
 		}
 	}
 
@@ -227,13 +232,21 @@ func (c *XiaomiCloudClient) WaitQRAndFetchDevices(ctx context.Context, pollURL s
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(locResp.Body, 64<<10))
 	_ = locResp.Body.Close()
+	if locResp.StatusCode >= 400 {
+		return nil, fmt.Errorf("小米登录回调返回状态 %d", locResp.StatusCode)
+	}
 
 	locURL, _ := url.Parse(lpResp.Location)
 	serviceToken := ""
-	for _, ck := range jar.Cookies(locURL) {
-		if ck.Name == "serviceToken" && ck.Value != "" {
-			serviceToken = ck.Value
-			break
+	for _, candidateURL := range []*url.URL{locResp.Request.URL, locURL} {
+		if candidateURL == nil || serviceToken != "" {
+			continue
+		}
+		for _, ck := range jar.Cookies(candidateURL) {
+			if ck.Name == "serviceToken" && ck.Value != "" {
+				serviceToken = ck.Value
+				break
+			}
 		}
 	}
 	if serviceToken == "" {

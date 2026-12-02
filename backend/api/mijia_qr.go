@@ -63,6 +63,19 @@ func (s *Server) CreateMijiaQRSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, snap)
 }
 
+func writeQRSessionError(w http.ResponseWriter, err error, fallback string) {
+	switch {
+	case errors.Is(err, mijialan.ErrQRSessionNotFound):
+		writeError(w, http.StatusNotFound, gen.NOTFOUND, err.Error())
+	case errors.Is(err, mijialan.ErrQRSessionForbidden):
+		writeError(w, http.StatusForbidden, gen.FORBIDDEN, err.Error())
+	case errors.Is(err, mijialan.ErrQRSessionNotReady), errors.Is(err, mijialan.ErrQRDeviceNotFound):
+		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, err.Error())
+	default:
+		writeError(w, http.StatusInternalServerError, gen.INTERNAL, fallback)
+	}
+}
+
 // GetMijiaQRSession 轮询米家扫码会话状态与脱敏设备列表（仅发起该会话的管理员可访问）。
 func (s *Server) GetMijiaQRSession(w http.ResponseWriter, r *http.Request, sessionId string) {
 	if !requireAdmin(w, r) {
@@ -75,20 +88,13 @@ func (s *Server) GetMijiaQRSession(w http.ResponseWriter, r *http.Request, sessi
 	acct, _ := AccountFrom(r.Context())
 	snap, err := s.mijiaQR.GetSession(sessionId, acct.ID.String())
 	if err != nil {
-		switch {
-		case errors.Is(err, mijialan.ErrQRSessionNotFound):
-			writeError(w, http.StatusNotFound, gen.NOTFOUND, err.Error())
-		case errors.Is(err, mijialan.ErrQRSessionForbidden):
-			writeError(w, http.StatusForbidden, gen.FORBIDDEN, err.Error())
-		default:
-			writeError(w, http.StatusInternalServerError, gen.INTERNAL, "查询扫码状态失败")
-		}
+		writeQRSessionError(w, err, "查询扫码状态失败")
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
 }
 
-// BindMijiaItem 消费扫码选中的单台米家设备：落盘单设备 token、保存非敏感 binding、销毁内存会话并自动探测。
+// BindMijiaItem 消费扫码选中的单台米家设备：先校验并落库非敏感 binding、再写入单设备 token、销毁内存会话并自动探测。
 func (s *Server) BindMijiaItem(w http.ResponseWriter, r *http.Request, id openapi_types.UUID) {
 	if !requireAdmin(w, r) {
 		return
@@ -119,18 +125,9 @@ func (s *Server) BindMijiaItem(w http.ResponseWriter, r *http.Request, id openap
 	}
 
 	acct, _ := AccountFrom(r.Context())
-	chosen, err := s.mijiaQR.ConsumeDevice(body.SessionID, acct.ID.String(), body.DeviceID)
+	chosen, err := s.mijiaQR.PeekDevice(body.SessionID, acct.ID.String(), body.DeviceID)
 	if err != nil {
-		switch {
-		case errors.Is(err, mijialan.ErrQRSessionNotFound):
-			writeError(w, http.StatusNotFound, gen.NOTFOUND, err.Error())
-		case errors.Is(err, mijialan.ErrQRSessionForbidden):
-			writeError(w, http.StatusForbidden, gen.FORBIDDEN, err.Error())
-		case errors.Is(err, mijialan.ErrQRSessionNotReady), errors.Is(err, mijialan.ErrQRDeviceNotFound):
-			writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, err.Error())
-		default:
-			writeError(w, http.StatusInternalServerError, gen.INTERNAL, "读取扫码设备失败")
-		}
+		writeQRSessionError(w, err, "读取扫码设备失败")
 		return
 	}
 
@@ -143,14 +140,7 @@ func (s *Server) BindMijiaItem(w http.ResponseWriter, r *http.Request, id openap
 		return
 	}
 
-	// 只合并写入选中设备的 token 到本地未入库凭据文件（0600 权限），不记日志。
-	if err := s.mijiaTokens.SetToken(chosen.DeviceID, chosen.Token); err != nil {
-		s.log.ErrorContext(r.Context(), "写入本地米家凭据文件失败", "err", err)
-		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "保存本地设备凭据失败")
-		return
-	}
-
-	// 合并非敏感 binding 到 item.attrs（绝不写入 token）。
+	// 先更新数据库非敏感 binding，失败时不写 token 也不销毁会话，避免产生孤立 token 或迫使重新扫码。
 	existing, err := s.items.GetItem(r.Context(), uuid.UUID(id))
 	if err != nil {
 		writeError(w, http.StatusNotFound, gen.NOTFOUND, "物品不存在")
@@ -180,6 +170,15 @@ func (s *Server) BindMijiaItem(w http.ResponseWriter, r *http.Request, id openap
 		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "保存设备绑定失败")
 		return
 	}
+
+	// 只合并写入选中设备的 32 位十六进制 token 到本地未入库凭据文件（0600 权限），不记日志。
+	if err := s.mijiaTokens.SetToken(chosen.DeviceID, chosen.Token); err != nil {
+		s.log.ErrorContext(r.Context(), "写入本地米家凭据文件失败", "err", err)
+		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "保存本地设备凭据失败")
+		return
+	}
+	// 落盘成功后立即销毁内存中的小米云会话。
+	s.mijiaQR.DeleteSession(body.SessionID, acct.ID.String())
 
 	// 自动触发一次真实连接探测
 	probeOut := probeResponse{OK: false, Code: "INTERNAL", Message: "当前设备层不支持连接探测"}

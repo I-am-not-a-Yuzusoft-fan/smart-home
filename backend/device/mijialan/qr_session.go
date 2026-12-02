@@ -124,6 +124,15 @@ func (m *QRSessionManager) CreateSession(ctx context.Context, ownerUserID, regio
 	snap := snapshotOf(sess)
 	m.mu.Unlock()
 
+	// 兜底自动清理：即使管理员扫码后未点击绑定，超时后也会自动清除内存中的全部设备 token。
+	ttl := time.Until(expiresAt) + 2*time.Minute
+	if ttl < time.Second {
+		ttl = time.Second
+	}
+	time.AfterFunc(ttl, func() {
+		m.DeleteSession(sess.id, ownerUserID)
+	})
+
 	go m.waitForLogin(waitCtx, sess.id, init.LoginPollURL, region)
 	return snap, nil
 }
@@ -187,8 +196,8 @@ func (m *QRSessionManager) GetSession(sessionID, requesterUserID string) (QRSess
 	return snapshotOf(sess), nil
 }
 
-// ConsumeDevice 取出用户选中的单台设备（含 token），并立即销毁该内存会话。
-func (m *QRSessionManager) ConsumeDevice(sessionID, requesterUserID, deviceID string) (CloudDevice, error) {
+// PeekDevice 校验会话归属、未过期与就绪状态，返回选中的单台设备（不销毁会话，便于调用方先做校验与落盘）。
+func (m *QRSessionManager) PeekDevice(sessionID, requesterUserID, deviceID string) (CloudDevice, error) {
 	deviceID = strings.TrimSpace(deviceID)
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -199,26 +208,46 @@ func (m *QRSessionManager) ConsumeDevice(sessionID, requesterUserID, deviceID st
 	if sess.ownerUserID != requesterUserID {
 		return CloudDevice{}, ErrQRSessionForbidden
 	}
+	if time.Now().After(sess.expiresAt) {
+		if sess.cancel != nil {
+			sess.cancel()
+		}
+		delete(m.sessions, sessionID)
+		return CloudDevice{}, ErrQRSessionNotFound
+	}
 	if sess.status != QRStatusReady {
 		return CloudDevice{}, ErrQRSessionNotReady
 	}
-	var found *CloudDevice
 	for i := range sess.devices {
 		if sess.devices[i].DeviceID == deviceID {
-			d := sess.devices[i]
-			found = &d
-			break
+			return sess.devices[i], nil
 		}
 	}
-	if found == nil {
-		return CloudDevice{}, ErrQRDeviceNotFound
+	return CloudDevice{}, ErrQRDeviceNotFound
+}
+
+// DeleteSession 销毁内存中的扫码会话并释放全部设备 token。
+func (m *QRSessionManager) DeleteSession(sessionID, requesterUserID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess, ok := m.sessions[sessionID]
+	if !ok || sess.ownerUserID != requesterUserID {
+		return
 	}
-	// 选中设备后立即销毁内存会话，不保留账号下其他设备的 token。
 	if sess.cancel != nil {
 		sess.cancel()
 	}
 	delete(m.sessions, sessionID)
-	return *found, nil
+}
+
+// ConsumeDevice 取出用户选中的单台设备（含 token），并立即销毁该内存会话。
+func (m *QRSessionManager) ConsumeDevice(sessionID, requesterUserID, deviceID string) (CloudDevice, error) {
+	chosen, err := m.PeekDevice(sessionID, requesterUserID, deviceID)
+	if err != nil {
+		return CloudDevice{}, err
+	}
+	m.DeleteSession(sessionID, requesterUserID)
+	return chosen, nil
 }
 
 func (m *QRSessionManager) pruneLocked(now time.Time) {

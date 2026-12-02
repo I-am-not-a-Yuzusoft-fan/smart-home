@@ -23,6 +23,8 @@ import (
 const (
 	defaultMiIOPort    = 54321
 	defaultMiIOTimeout = 2 * time.Second
+	miioMagic          = uint16(0x2131)
+	miioHeaderLen      = 32
 )
 
 // MiIOConfig 控制真实 miIO UDP 54321 传输的端口与单次请求超时（默认 54321 / 2s）。
@@ -244,12 +246,10 @@ func (t *MiIOTransport) rpc(ctx context.Context, ip string, token []byte, method
 	_ = conn.SetDeadline(deadline)
 
 	// 1. Hello 握手获取 deviceId 与 stamp
-	hello := make([]byte, 32)
-	hello[0] = 0x21
-	hello[1] = 0x31
-	hello[2] = 0x00
-	hello[3] = 0x20
-	for i := 4; i < 32; i++ {
+	hello := make([]byte, miioHeaderLen)
+	binary.BigEndian.PutUint16(hello[0:2], miioMagic)
+	binary.BigEndian.PutUint16(hello[2:4], miioHeaderLen)
+	for i := 4; i < miioHeaderLen; i++ {
 		hello[i] = 0xff
 	}
 	if _, err := conn.Write(hello); err != nil {
@@ -260,7 +260,7 @@ func (t *MiIOTransport) rpc(ctx context.Context, ip string, token []byte, method
 	if err != nil {
 		return nil, classifyUDPError(err)
 	}
-	if n < 32 || buf[0] != 0x21 || buf[1] != 0x31 {
+	if n < miioHeaderLen || binary.BigEndian.Uint16(buf[0:2]) != miioMagic {
 		return nil, errMiIOUnavailable
 	}
 	did := binary.BigEndian.Uint32(buf[8:12])
@@ -280,14 +280,14 @@ func (t *MiIOTransport) rpc(ctx context.Context, ip string, token []byte, method
 	if err != nil {
 		return nil, errMiIOUnavailable
 	}
-	pkt := make([]byte, 32+len(ciphertext))
-	binary.BigEndian.PutUint16(pkt[0:2], 0x2131)
+	pkt := make([]byte, miioHeaderLen+len(ciphertext))
+	binary.BigEndian.PutUint16(pkt[0:2], miioMagic)
 	binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
 	binary.BigEndian.PutUint32(pkt[8:12], did)
 	binary.BigEndian.PutUint32(pkt[12:16], stamp+1)
-	copy(pkt[32:], ciphertext)
-	sum := miioChecksum(pkt[:16], token, pkt[32:])
-	copy(pkt[16:32], sum)
+	copy(pkt[miioHeaderLen:], ciphertext)
+	sum := miioChecksum(pkt[:16], token, pkt[miioHeaderLen:])
+	copy(pkt[16:miioHeaderLen], sum)
 
 	if _, err := conn.Write(pkt); err != nil {
 		return nil, classifyUDPError(err)
@@ -300,14 +300,18 @@ func (t *MiIOTransport) rpc(ctx context.Context, ip string, token []byte, method
 		}
 		return nil, classifyUDPError(err)
 	}
-	if n <= 32 || buf[0] != 0x21 || buf[1] != 0x31 {
+	if n <= miioHeaderLen || binary.BigEndian.Uint16(buf[0:2]) != miioMagic {
 		return nil, errMiIOAuth
 	}
-	expectedSum := miioChecksum(buf[:16], token, buf[32:n])
-	if string(expectedSum) != string(buf[16:32]) {
+	pktLen := int(binary.BigEndian.Uint16(buf[2:4]))
+	if pktLen <= miioHeaderLen || pktLen > n {
 		return nil, errMiIOAuth
 	}
-	plain, err := miioDecrypt(token, buf[32:n])
+	expectedSum := miioChecksum(buf[:16], token, buf[miioHeaderLen:pktLen])
+	if string(expectedSum) != string(buf[16:miioHeaderLen]) {
+		return nil, errMiIOAuth
+	}
+	plain, err := miioDecrypt(token, buf[miioHeaderLen:pktLen])
 	if err != nil {
 		return nil, errMiIOAuth
 	}
@@ -321,6 +325,9 @@ func (t *MiIOTransport) rpc(ctx context.Context, ip string, token []byte, method
 	}
 	if err := json.Unmarshal(plain, &resp); err != nil {
 		return nil, errMiIOAuth
+	}
+	if resp.ID != 0 && resp.ID != id {
+		return nil, errMiIOUnavailable
 	}
 	if resp.Error != nil {
 		return nil, fmt.Errorf("%w: device error %d", errMiIOUnavailable, resp.Error.Code)

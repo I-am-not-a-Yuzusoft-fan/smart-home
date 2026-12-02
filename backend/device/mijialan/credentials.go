@@ -1,8 +1,10 @@
 package mijialan
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,7 +63,7 @@ func (s *FileTokenStore) Token(deviceID string) (string, bool) {
 	return token, true
 }
 
-// SetToken 原子地把单台设备的 token 合并写入本地未入库凭据文件，保留已有其他条目并强制 0600 权限。
+// SetToken 原子地把单台设备的 32 位十六进制 token 合并写入本地未入库凭据文件，保留已有其他条目并强制 0600 权限。
 func (s *FileTokenStore) SetToken(deviceID, token string) error {
 	if s == nil || strings.TrimSpace(s.Path) == "" {
 		return errors.New("凭据文件路径为空")
@@ -71,13 +73,22 @@ func (s *FileTokenStore) SetToken(deviceID, token string) error {
 	if deviceID == "" || token == "" {
 		return errors.New("deviceId 与 token 不能为空")
 	}
+	if decoded, err := hex.DecodeString(token); err != nil || len(decoded) != 16 {
+		return errors.New("miIO token 必须是 32 位十六进制字符串")
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	tokens := make(map[string]string)
-	if raw, err := os.ReadFile(s.Path); err == nil && len(raw) > 0 {
-		_ = json.Unmarshal(raw, &tokens)
+	if raw, err := os.ReadFile(s.Path); err == nil {
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			if err := json.Unmarshal(raw, &tokens); err != nil {
+				return fmt.Errorf("现有凭据文件格式损坏，拒绝覆盖: %w", err)
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	tokens[deviceID] = token
 

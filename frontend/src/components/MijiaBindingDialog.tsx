@@ -96,6 +96,7 @@ export default function MijiaBindingDialog({ item, onClose, onSave }: Props) {
       } catch (e) {
         if (cancelled) return
         setError(e instanceof Error ? e.message : '查询扫码状态失败')
+        setQrSession((prev) => (prev ? { ...prev, status: 'failed' } : null))
       }
     }, 2000)
     return () => {
@@ -249,7 +250,12 @@ export default function MijiaBindingDialog({ item, onClose, onSave }: Props) {
                   id="mijia-region"
                   value={region}
                   disabled={qrLoading || bindingQR}
-                  onChange={(e) => setRegion(e.target.value as MijiaCloudRegion)}
+                  onChange={(e) => {
+                    setRegion(e.target.value as MijiaCloudRegion)
+                    setQrSession(null)
+                    setSelectedDeviceId('')
+                    setError(null)
+                  }}
                   className="flex h-9 w-full rounded-[var(--radius-sm)] border border-border-default bg-bg-surface px-2.5 text-xs text-text-primary outline-none focus:border-accent"
                 >
                   {MIJIA_REGIONS.map((opt) => (
