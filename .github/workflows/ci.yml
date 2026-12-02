@@ -60,7 +60,7 @@ jobs:
           fi
 
   frontend:
-    name: frontend（单测、类型检查与构建）
+    name: frontend（类型检查与构建）
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
