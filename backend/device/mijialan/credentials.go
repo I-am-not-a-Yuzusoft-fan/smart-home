@@ -2,8 +2,11 @@ package mijialan
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // TokenStore 是本地未入库凭据的读取入口。
@@ -13,12 +16,19 @@ type TokenStore interface {
 	Token(deviceID string) (string, bool)
 }
 
+// WritableTokenStore 允许在扫码绑定时安全地合并写入单台设备的 token。
+type WritableTokenStore interface {
+	TokenStore
+	SetToken(deviceID, token string) error
+}
+
 // FileTokenStore 从本地 JSON 文件读取 {"<deviceId>": "<token>"}。
 //
 // 每次读取都重新加载文件，方便演示前编辑而不重启；文件路径由调用方配置，
 // 默认落在被 gitignore 的 .cache/ 下。读取失败一律当作“没有 token”，不记日志。
 type FileTokenStore struct {
 	Path string
+	mu   sync.Mutex
 }
 
 // NewFileTokenStore 指向一个本机未入库的凭据文件。
@@ -34,6 +44,8 @@ func (s *FileTokenStore) Token(deviceID string) (string, bool) {
 	if deviceID == "" {
 		return "", false
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	raw, err := os.ReadFile(s.Path)
 	if err != nil {
 		return "", false
@@ -47,4 +59,66 @@ func (s *FileTokenStore) Token(deviceID string) (string, bool) {
 		return "", false
 	}
 	return token, true
+}
+
+// SetToken 原子地把单台设备的 token 合并写入本地未入库凭据文件，保留已有其他条目并强制 0600 权限。
+func (s *FileTokenStore) SetToken(deviceID, token string) error {
+	if s == nil || strings.TrimSpace(s.Path) == "" {
+		return errors.New("凭据文件路径为空")
+	}
+	deviceID = strings.TrimSpace(deviceID)
+	token = strings.TrimSpace(token)
+	if deviceID == "" || token == "" {
+		return errors.New("deviceId 与 token 不能为空")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tokens := make(map[string]string)
+	if raw, err := os.ReadFile(s.Path); err == nil && len(raw) > 0 {
+		_ = json.Unmarshal(raw, &tokens)
+	}
+	tokens[deviceID] = token
+
+	dir := filepath.Dir(s.Path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	encoded, err := json.MarshalIndent(tokens, "", "  ")
+	if err != nil {
+		return err
+	}
+	encoded = append(encoded, '\n')
+
+	tmp, err := os.CreateTemp(dir, ".mijia-cred-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := tmp.Write(encoded); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, s.Path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return os.Chmod(s.Path, 0o600)
 }

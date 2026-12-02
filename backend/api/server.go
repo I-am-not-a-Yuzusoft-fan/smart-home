@@ -13,6 +13,7 @@ import (
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/api/gen"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/control"
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device/mijialan"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/policy"
 )
 
@@ -54,6 +55,8 @@ type Server struct {
 	butler         ButlerStore
 	llm            *policy.LLMClient
 	butlerSessions *butlerSessionStore
+	mijiaQR        *mijialan.QRSessionManager
+	mijiaTokens    mijialan.WritableTokenStore
 	ws             *Hub
 	sensors        *control.SensorReporter
 	session        *SessionCodec
@@ -97,6 +100,11 @@ func (s *Server) SetSimEnv(env *control.SimEnvStore) {
 func (s *Server) SetButler(store ButlerStore, llm *policy.LLMClient) {
 	s.butler = store
 	s.llm = llm
+}
+
+func (s *Server) SetMijiaQR(mgr *mijialan.QRSessionManager, tokens mijialan.WritableTokenStore) {
+	s.mijiaQR = mgr
+	s.mijiaTokens = tokens
 }
 
 // dummyHash 是固定口令 "dummy-password" 的 bcrypt 结果，只用来抹平时间差。
