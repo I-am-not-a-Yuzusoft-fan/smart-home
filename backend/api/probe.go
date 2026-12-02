@@ -20,6 +20,11 @@ type ItemProber interface {
 	Probe(ctx context.Context, driver string, binding map[string]any) (control.ProbeOutcome, error)
 }
 
+// ItemPairer 是 HomeKit 等需要一次性配对的诊断入口；setupCode 不落库/不回显。
+type ItemPairer interface {
+	Pair(ctx context.Context, driver string, binding map[string]any, setupCode string) (control.ProbeOutcome, error)
+}
+
 type probeInput struct {
 	Binding map[string]any `json:"binding"`
 }
@@ -28,6 +33,50 @@ type probeResponse struct {
 	OK      bool   `json:"ok"`
 	Code    string `json:"code,omitempty"`
 	Message string `json:"message"`
+}
+
+// resolveNetworkDevice 统一完成管理员鉴权后的物品/类型/驱动/绑定校验，供 ProbeItem 与 PairItem 复用。
+func (s *Server) resolveNetworkDevice(
+	w http.ResponseWriter,
+	r *http.Request,
+	id openapi_types.UUID,
+	reqBinding map[string]any,
+	opLabel string,
+	simRejectMsg string,
+) (driver string, binding map[string]any, ok bool) {
+	item, err := s.items.GetItem(r.Context(), uuid.UUID(id))
+	if errors.Is(err, itemstore.ErrItemNotFound) {
+		writeError(w, http.StatusNotFound, gen.NOTFOUND, "物品不存在")
+		return "", nil, false
+	}
+	if err != nil {
+		s.log.ErrorContext(r.Context(), "读取物品失败", "err", err)
+		writeError(w, http.StatusInternalServerError, gen.INTERNAL, opLabel+"失败")
+		return "", nil, false
+	}
+	typ, err := s.itemTypes.GetItemType(r.Context(), item.TypeKey)
+	if err != nil {
+		s.log.ErrorContext(r.Context(), "读取类型模板失败", "err", err)
+		writeError(w, http.StatusInternalServerError, gen.INTERNAL, opLabel+"失败")
+		return "", nil, false
+	}
+	if typ.Kind != "device" {
+		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "家具没有设备能力")
+		return "", nil, false
+	}
+	if typ.Driver != nil {
+		driver = strings.TrimSpace(*typ.Driver)
+	}
+	// 模拟器没有网络连接；它的配置/诊断走 /api/sim/config。
+	if driver == "" || driver == "simulator" {
+		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, simRejectMsg)
+		return "", nil, false
+	}
+	binding = reqBinding
+	if binding == nil {
+		binding = bindingFromAttrs(item.Attrs)
+	}
+	return driver, binding, true
 }
 
 // ProbeItem 用待保存的绑定测试连接（仅管理员）。
@@ -45,39 +94,9 @@ func (s *Server) ProbeItem(w http.ResponseWriter, r *http.Request, id openapi_ty
 			"探测请求不能包含 token、password 等凭据：凭据只放本地未入库配置")
 		return
 	}
-	item, err := s.items.GetItem(r.Context(), uuid.UUID(id))
-	if errors.Is(err, itemstore.ErrItemNotFound) {
-		writeError(w, http.StatusNotFound, gen.NOTFOUND, "物品不存在")
+	driver, binding, ok := s.resolveNetworkDevice(w, r, id, body.Binding, "连接探测", "该类型不需要网络连接探测")
+	if !ok {
 		return
-	}
-	if err != nil {
-		s.log.ErrorContext(r.Context(), "读取物品失败", "err", err)
-		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "连接探测失败")
-		return
-	}
-	typ, err := s.itemTypes.GetItemType(r.Context(), item.TypeKey)
-	if err != nil {
-		s.log.ErrorContext(r.Context(), "读取类型模板失败", "err", err)
-		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "连接探测失败")
-		return
-	}
-	if typ.Kind != "device" {
-		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "家具没有设备能力")
-		return
-	}
-	driver := ""
-	if typ.Driver != nil {
-		driver = strings.TrimSpace(*typ.Driver)
-	}
-	// 模拟器没有网络连接；它的配置/诊断走 /api/sim/config。
-	if driver == "" || driver == "simulator" {
-		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "该类型不需要网络连接探测")
-		return
-	}
-
-	binding := body.Binding
-	if binding == nil {
-		binding = bindingFromAttrs(item.Attrs)
 	}
 	prober, ok := s.commands.(ItemProber)
 	if !ok {
@@ -85,6 +104,49 @@ func (s *Server) ProbeItem(w http.ResponseWriter, r *http.Request, id openapi_ty
 		return
 	}
 	outcome, err := prober.Probe(r.Context(), driver, binding)
+	if err != nil {
+		s.writeProbeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, probeResponse{
+		OK: outcome.OK, Code: outcome.Code, Message: outcome.Message,
+	})
+}
+
+type pairInput struct {
+	Binding   map[string]any `json:"binding"`
+	SetupCode string         `json:"setupCode"`
+}
+
+// PairItem 完成 HomeKit 等设备的一次性配对（仅管理员）。
+// setupCode 只用于本次请求，不落库、不回显、不写日志。
+func (s *Server) PairItem(w http.ResponseWriter, r *http.Request, id openapi_types.UUID) {
+	if !requireAdmin(w, r) {
+		return
+	}
+	var body pairInput
+	if !decodeJSONBody(w, r, &body) {
+		return
+	}
+	if containsCredentialKey(body.Binding) {
+		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED,
+			"配对请求的 binding 不能包含 token、password 等凭据")
+		return
+	}
+	if strings.TrimSpace(body.SetupCode) == "" {
+		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "setupCode 不能为空")
+		return
+	}
+	driver, binding, ok := s.resolveNetworkDevice(w, r, id, body.Binding, "配对", "该类型不需要设备配对")
+	if !ok {
+		return
+	}
+	pairer, ok := s.commands.(ItemPairer)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, gen.INTERNAL, "当前设备层不支持配对")
+		return
+	}
+	outcome, err := pairer.Pair(r.Context(), driver, binding, body.SetupCode)
 	if err != nil {
 		s.writeProbeError(w, r, err)
 		return

@@ -18,6 +18,7 @@ import (
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/api"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/control"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device"
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device/homekit"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device/mijialan"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/policy"
 	itemstore "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
@@ -68,6 +69,17 @@ func main() {
 	})); err != nil {
 		log.Error("注册 mijia-lan 驱动失败", "err", err)
 		os.Exit(1)
+	}
+	// HomeKit 插件：配对密钥只存本地未入库 store；设置码只在配对请求中一次性使用。
+	homekitStore := env("HOMEKIT_PAIRING_STORE", filepath.Join(".cache", "homekit-pairings"))
+	if hkClient, err := homekit.NewHkClient(homekitStore); err != nil {
+		log.Warn("HomeKit 插件未启用（pairing store 初始化失败）", "err", err)
+	} else {
+		log.Info("HomeKit pairing store", "path", homekitStore)
+		if err := registry.Register(homekit.NewDriver(hkClient)); err != nil {
+			log.Error("注册 homekit-lan 驱动失败", "err", err)
+			os.Exit(1)
+		}
 	}
 	log.Info("已注册设备驱动", "drivers", registry.Names())
 	adapter := device.NewMultiAdapter(registry)

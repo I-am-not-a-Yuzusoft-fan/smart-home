@@ -536,7 +536,7 @@ func isCredentialKey(key string) bool {
 	if normalized == "" {
 		return false
 	}
-	for _, marker := range []string{"token", "password", "passwd", "secret", "credential", "apikey"} {
+	for _, marker := range []string{"token", "password", "passwd", "secret", "credential", "apikey", "setupcode", "pairingcode"} {
 		if strings.Contains(normalized, marker) {
 			return true
 		}

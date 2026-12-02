@@ -4,10 +4,17 @@ import { toast } from 'sonner'
 import { listItemStates, sendItemCommand, type Item, type ItemType, type Room } from '../api/client.ts'
 import { isCapabilityStale, liveValuesFor, mergeControlValues } from '../features/control/live.ts'
 import { useNow } from '../features/control/useNow.ts'
-import { deviceReady, isMijiaType, mijiaBindingOf } from '../features/device/binding.ts'
+import {
+  deviceReady,
+  homekitBindingOf,
+  isHomekitType,
+  isMijiaType,
+  mijiaBindingOf,
+} from '../features/device/binding.ts'
 import { ItemIcon } from '../lib/icons.tsx'
 import { useLiveStore } from '../store/liveState.ts'
 import CapabilityForm, { type CapabilityValues } from './CapabilityForm.tsx'
+import HomekitBindingDialog from './HomekitBindingDialog.tsx'
 import MijiaBindingDialog from './MijiaBindingDialog.tsx'
 import {
   AlertDialog,
@@ -73,6 +80,7 @@ export default function ItemInspector({
   const [stateUpdatedAt, setStateUpdatedAt] = useState<Record<string, string>>({})
   const [propsOpen, setPropsOpen] = useState(mode === 'edit')
   const [bindingOpen, setBindingOpen] = useState(false)
+  const [homekitBindingOpen, setHomekitBindingOpen] = useState(false)
   const nowMs = useNow()
 
   const liveStates = useLiveStore((store) => store.states)
@@ -104,6 +112,7 @@ export default function ItemInspector({
     setControlState('idle')
     setDraftValues({})
     setBindingOpen(false)
+    setHomekitBindingOpen(false)
     if (item.kind === 'device') {
       void listItemStates(item.id)
         .then((states) => {
@@ -146,8 +155,10 @@ export default function ItemInspector({
 
   const namedRooms = rooms.filter((room) => room.name)
   const mijia = isMijiaType(type)
+  const homekit = isHomekitType(type)
   const ready = deviceReady(item, type)
   const binding = mijiaBindingOf(item)
+  const homekitBinding = homekitBindingOf(item)
   const writableCaps = (type?.capabilities ?? []).filter((c) => c.writable)
   const hasStale = Boolean(
     type?.capabilities.some((capability) => isCapabilityStale(capability, updatedAtOf(capability.key), nowMs)),
@@ -261,8 +272,8 @@ export default function ItemInspector({
         </div>
       ) : null}
 
-      {/* 网络设备接入：只有 mijia-lan 显示；家具/模拟器不出现这些字段。 */}
-      {item.kind === 'device' && mijia && isAdmin ? (
+      {/* 网络设备接入：只有 mijia-lan / homekit-lan 显示；家具/模拟器不出现这些字段。 */}
+      {item.kind === 'device' && (mijia || homekit) && isAdmin ? (
         <section className="space-y-2 rounded-[var(--radius-md)] border border-border-default bg-bg-subtle/40 p-3">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-xs font-semibold text-text-secondary">设备接入</h3>
@@ -270,25 +281,33 @@ export default function ItemInspector({
           </div>
           {ready ? (
             <p className="break-all text-[11px] leading-relaxed text-text-muted">
-              型号 {binding.model} · device {binding.deviceId} · IP {binding.ip}
+              {homekit
+                ? `${homekitBinding.name || homekitBinding.accessoryId || 'HomeKit 配件'} · IP ${homekitBinding.ip}`
+                : `型号 ${binding.model} · device ${binding.deviceId} · IP ${binding.ip}`}
             </p>
           ) : (
             <p className="text-[11px] leading-relaxed text-text-muted">
-              填写型号、device ID 与 IP 并测试连接后才能控制这盏灯。token 由本地未入库配置提供。
+              {homekit
+                ? '填写配件 IP 与一次性设置码完成配对后才能控制这盏灯。设置码不会保存。'
+                : '填写型号、device ID 与 IP 并测试连接后才能控制这盏灯。token 由本地未入库配置提供。'}
             </p>
           )}
-          <Button variant="soft" size="xs" onClick={() => setBindingOpen(true)}>
+          <Button
+            variant="soft"
+            size="xs"
+            onClick={() => (homekit ? setHomekitBindingOpen(true) : setBindingOpen(true))}
+          >
             {ready ? '编辑绑定' : '填写绑定'}
           </Button>
         </section>
       ) : null}
 
-      {item.kind === 'device' && mijia && !ready && !isAdmin ? (
+      {item.kind === 'device' && (mijia || homekit) && !ready && !isAdmin ? (
         <div
           role="status"
           className="rounded-[var(--radius-sm)] border border-status-warning/30 bg-status-warning-soft px-2.5 py-1.5 text-[11px] text-status-warning"
         >
-          未接入：请联系管理员完成型号、device ID 与 IP 绑定后再控制。
+          未接入：请联系管理员完成设备绑定后再控制。
         </div>
       ) : null}
 
@@ -509,6 +528,16 @@ export default function ItemInspector({
           await onUpdate(item.id, { attrs: { ...(item.attrs ?? {}), binding: next } })
           setBindingOpen(false)
           toast.success('设备绑定已保存')
+        }}
+      />
+
+      <HomekitBindingDialog
+        item={homekitBindingOpen ? item : null}
+        onClose={() => setHomekitBindingOpen(false)}
+        onSave={async (next) => {
+          await onUpdate(item.id, { attrs: { ...(item.attrs ?? {}), binding: next } })
+          setHomekitBindingOpen(false)
+          toast.success('HomeKit 绑定已保存')
         }}
       />
     </div>

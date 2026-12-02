@@ -129,6 +129,22 @@ func (m *MultiAdapter) Probe(ctx context.Context, driverName string, binding Bin
 	return driver.Probe(ctx, binding)
 }
 
+// Pair 调用需要配对的驱动（如 HomeKit）。setupCode 只在此调用内使用。
+func (m *MultiAdapter) Pair(ctx context.Context, driverName string, binding Binding, setupCode string) (ProbeResult, error) {
+	if driverName == "" {
+		return ProbeResult{}, NewValidationError("类型没有配置 driver")
+	}
+	driver, ok := m.registry.Get(driverName)
+	if !ok {
+		return ProbeResult{}, NewValidationError("未知驱动 %q", driverName)
+	}
+	pairer, ok := driver.(Pairer)
+	if !ok {
+		return ProbeResult{}, NewValidationError("驱动 %q 不支持配对", driverName)
+	}
+	return pairer.Pair(ctx, binding, setupCode)
+}
+
 // TunableSimulator 从已注册驱动里取得模拟器调参能力，供 /api/sim/config 复用。
 func (m *MultiAdapter) TunableSimulator() (TunableSimulator, bool) {
 	for _, name := range m.registry.Names() {

@@ -37,8 +37,9 @@ import {
 } from '../api/client.ts'
 import ItemInspector from '../components/ItemInspector.tsx'
 import ItemSidebar, { type ItemFilters } from '../components/ItemSidebar.tsx'
+import HomekitBindingDialog from '../components/HomekitBindingDialog.tsx'
 import MijiaBindingDialog from '../components/MijiaBindingDialog.tsx'
-import { deviceReady, isMijiaType } from '../features/device/binding.ts'
+import { deviceReady, isHomekitType, isMijiaType } from '../features/device/binding.ts'
 import { UnderlayPanel } from '../components/UnderlayPanel.tsx'
 import TypeManager from '../components/TypeManager.tsx'
 import {
@@ -364,6 +365,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null)
   // 新布放的网络设备先落库，再打开接入对话框；取消则保留为“未接入”。
   const [bindingItem, setBindingItem] = useState<Item | null>(null)
+  const [homekitBindingItem, setHomekitBindingItem] = useState<Item | null>(null)
   // 非选中物品的轮换相位：每隔几秒换一个到顶层，让被压住的重叠设备也能被看到/点到。
   const [topPhase, setTopPhase] = useState(0)
   // 房间按哈希选中：几何由后端推导，前端只认这个键。
@@ -1754,6 +1756,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
         setSelectedId(null)
         setSelectedRoomHash(null)
         if (isMijiaType(typ)) setBindingItem(created)
+        else if (isHomekitType(typ)) setHomekitBindingItem(created)
         setError(null)
       } catch (err) {
         setError(err instanceof Error ? err.message : '布放失败')
@@ -1797,6 +1800,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
       setSelectedItemId(created.id)
       setSelectedId(null)
       if (isMijiaType(typ)) setBindingItem(created)
+      else if (isHomekitType(typ)) setHomekitBindingItem(created)
       setError(null)
     } catch (err) {
       setError(err instanceof Error ? err.message : '布放失败')
@@ -2750,6 +2754,20 @@ export default function PlanPage({ user, onSignedOut }: Props) {
           setItems((current) => current.map((row) => (row.id === saved.id ? saved : row)))
           setBindingItem(null)
           toast.success('设备绑定已保存')
+        }}
+      />
+
+      <HomekitBindingDialog
+        item={homekitBindingItem}
+        onClose={() => setHomekitBindingItem(null)}
+        onSave={async (binding) => {
+          if (!homekitBindingItem) return
+          const saved = await updateItem(homekitBindingItem.id, {
+            attrs: { ...(homekitBindingItem.attrs ?? {}), binding },
+          })
+          setItems((current) => current.map((row) => (row.id === saved.id ? saved : row)))
+          setHomekitBindingItem(null)
+          toast.success('HomeKit 绑定已保存')
         }}
       />
 

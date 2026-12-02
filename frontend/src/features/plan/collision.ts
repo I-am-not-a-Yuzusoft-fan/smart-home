@@ -7,6 +7,7 @@ export type SpatialLayer = 'ceiling' | 'wall' | 'tabletop' | 'floor'
 const TABLETOP_KEYS = new Set([
   'desk_lamp',
   'mijia_desk_lamp',
+  'homekit_desk_lamp',
   'lamp',
   'sensor_th',
   'sensor_lux',

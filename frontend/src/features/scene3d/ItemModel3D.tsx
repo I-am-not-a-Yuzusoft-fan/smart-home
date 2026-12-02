@@ -184,7 +184,8 @@ function ProceduralItemMesh({
     }
 
     case 'desk_lamp':
-    case 'mijia_desk_lamp': {
+    case 'mijia_desk_lamp':
+    case 'homekit_desk_lamp': {
       const brightness = numVal('brightness', isOn ? 65 : 0)
       const lightColor = colorTempToHex(numVal('color_temp', 4500))
       const intensity = isOn ? (brightness / 100) * (nightMode ? 3.2 : 1.2) : 0
