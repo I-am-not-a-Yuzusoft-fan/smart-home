@@ -1775,12 +1775,21 @@ type ServerInterface interface {
 	// PairItem HomeKit 配件一次性配对（仅管理员，setupCode 不落库/不回显）
 	// (POST /api/items/{id}/homekit/pair)
 	PairItem(w http.ResponseWriter, r *http.Request, id openapi_types.UUID)
+	// BindMijiaItem 确认绑定扫码选中的米家台灯（仅管理员：落盘单设备 token 到本地凭据文件、保存非敏感绑定并自动探测）
+	// (POST /api/items/{id}/mijia/bind)
+	BindMijiaItem(w http.ResponseWriter, r *http.Request, id openapi_types.UUID)
 	// ProbeItem 连接探测（仅管理员，不写状态/历史/命令日志）
 	// (POST /api/items/{id}/probe)
 	ProbeItem(w http.ResponseWriter, r *http.Request, id openapi_types.UUID)
 	// ListItemStates 读取物品当前能力状态
 	// (GET /api/items/{id}/states)
 	ListItemStates(w http.ResponseWriter, r *http.Request, id openapi_types.UUID)
+	// CreateMijiaQRSession 发起米家二维码扫码登录会话（仅管理员，会话仅存内存）
+	// (POST /api/mijia/qr-sessions)
+	CreateMijiaQRSession(w http.ResponseWriter, r *http.Request)
+	// GetMijiaQRSession 轮询米家扫码登录状态与脱敏设备列表（仅会话发起管理员可访问，不返回 token）
+	// (GET /api/mijia/qr-sessions/{sessionId})
+	GetMijiaQRSession(w http.ResponseWriter, r *http.Request, sessionId string)
 	// ListModes 列出所有场景模式
 	// (GET /api/modes)
 	ListModes(w http.ResponseWriter, r *http.Request)
@@ -2012,6 +2021,12 @@ func (_ Unimplemented) PairItem(w http.ResponseWriter, r *http.Request, id opena
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
+// BindMijiaItem 确认绑定扫码选中的米家台灯（仅管理员：落盘单设备 token 到本地凭据文件、保存非敏感绑定并自动探测）
+// (POST /api/items/{id}/mijia/bind)
+func (_ Unimplemented) BindMijiaItem(w http.ResponseWriter, r *http.Request, id openapi_types.UUID) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
 // ProbeItem 连接探测（仅管理员，不写状态/历史/命令日志）
 // (POST /api/items/{id}/probe)
 func (_ Unimplemented) ProbeItem(w http.ResponseWriter, r *http.Request, id openapi_types.UUID) {
@@ -2021,6 +2036,18 @@ func (_ Unimplemented) ProbeItem(w http.ResponseWriter, r *http.Request, id open
 // ListItemStates 读取物品当前能力状态
 // (GET /api/items/{id}/states)
 func (_ Unimplemented) ListItemStates(w http.ResponseWriter, r *http.Request, id openapi_types.UUID) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// CreateMijiaQRSession 发起米家二维码扫码登录会话（仅管理员，会话仅存内存）
+// (POST /api/mijia/qr-sessions)
+func (_ Unimplemented) CreateMijiaQRSession(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// GetMijiaQRSession 轮询米家扫码登录状态与脱敏设备列表（仅会话发起管理员可访问，不返回 token）
+// (GET /api/mijia/qr-sessions/{sessionId})
+func (_ Unimplemented) GetMijiaQRSession(w http.ResponseWriter, r *http.Request, sessionId string) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -2765,6 +2792,32 @@ func (siw *ServerInterfaceWrapper) PairItem(w http.ResponseWriter, r *http.Reque
 	handler.ServeHTTP(w, r)
 }
 
+// BindMijiaItem operation middleware
+func (siw *ServerInterfaceWrapper) BindMijiaItem(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id openapi_types.UUID
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", chi.URLParam(r, "id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.BindMijiaItem(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // ProbeItem operation middleware
 func (siw *ServerInterfaceWrapper) ProbeItem(w http.ResponseWriter, r *http.Request) {
 
@@ -2808,6 +2861,46 @@ func (siw *ServerInterfaceWrapper) ListItemStates(w http.ResponseWriter, r *http
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.ListItemStates(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// CreateMijiaQRSession operation middleware
+func (siw *ServerInterfaceWrapper) CreateMijiaQRSession(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.CreateMijiaQRSession(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetMijiaQRSession operation middleware
+func (siw *ServerInterfaceWrapper) GetMijiaQRSession(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "sessionId" -------------
+	var sessionId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "sessionId", chi.URLParam(r, "sessionId"), &sessionId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "sessionId", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetMijiaQRSession(w, r, sessionId)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -3592,6 +3685,15 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 	})
 	r.Group(func(r chi.Router) {
 		r.Post(options.BaseURL+"/api/items/{id}/homekit/pair", wrapper.PairItem)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/api/mijia/qr-sessions", wrapper.CreateMijiaQRSession)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/api/mijia/qr-sessions/{sessionId}", wrapper.GetMijiaQRSession)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/api/items/{id}/mijia/bind", wrapper.BindMijiaItem)
 	})
 	r.Group(func(r chi.Router) {
 		r.Post(options.BaseURL+"/api/butler/probe", wrapper.ProbeButler)

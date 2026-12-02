@@ -1104,6 +1104,65 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /api/mijia/qr-sessions:
+    post:
+      operationId: createMijiaQRSession
+      summary: 发起米家二维码扫码登录会话（仅管理员，会话仅存内存）
+      responses:
+        "200":
+          description: 扫码会话初始化结果（含 sessionId / region / status / qrImageDataUrl / expiresAt）
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          description: 米家云扫码服务暂不可用
+
+  /api/mijia/qr-sessions/{sessionId}:
+    get:
+      operationId: getMijiaQRSession
+      summary: 轮询米家扫码登录状态与脱敏设备列表（仅会话发起管理员可访问，不返回 token）
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 扫码会话状态快照（含 status / devices，不含 token）
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/items/{id}/mijia/bind:
+    post:
+      operationId: bindMijiaItem
+      summary: 确认绑定扫码选中的米家台灯（仅管理员：落盘单设备 token 到本地凭据文件、保存非敏感绑定并自动探测）
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: 绑定与自动探测结果（含 binding / probe，不回显 token）
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
   /api/butler/probe:
     post:
       operationId: probeButler

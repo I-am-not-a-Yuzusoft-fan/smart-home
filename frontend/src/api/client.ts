@@ -374,6 +374,57 @@ export const pairHomekitItem = (id: string, binding: HomekitBinding, setupCode: 
     body: JSON.stringify({ binding, setupCode }),
   })
 
+/** 米家云支持扫码拉取设备列表的区域。 */
+export type MijiaCloudRegion = 'cn' | 'sg' | 'us' | 'de' | 'ru'
+
+/** 米家扫码返回的脱敏设备信息（绝不包含 token）。 */
+export type MijiaCloudDevice = {
+  deviceId: string
+  name: string
+  model: string
+  ip: string
+  online: boolean
+  isLight: boolean
+}
+
+export type MijiaQRSessionStatus = 'pending' | 'ready' | 'expired' | 'failed'
+
+export type MijiaQRSessionSnapshot = {
+  sessionId: string
+  region: MijiaCloudRegion
+  status: MijiaQRSessionStatus
+  qrImageDataUrl?: string
+  expiresAt: string
+  message?: string
+  devices?: MijiaCloudDevice[]
+}
+
+export type MijiaBindResult = {
+  binding: DeviceBinding
+  probe: DeviceProbeResult
+}
+
+/** 发起米家二维码扫码登录会话（仅管理员，会话仅驻留后端内存）。 */
+export const createMijiaQRSession = (region: MijiaCloudRegion = 'cn') =>
+  request<MijiaQRSessionSnapshot>('/api/mijia/qr-sessions', {
+    method: 'POST',
+    body: JSON.stringify({ region }),
+  })
+
+/** 轮询米家扫码登录状态与脱敏设备列表（仅会话发起管理员可访问）。 */
+export const getMijiaQRSession = (sessionId: string) =>
+  request<MijiaQRSessionSnapshot>(`/api/mijia/qr-sessions/${encodeURIComponent(sessionId)}`)
+
+/** 确认绑定扫码选中的单台米家设备：后端合并写入本地 token、保存非敏感绑定并自动探测。 */
+export const bindMijiaItem = (
+  id: string,
+  input: { sessionId: string; deviceId: string; ip?: string },
+) =>
+  request<MijiaBindResult>(`/api/items/${encodeURIComponent(id)}/mijia/bind`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+
 /**
  * 整份替换户型（撤销/重做）。
  *

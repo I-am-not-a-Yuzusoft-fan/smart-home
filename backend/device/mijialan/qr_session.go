@@ -1,0 +1,295 @@
+package mijialan
+
+import (
+	"context"
+	"errors"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// QRSessionStatus 表示扫码会话状态。
+type QRSessionStatus string
+
+const (
+	QRStatusPending QRSessionStatus = "pending"
+	QRStatusReady   QRSessionStatus = "ready"
+	QRStatusExpired QRSessionStatus = "expired"
+	QRStatusFailed  QRSessionStatus = "failed"
+)
+
+var (
+	ErrQRSessionNotFound   = errors.New("扫码会话不存在或已失效")
+	ErrQRSessionForbidden  = errors.New("无权访问该扫码会话")
+	ErrQRSessionNotReady   = errors.New("扫码会话尚未完成授权")
+	ErrQRDeviceNotFound    = errors.New("所选设备不在本次扫码结果中")
+	ErrQRInvalidRegion     = errors.New("不支持的米家云区域")
+)
+
+var validRegions = map[string]bool{
+	"cn": true,
+	"sg": true,
+	"us": true,
+	"de": true,
+	"ru": true,
+}
+
+// SafeCloudDevice 是返回给前端的脱敏设备元数据，绝不包含 token。
+type SafeCloudDevice struct {
+	DeviceID string `json:"deviceId"`
+	Name     string `json:"name"`
+	Model    string `json:"model"`
+	IP       string `json:"ip"`
+	Online   bool   `json:"online"`
+	IsLight  bool   `json:"isLight"`
+}
+
+// QRSessionSnapshot 是返回给前端的扫码会话状态快照（不含任何凭据）。
+type QRSessionSnapshot struct {
+	SessionID      string            `json:"sessionId"`
+	Region         string            `json:"region"`
+	Status         QRSessionStatus   `json:"status"`
+	QRImageDataURL string            `json:"qrImageDataUrl,omitempty"`
+	ExpiresAt      time.Time         `json:"expiresAt"`
+	Message        string            `json:"message,omitempty"`
+	Devices        []SafeCloudDevice `json:"devices,omitempty"`
+}
+
+type qrSession struct {
+	id             string
+	ownerUserID    string
+	region         string
+	qrImageDataURL string
+	expiresAt      time.Time
+	status         QRSessionStatus
+	message        string
+	devices        []CloudDevice
+	cancel         context.CancelFunc
+}
+
+// QRSessionManager 在进程内存中管理一次性米家扫码会话，不落盘任何小米账号凭据。
+type QRSessionManager struct {
+	client   MijiaCloudClient
+	mu       sync.Mutex
+	sessions map[string]*qrSession
+}
+
+// NewQRSessionManager 构造米家扫码会话管理器。
+func NewQRSessionManager(client MijiaCloudClient) *QRSessionManager {
+	return &QRSessionManager{
+		client:   client,
+		sessions: make(map[string]*qrSession),
+	}
+}
+
+// CreateSession 发起一次新的扫码登录会话并在后台等待手机米家 App 确认。
+func (m *QRSessionManager) CreateSession(ctx context.Context, ownerUserID, region string) (QRSessionSnapshot, error) {
+	if m == nil || m.client == nil {
+		return QRSessionSnapshot{}, errors.New("米家扫码服务未初始化")
+	}
+	region = strings.ToLower(strings.TrimSpace(region))
+	if region == "" {
+		region = "cn"
+	}
+	if !validRegions[region] {
+		return QRSessionSnapshot{}, ErrQRInvalidRegion
+	}
+
+	init, err := m.client.StartQRLogin(ctx)
+	if err != nil {
+		return QRSessionSnapshot{}, err
+	}
+	expiresAt := init.ExpiresAt
+	if expiresAt.IsZero() {
+		expiresAt = time.Now().Add(3 * time.Minute)
+	}
+
+	waitCtx, cancel := context.WithDeadline(context.Background(), expiresAt)
+	sess := &qrSession{
+		id:             uuid.NewString(),
+		ownerUserID:    ownerUserID,
+		region:         region,
+		qrImageDataURL: init.QRImageDataURL,
+		expiresAt:      expiresAt,
+		status:         QRStatusPending,
+		cancel:         cancel,
+	}
+
+	m.mu.Lock()
+	m.pruneLocked(time.Now())
+	m.sessions[sess.id] = sess
+	snap := snapshotOf(sess)
+	m.mu.Unlock()
+
+	// 兜底自动清理：即使管理员扫码后未点击绑定，超时后也会自动清除内存中的全部设备 token。
+	ttl := time.Until(expiresAt) + 2*time.Minute
+	if ttl < time.Second {
+		ttl = time.Second
+	}
+	time.AfterFunc(ttl, func() {
+		m.DeleteSession(sess.id, ownerUserID)
+	})
+
+	go m.waitForLogin(waitCtx, sess.id, init.LoginPollURL, region)
+	return snap, nil
+}
+
+func (m *QRSessionManager) waitForLogin(ctx context.Context, sessionID, pollURL, region string) {
+	devices, err := m.client.WaitQRAndFetchDevices(ctx, pollURL, region)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess, ok := m.sessions[sessionID]
+	if !ok {
+		return
+	}
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || time.Now().After(sess.expiresAt) {
+			sess.status = QRStatusExpired
+			sess.message = "二维码已过期，请重新生成"
+		} else if errors.Is(err, context.Canceled) {
+			return
+		} else {
+			sess.status = QRStatusFailed
+			sess.message = "米家扫码授权失败，请重试"
+		}
+		return
+	}
+	// 按「带局域网 IP 的灯具 → 在线设备 → 名称」排序，方便管理员一眼找到台灯。
+	sort.SliceStable(devices, func(i, j int) bool {
+		li := isLightModel(devices[i].Model) && devices[i].IP != ""
+		lj := isLightModel(devices[j].Model) && devices[j].IP != ""
+		if li != lj {
+			return li
+		}
+		if devices[i].Online != devices[j].Online {
+			return devices[i].Online
+		}
+		return devices[i].Name < devices[j].Name
+	})
+	sess.devices = devices
+	sess.status = QRStatusReady
+	sess.message = "扫码成功，请选择要绑定的台灯"
+}
+
+// GetSession 查询扫码状态与脱敏设备列表；仅会话发起人可访问。
+func (m *QRSessionManager) GetSession(sessionID, requesterUserID string) (QRSessionSnapshot, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess, ok := m.sessions[sessionID]
+	if !ok {
+		return QRSessionSnapshot{}, ErrQRSessionNotFound
+	}
+	if sess.ownerUserID != requesterUserID {
+		return QRSessionSnapshot{}, ErrQRSessionForbidden
+	}
+	if sess.status == QRStatusPending && time.Now().After(sess.expiresAt) {
+		sess.status = QRStatusExpired
+		sess.message = "二维码已过期，请重新生成"
+		if sess.cancel != nil {
+			sess.cancel()
+		}
+	}
+	return snapshotOf(sess), nil
+}
+
+// PeekDevice 校验会话归属、未过期与就绪状态，返回选中的单台设备（不销毁会话，便于调用方先做校验与落盘）。
+func (m *QRSessionManager) PeekDevice(sessionID, requesterUserID, deviceID string) (CloudDevice, error) {
+	deviceID = strings.TrimSpace(deviceID)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess, ok := m.sessions[sessionID]
+	if !ok {
+		return CloudDevice{}, ErrQRSessionNotFound
+	}
+	if sess.ownerUserID != requesterUserID {
+		return CloudDevice{}, ErrQRSessionForbidden
+	}
+	if time.Now().After(sess.expiresAt) {
+		if sess.cancel != nil {
+			sess.cancel()
+		}
+		delete(m.sessions, sessionID)
+		return CloudDevice{}, ErrQRSessionNotFound
+	}
+	if sess.status != QRStatusReady {
+		return CloudDevice{}, ErrQRSessionNotReady
+	}
+	for i := range sess.devices {
+		if sess.devices[i].DeviceID == deviceID {
+			return sess.devices[i], nil
+		}
+	}
+	return CloudDevice{}, ErrQRDeviceNotFound
+}
+
+// DeleteSession 销毁内存中的扫码会话并释放全部设备 token。
+func (m *QRSessionManager) DeleteSession(sessionID, requesterUserID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess, ok := m.sessions[sessionID]
+	if !ok || sess.ownerUserID != requesterUserID {
+		return
+	}
+	if sess.cancel != nil {
+		sess.cancel()
+	}
+	delete(m.sessions, sessionID)
+}
+
+// ConsumeDevice 取出用户选中的单台设备（含 token），并立即销毁该内存会话。
+func (m *QRSessionManager) ConsumeDevice(sessionID, requesterUserID, deviceID string) (CloudDevice, error) {
+	chosen, err := m.PeekDevice(sessionID, requesterUserID, deviceID)
+	if err != nil {
+		return CloudDevice{}, err
+	}
+	m.DeleteSession(sessionID, requesterUserID)
+	return chosen, nil
+}
+
+func (m *QRSessionManager) pruneLocked(now time.Time) {
+	for id, sess := range m.sessions {
+		if now.After(sess.expiresAt.Add(2 * time.Minute)) {
+			if sess.cancel != nil {
+				sess.cancel()
+			}
+			delete(m.sessions, id)
+		}
+	}
+}
+
+func snapshotOf(sess *qrSession) QRSessionSnapshot {
+	snap := QRSessionSnapshot{
+		SessionID:      sess.id,
+		Region:         sess.region,
+		Status:         sess.status,
+		QRImageDataURL: sess.qrImageDataURL,
+		ExpiresAt:      sess.expiresAt,
+		Message:        sess.message,
+	}
+	if sess.status == QRStatusReady {
+		snap.Devices = make([]SafeCloudDevice, 0, len(sess.devices))
+		for _, d := range sess.devices {
+			snap.Devices = append(snap.Devices, SafeCloudDevice{
+				DeviceID: d.DeviceID,
+				Name:     d.Name,
+				Model:    d.Model,
+				IP:       d.IP,
+				Online:   d.Online,
+				IsLight:  isLightModel(d.Model),
+			})
+		}
+	}
+	return snap
+}
+
+func isLightModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	return strings.Contains(m, ".light.") ||
+		strings.Contains(m, "lamp") ||
+		strings.Contains(m, "mjtd") ||
+		strings.Contains(m, "yeelink")
+}
