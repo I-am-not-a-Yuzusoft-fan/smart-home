@@ -107,7 +107,8 @@ export function ItemArtwork2D({
 
     case 'ceiling_light':
     case 'lamp':
-    case 'desk_lamp': {
+    case 'desk_lamp':
+    case 'mijia_desk_lamp': {
       const r = Math.min(w, d) / 2
       const brightness = numVal('brightness', isOn ? 70 : 0)
       const colorTemp = numVal('color_temp', 4000)

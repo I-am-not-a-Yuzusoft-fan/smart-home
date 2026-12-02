@@ -4,7 +4,16 @@ import { nearestWallAnchor } from './geometry.ts'
 
 export type SpatialLayer = 'ceiling' | 'wall' | 'tabletop' | 'floor'
 
-const TABLETOP_KEYS = new Set(['desk_lamp', 'lamp', 'sensor_th', 'sensor_lux', 'sensor_pir', 'door_sensor', 'smart_plug'])
+const TABLETOP_KEYS = new Set([
+  'desk_lamp',
+  'mijia_desk_lamp',
+  'lamp',
+  'sensor_th',
+  'sensor_lux',
+  'sensor_pir',
+  'door_sensor',
+  'smart_plug',
+])
 const SURFACE_KEYS = new Set(['desk', 'table'])
 const WALL_SNAP_FLOOR_KEYS = new Set(['sofa', 'bed', 'wardrobe', 'desk', 'smart_tv', 'ac'])
 

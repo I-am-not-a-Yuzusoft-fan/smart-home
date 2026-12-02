@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	openapi_types "github.com/oapi-codegen/runtime/types"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/api/gen"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/control"
@@ -32,13 +32,8 @@ type probeResponse struct {
 
 // ProbeItem 用待保存的绑定测试连接（仅管理员）。
 // binding 省略时使用物品已保存的 attrs.binding。
-func (s *Server) ProbeItem(w http.ResponseWriter, r *http.Request) {
+func (s *Server) ProbeItem(w http.ResponseWriter, r *http.Request, id openapi_types.UUID) {
 	if !requireAdmin(w, r) {
-		return
-	}
-	id, err := uuid.Parse(chi.URLParam(r, "id"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "物品 id 不是合法的 uuid")
 		return
 	}
 	var body probeInput
@@ -50,7 +45,7 @@ func (s *Server) ProbeItem(w http.ResponseWriter, r *http.Request) {
 			"探测请求不能包含 token、password 等凭据：凭据只放本地未入库配置")
 		return
 	}
-	item, err := s.items.GetItem(r.Context(), id)
+	item, err := s.items.GetItem(r.Context(), uuid.UUID(id))
 	if errors.Is(err, itemstore.ErrItemNotFound) {
 		writeError(w, http.StatusNotFound, gen.NOTFOUND, "物品不存在")
 		return

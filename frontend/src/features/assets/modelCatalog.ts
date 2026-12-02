@@ -31,6 +31,7 @@ export const MODEL_MANIFEST: Record<string, ModelSpec> = {
   bed: { strategy: 'procedural', yawDeg: 0, heightM: 0.58, color: '#e8dfd5', accentColor: '#9fb4c7' },
   ceiling_light: { strategy: 'procedural', yawDeg: 0, heightM: 0.08, color: '#f8fafc', accentColor: '#fde68a' },
   desk_lamp: { strategy: 'procedural', yawDeg: 0, heightM: 0.44, color: '#334155', accentColor: '#fde68a' },
+  mijia_desk_lamp: { strategy: 'procedural', yawDeg: 0, heightM: 0.44, color: '#f8fafc', accentColor: '#fde68a' },
   light_strip: { strategy: 'procedural', yawDeg: 0, heightM: 0.05, color: '#e2e8f0', accentColor: '#f59e0b' },
   ac: { strategy: 'procedural', yawDeg: 0, heightM: 0.34, color: '#f1f5f9', accentColor: '#38bdf8' },
   fan: { strategy: 'procedural', yawDeg: 0, heightM: 1.15, color: '#e2e8f0', accentColor: '#64748b' },

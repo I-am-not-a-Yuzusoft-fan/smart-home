@@ -53,8 +53,6 @@ func (s *Server) Router() http.Handler {
 	r.Get("/api/plan/underlay/image", s.ServeUnderlayImage)
 	r.Get("/api/items/export", s.ExportItems)
 	r.Post("/api/items/import", s.ImportItems)
-	// 连接探测是配置/诊断入口，不是业务命令：用待保存的 binding 调插件 Probe。
-	r.Post("/api/items/{id}/probe", s.ProbeItem)
 	r.Get("/api/sim/config", s.GetSimConfig)
 	r.Put("/api/sim/config", s.UpdateSimConfig)
 	r.Get("/api/wall/snapshot", s.GetWallSnapshot)
