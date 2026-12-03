@@ -1,8 +1,13 @@
-import { AlertTriangle, ChevronDown, ChevronRight, MousePointerClick, Send, Trash2 } from 'lucide-react'
+import { AlertTriangle, ChevronDown, ChevronRight, MousePointerClick, RotateCcw, Send, Trash2 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { listItemStates, sendItemCommand, type Item, type ItemType, type Room } from '../api/client.ts'
 import { isCapabilityStale, liveValuesFor, mergeControlValues } from '../features/control/live.ts'
+import {
+  dispatchWithFreshRequestId,
+  retryFailedCommand,
+  type FailedCommand,
+} from '../features/control/retry.ts'
 import { useNow } from '../features/control/useNow.ts'
 import {
   deviceReady,
@@ -77,6 +82,7 @@ export default function ItemInspector({
   const [capabilityValues, setCapabilityValues] = useState<CapabilityValues>({})
   const [draftValues, setDraftValues] = useState<CapabilityValues>({})
   const [controlState, setControlState] = useState<'idle' | 'sending' | 'ok' | 'error'>('idle')
+  const [failedCommand, setFailedCommand] = useState<FailedCommand | null>(null)
   const [stateUpdatedAt, setStateUpdatedAt] = useState<Record<string, string>>({})
   const [propsOpen, setPropsOpen] = useState(mode === 'edit')
   const [bindingOpen, setBindingOpen] = useState(false)
@@ -110,6 +116,7 @@ export default function ItemInspector({
     setWallOffset(String(item.wallOffset ?? 0))
     setError(null)
     setControlState('idle')
+    setFailedCommand(null)
     setDraftValues({})
     setBindingOpen(false)
     setHomekitBindingOpen(false)
@@ -166,6 +173,7 @@ export default function ItemInspector({
 
   async function save() {
     if (!item) return
+    setFailedCommand(null)
     const nx = Number(x)
     const ny = Number(y)
     const nr = Number(rotation)
@@ -177,30 +185,41 @@ export default function ItemInspector({
       setError('名称不能为空')
       return
     }
-    setSaving(true)
-    setError(null)
-    try {
-      if (item.wallId) {
-        const nOffset = Number(wallOffset)
-        if (!Number.isFinite(nOffset) || nOffset < 0) {
-          setError('沿墙偏移必须是不小于 0 的数字')
-          return
-        }
+    if (item.wallId) {
+      const nOffset = Number(wallOffset)
+      if (!Number.isFinite(nOffset) || nOffset < 0) {
+        setError('沿墙偏移必须是不小于 0 的数字')
+        return
+      }
+      setSaving(true)
+      setError(null)
+      try {
         await onUpdate(item.id, {
           name: name.trim(),
           roomHash,
           wallId: item.wallId,
           wallOffset: nOffset,
         })
-      } else {
-        await onUpdate(item.id, {
-          name: name.trim(),
-          roomHash,
-          x: nx,
-          y: ny,
-          rotation: nr,
-        })
+        toast.success(`已保存「${name.trim()}」属性`)
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : '保存失败'
+        setError(msg)
+        toast.error(msg)
+      } finally {
+        setSaving(false)
       }
+      return
+    }
+    setSaving(true)
+    setError(null)
+    try {
+      await onUpdate(item.id, {
+        name: name.trim(),
+        roomHash,
+        x: nx,
+        y: ny,
+        rotation: nr,
+      })
       toast.success(`已保存「${name.trim()}」属性`)
     } catch (e) {
       const msg = e instanceof Error ? e.message : '保存失败'
@@ -211,34 +230,62 @@ export default function ItemInspector({
     }
   }
 
+  async function finishCommandAttempt(
+    itemId: string,
+    itemName: string,
+    capabilityKey: string,
+    capabilityName: string,
+    res: Awaited<ReturnType<typeof dispatchWithFreshRequestId>>,
+  ) {
+    if (!res.ok) {
+      setFailedCommand(res.failed)
+      setError(res.failed.message)
+      setControlState('error')
+      toast.error(res.failed.message)
+      return
+    }
+    setDraftValues((current) => {
+      const next = { ...current }
+      delete next[capabilityKey]
+      return next
+    })
+    setFailedCommand(null)
+    setError(null)
+    try {
+      const states = await listItemStates(itemId)
+      setCapabilityValues(Object.fromEntries(states.map((state) => [state.capabilityKey, state.value])))
+      setStateUpdatedAt(Object.fromEntries(states.map((state) => [state.capabilityKey, state.updatedAt])))
+    } catch {
+      // 状态同步已通过 WS 广播推进，刷新列表失败不阻断命令成功态
+    }
+    setControlState('ok')
+    toast.success(`${itemName} · ${capabilityName} 已更新`)
+  }
+
   async function dispatchCapability(capabilityKey: string, capabilityName: string, nextValue?: unknown) {
     if (!item) return
     const val = nextValue !== undefined ? nextValue : mergedValues[capabilityKey]
     if (val === undefined) return
     setControlState('sending')
     setError(null)
-    try {
-      await sendItemCommand(item.id, {
-        capabilityKey,
-        value: val,
-        requestId: crypto.randomUUID(),
-      })
-      setDraftValues((current) => {
-        const next = { ...current }
-        delete next[capabilityKey]
-        return next
-      })
-      const states = await listItemStates(item.id)
-      setCapabilityValues(Object.fromEntries(states.map((state) => [state.capabilityKey, state.value])))
-      setStateUpdatedAt(Object.fromEntries(states.map((state) => [state.capabilityKey, state.updatedAt])))
-      setControlState('ok')
-      toast.success(`${item.name} · ${capabilityName} 已更新`)
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : '设备命令执行失败'
-      setError(msg)
-      setControlState('error')
-      toast.error(msg)
-    }
+    setFailedCommand(null)
+    const res = await dispatchWithFreshRequestId(
+      item.id,
+      capabilityKey,
+      capabilityName,
+      val,
+      sendItemCommand,
+    )
+    await finishCommandAttempt(item.id, item.name, capabilityKey, capabilityName, res)
+  }
+
+  async function retryLastCommand() {
+    if (!item || !failedCommand || failedCommand.itemId !== item.id || controlState === 'sending') return
+    const target = failedCommand
+    // 重试进行中保留错误条与禁用的「重试」按钮，防止重复点击并在成功后清除报错
+    setControlState('sending')
+    const res = await retryFailedCommand(target, sendItemCommand)
+    await finishCommandAttempt(item.id, item.name, target.capabilityKey, target.capabilityName, res)
   }
 
   return (
@@ -265,10 +312,24 @@ export default function ItemInspector({
       {error ? (
         <div
           role="alert"
-          className="flex items-start gap-2 rounded-[var(--radius-sm)] border border-status-danger/25 bg-status-danger-soft px-3 py-2 text-xs text-status-danger"
+          className="flex items-start justify-between gap-2 rounded-[var(--radius-sm)] border border-status-danger/25 bg-status-danger-soft px-3 py-2 text-xs text-status-danger"
         >
-          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <span>{error}</span>
+          <div className="flex min-w-0 items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span className="break-words">{error}</span>
+          </div>
+          {failedCommand && failedCommand.itemId === item.id ? (
+            <Button
+              variant="outline"
+              size="xs"
+              className="shrink-0"
+              disabled={controlState === 'sending'}
+              onClick={() => void retryLastCommand()}
+            >
+              <RotateCcw className="h-3 w-3" />
+              重试
+            </Button>
+          ) : null}
         </div>
       ) : null}
 
