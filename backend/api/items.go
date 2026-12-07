@@ -24,6 +24,7 @@ type ItemStore interface {
 	CreateItem(ctx context.Context, in itemstore.ItemCreate) (itemstore.Item, error)
 	UpdateItem(ctx context.Context, in itemstore.ItemUpdate) (itemstore.Item, error)
 	DeleteItem(ctx context.Context, id uuid.UUID) (int64, error)
+	DeleteItems(ctx context.Context, ids []uuid.UUID) (int64, error)
 }
 
 // ListItems 按房间、类别与关键字返回物品。

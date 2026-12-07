@@ -45,10 +45,10 @@ var ErrAccountNotFound = errors.New("账号不存在")
 type Server struct {
 	gen.Unimplemented
 
-	accounts  AccountStore
-	plan      PlanStore
-	itemTypes ItemTypeStore
-	items     ItemStore
+	accounts       AccountStore
+	plan           PlanStore
+	itemTypes      ItemTypeStore
+	items          ItemStore
 	commands       CommandHandler
 	modes          *control.ModeRunner
 	simEnv         *control.SimEnvStore
@@ -100,6 +100,22 @@ func (s *Server) SetSimEnv(env *control.SimEnvStore) {
 func (s *Server) SetButler(store ButlerStore, llm *policy.LLMClient) {
 	s.butler = store
 	s.llm = llm
+}
+
+// StartButlerSessionCleanup removes expired conversation data even while idle.
+func (s *Server) StartButlerSessionCleanup(ctx context.Context) {
+	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s.butlerSessions.cleanupExpired()
+			}
+		}
+	}()
 }
 
 func (s *Server) SetMijiaQR(mgr *mijialan.QRSessionManager, tokens mijialan.WritableTokenStore) {

@@ -30,6 +30,20 @@ import type { MascotEvent } from './director.ts'
 import type { LoadedSakuraPack } from './sakuraImport.ts'
 
 const CHAT_STORAGE_KEY = 'smarthome:butler-chat-v1'
+const CONVERSATION_KEY = 'smarthome:butler-conversation-v1'
+const EXTERNAL_LLM_CONSENT_KEY = 'smarthome:butler-external-llm-consent-v1'
+
+function getConversationId() {
+  try {
+    const existing = sessionStorage.getItem(CONVERSATION_KEY)
+    if (existing) return existing
+    const id = crypto.randomUUID()
+    sessionStorage.setItem(CONVERSATION_KEY, id)
+    return id
+  } catch {
+    return crypto.randomUUID()
+  }
+}
 
 type ChatMessage = {
   id: string
@@ -74,10 +88,19 @@ export default function ButlerPanel({
 }: Props) {
   const [tab, setTab] = useState<'chat' | 'habits'>('chat')
   const [messages, setMessages] = useState<ChatMessage[]>(() => loadMessages())
+  const [conversationId, setConversationId] = useState(() => getConversationId())
+  const [allowExternalLLM, setAllowExternalLLM] = useState(() => {
+    try {
+      return sessionStorage.getItem(EXTERNAL_LLM_CONSENT_KEY) === 'true'
+    } catch {
+      return false
+    }
+  })
   const [input, setInput] = useState('')
   const [sending, setSending] = useState(false)
   const [executingId, setExecutingId] = useState<string | null>(null)
   const [forceFallback, setForceFallback] = useState(false)
+  const localOnly = forceFallback || !allowExternalLLM
 
   const [probe, setProbe] = useState<ButlerProbeResult | null>(null)
   const [probing, setProbing] = useState(false)
@@ -152,6 +175,8 @@ export default function ButlerPanel({
     try {
       const res = await parseButler({
         utterance: text,
+        conversationId,
+        allowExternalLLM,
         forceFallback,
         clarifyItemId,
       })
@@ -188,7 +213,7 @@ export default function ButlerPanel({
 
   const handleConfirmExecute = async (msg: ChatMessage) => {
     const res = msg.parseResult
-    if (!res || res.actions.length === 0) return
+    if (!res || (res.actions.length === 0 && !res.dangerousOperation)) return
     setExecutingId(msg.id)
     try {
       const exec = await executeButler({
@@ -198,6 +223,8 @@ export default function ButlerPanel({
           value: a.value,
         })),
         confirmedHighRisk: res.highRisk,
+        conversationId,
+        deleteToken: res.dangerousOperation?.token,
       })
       setMessages((prev) =>
         prev.map((m) => (m.id === msg.id ? { ...m, executed: true } : m)),
@@ -276,7 +303,7 @@ export default function ButlerPanel({
             <div className="flex items-center gap-1.5 text-[10px] text-text-muted">
               <span
                 className={`inline-block h-1.5 w-1.5 rounded-full ${
-                  forceFallback
+                  localOnly
                     ? 'bg-amber-500'
                     : probe?.ok
                       ? 'bg-emerald-500'
@@ -284,7 +311,7 @@ export default function ButlerPanel({
                 }`}
               />
               <span className="truncate">
-                {forceFallback
+                {localOnly
                   ? '本地降级模式'
                   : probe?.ok
                     ? `${probe.model} · ${probe.milliseconds}ms`
@@ -388,15 +415,21 @@ export default function ButlerPanel({
             <button
               type="button"
               onClick={() => setForceFallback((v) => !v)}
+              disabled={!allowExternalLLM}
               className="rounded border border-border-default bg-bg-app px-1.5 py-0.5 text-[10px] text-text-secondary hover:bg-bg-subtle"
-              title="切换 DeepSeek 自动解析或强制本地关键词降级"
+              title={allowExternalLLM ? '切换外部 LLM 自动解析或本地关键词解析' : '先授权外部 LLM 后可切换解析模式'}
             >
-              {forceFallback ? '仅本地' : '自动 LLM'}
+              {localOnly ? '仅本地' : '自动 LLM'}
             </button>
             {messages.length > 0 ? (
               <button
                 type="button"
-                onClick={() => setMessages([])}
+                onClick={() => {
+                  setMessages([])
+                  const next = crypto.randomUUID()
+                  setConversationId(next)
+                  try { sessionStorage.setItem(CONVERSATION_KEY, next) } catch { /* ignore */ }
+                }}
                 title="清空对话"
                 className="text-text-muted hover:text-text-primary"
               >
@@ -414,6 +447,31 @@ export default function ButlerPanel({
           </button>
         )}
       </div>
+
+      {tab === 'chat' ? (
+        <div className="border-b border-border-default bg-bg-app/70 px-3 py-2 text-[10px] leading-relaxed text-text-secondary">
+          <label className="flex cursor-pointer items-start gap-2">
+            <input
+              type="checkbox"
+              className="mt-0.5 shrink-0 accent-accent"
+              checked={allowExternalLLM}
+              onChange={(event) => {
+                const allowed = event.target.checked
+                setAllowExternalLLM(allowed)
+                try {
+                  if (allowed) sessionStorage.setItem(EXTERNAL_LLM_CONSENT_KEY, 'true')
+                  else sessionStorage.removeItem(EXTERNAL_LLM_CONSENT_KEY)
+                } catch {
+                  // Consent applies to this tab even when session storage is unavailable.
+                }
+              }}
+            />
+            <span>
+              允许外部 LLM：发送本句和本会话最近 4 条输入；不会发送房间、设备、状态或操作记录。会话闲置 30 分钟后清除。未勾选时仅使用本地解析。
+            </span>
+          </label>
+        </div>
+      ) : null}
 
       {/* 主体内容 */}
       {tab === 'chat' ? (
@@ -539,7 +597,7 @@ export default function ButlerPanel({
                           </div>
                         ) : msg.cancelled ? (
                           <div className="text-[11px] text-text-muted">已取消</div>
-                        ) : pr.actions.length > 0 ? (
+                        ) : pr.actions.length > 0 || pr.dangerousOperation ? (
                           <div className="flex items-center gap-1.5">
                             <button
                               type="button"
