@@ -204,6 +204,35 @@ func (s *Items) DeleteItem(ctx context.Context, id uuid.UUID) (int64, error) {
 	return s.q.DeleteItem(ctx, pgUUID(id))
 }
 
+// DeleteItems 删除一组物品；任何目标不存在或删除失败时整体回滚。
+func (s *Items) DeleteItems(ctx context.Context, ids []uuid.UUID) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	q := s.q.WithTx(tx)
+	var deleted int64
+	for _, id := range ids {
+		rows, err := q.DeleteItem(ctx, pgUUID(id))
+		if err != nil {
+			return 0, err
+		}
+		if rows != 1 {
+			return 0, ErrItemNotFound
+		}
+		deleted += rows
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return deleted, nil
+}
+
 func itemFromRow(id pgtype.UUID, typeKey, kind, name string, roomHash, roomName pgtype.Text, x, y, rotation float64, status pgtype.Text, attrs json.RawMessage, wallID pgtype.UUID, wallOffset pgtype.Float8) (Item, error) {
 	itemID, err := uuid.FromBytes(id.Bytes[:])
 	if err != nil {

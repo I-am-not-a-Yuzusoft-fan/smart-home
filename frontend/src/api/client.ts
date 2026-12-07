@@ -930,6 +930,7 @@ export const probeButler = () =>
 export const parseButler = (input: {
   utterance: string
   conversationId: string
+  allowExternalLLM?: boolean
   forceFallback?: boolean
   clarifyItemId?: string
 }) =>

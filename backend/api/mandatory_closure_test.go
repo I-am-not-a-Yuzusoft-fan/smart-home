@@ -145,6 +145,9 @@ func (s *stubItemStore) UpdateItem(_ context.Context, in itemstore.ItemUpdate) (
 	return itemstore.Item{}, itemstore.ErrItemNotFound
 }
 func (s *stubItemStore) DeleteItem(_ context.Context, _ uuid.UUID) (int64, error) { return 1, nil }
+func (s *stubItemStore) DeleteItems(_ context.Context, ids []uuid.UUID) (int64, error) {
+	return int64(len(ids)), nil
+}
 
 func newUnitServer() (*Server, *SessionCodec, openapi_types.UUID, openapi_types.UUID) {
 	adminID := openapi_types.UUID(uuid.New())

@@ -1177,8 +1177,32 @@ paths:
   /api/butler/parse:
     post:
       operationId: parseButler
-      summary: 解析单句自然语言指令（E3）
-      description: 外发外部 LLM 仅限单句文本；超时或未配置时自动降级本地关键词解析，并在策略层完成白名单、指代消解、歧义反问与高危三类判定。
+      summary: 解析当前自然语言指令（E3）
+      description: 仅 allowExternalLLM=true 时向外部 LLM 发送当前输入与最近最多 4 条会话输入（总计不超过 5 条）；不发送户型、房间、设备清单、设备状态或操作记录。会话闲置 30 分钟后清除；未授权、超时或未配置时使用本地关键词解析。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - utterance
+                - conversationId
+              properties:
+                utterance:
+                  type: string
+                  maxLength: 200
+                conversationId:
+                  type: string
+                  maxLength: 80
+                allowExternalLLM:
+                  type: boolean
+                  default: false
+                forceFallback:
+                  type: boolean
+                  default: false
+                clarifyItemId:
+                  type: string
       responses:
         "200":
           description: 解析与校验结果（confirm / clarify / rejected / unparseable）

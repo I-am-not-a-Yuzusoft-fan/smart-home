@@ -60,20 +60,28 @@ type ProbeResult struct {
 	Detail       string `json:"detail"`
 }
 
-// LLMClient 负责单句自然语言解析（SRS §4.5–4.6：只发送单句文本，严禁外发户型/设备列表/日志）。
+// LLMClient 负责自然语言解析（SRS §4.5–4.6：只发送当前会话文本，严禁外发户型/设备列表/日志）。
 type LLMClient struct {
 	cfg  LLMConfig
 	http *http.Client
 }
 
 func NewLLMClient(cfg LLMConfig) *LLMClient {
-	timeout := cfg.Timeout
-	if timeout <= 0 {
-		timeout = 6 * time.Second
+	return NewLLMClientWithHTTPClient(cfg, nil)
+}
+
+// NewLLMClientWithHTTPClient allows callers to supply the external HTTP boundary.
+func NewLLMClientWithHTTPClient(cfg LLMConfig, client *http.Client) *LLMClient {
+	if client == nil {
+		timeout := cfg.Timeout
+		if timeout <= 0 {
+			timeout = 6 * time.Second
+		}
+		client = &http.Client{Timeout: timeout}
 	}
 	return &LLMClient{
 		cfg:  cfg,
-		http: &http.Client{Timeout: timeout},
+		http: client,
 	}
 }
 
@@ -90,7 +98,7 @@ func (c *LLMClient) Model() string {
 
 const intentSystemPrompt = `你是一个智能家居语音指令解析器与看板娘管家（冷静、克制、简短的中文口吻）。
 严格按照 json 格式输出，不要输出任何额外文字。
-只解析用户给出的单句文本，输出一个 json 对象，字段如下：
+前面的用户消息仅用于理解当前上下文；只解析最后一条用户消息，输出一个 json 对象，字段如下：
 {
   "room": "房间名（如 客厅/卧室，若说'这个房间'/'这里'填 '__THIS_ROOM__'，未提及填空串）",
   "device": "设备名或类别（如 空调/主灯/灯/窗帘/门锁，若说'它'填 '__IT__'，未提及填空串）",
@@ -126,20 +134,20 @@ type chatResponse struct {
 	} `json:"choices"`
 }
 
-// ParseUtterance 仅将单句文本发往外部 LLM，返回领域无关的 ParsedIntent。
+// ParseUtterance 将当前输入发往外部 LLM，返回领域无关的 ParsedIntent。
 func (c *LLMClient) ParseUtterance(ctx context.Context, utterance string) (ParsedIntent, error) {
 	return c.ParseUtteranceWithHistory(ctx, nil, utterance)
 }
 
-// ParseUtteranceWithHistory sends at most five prior user utterances plus the
+// ParseUtteranceWithHistory sends at most five user inputs total, including the
 // current utterance. Device inventory and command state remain local.
 func (c *LLMClient) ParseUtteranceWithHistory(ctx context.Context, history []string, utterance string) (ParsedIntent, error) {
 	if !c.Configured() {
 		return ParsedIntent{}, errors.New("LLM_NOT_CONFIGURED")
 	}
 	messages := []chatMessage{{Role: "system", Content: intentSystemPrompt}}
-	if len(history) > 5 {
-		history = history[len(history)-5:]
+	if len(history) > 4 {
+		history = history[len(history)-4:]
 	}
 	for _, turn := range history {
 		if turn = strings.TrimSpace(turn); turn != "" {

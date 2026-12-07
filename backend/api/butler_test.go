@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +21,10 @@ import (
 	itemstore "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 	storegen "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store/gen"
 )
+
+type llmRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f llmRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestButlerSessionHistoryKeepsFiveAndIsolatesConversations(t *testing.T) {
 	store := newButlerSessionStore()
@@ -120,7 +125,8 @@ func (f *fakeButlerCommandHandler) ListHistoryRange(context.Context, uuid.UUID, 
 }
 
 type fakeButlerItemStore struct {
-	items []itemstore.Item
+	items        []itemstore.Item
+	failDeleteID uuid.UUID
 }
 
 func (f *fakeButlerItemStore) ListItems(_ context.Context, _ itemstore.ItemFilter) ([]itemstore.Item, error) {
@@ -141,6 +147,9 @@ func (f *fakeButlerItemStore) UpdateItem(context.Context, itemstore.ItemUpdate) 
 	return itemstore.Item{}, nil
 }
 func (f *fakeButlerItemStore) DeleteItem(_ context.Context, id uuid.UUID) (int64, error) {
+	if id == f.failDeleteID {
+		return 0, fmt.Errorf("injected delete failure")
+	}
 	for i, it := range f.items {
 		if it.ID == id {
 			f.items = append(f.items[:i], f.items[i+1:]...)
@@ -148,6 +157,128 @@ func (f *fakeButlerItemStore) DeleteItem(_ context.Context, id uuid.UUID) (int64
 		}
 	}
 	return 0, nil
+}
+
+func (f *fakeButlerItemStore) DeleteItems(_ context.Context, ids []uuid.UUID) (int64, error) {
+	for _, id := range ids {
+		if id == f.failDeleteID {
+			return 0, fmt.Errorf("injected delete failure")
+		}
+		found := false
+		for _, item := range f.items {
+			if item.ID == id {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return 0, itemstore.ErrItemNotFound
+		}
+	}
+	for _, id := range ids {
+		if _, err := f.DeleteItem(context.Background(), id); err != nil {
+			return 0, err
+		}
+	}
+	return int64(len(ids)), nil
+}
+
+func TestButlerRoomDeleteDoesNotPartiallyDeleteOnFailure(t *testing.T) {
+	srv, _, _, cookie, _ := newButlerTestServer(t)
+	items := srv.items.(*fakeButlerItemStore)
+	items.failDeleteID = items.items[1].ID
+	initialCount := len(items.items)
+	router := srv.Router()
+	doReq := func(path string, body any) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if err := json.NewEncoder(&buf).Encode(body); err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, path, &buf)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Requested-With", "fetch")
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	preview := doReq("/api/butler/parse", map[string]any{
+		"utterance": "清空客厅设备", "conversationId": "batch-delete",
+	})
+	var resolution policy.IntentResolution
+	if err := json.Unmarshal(preview.Body.Bytes(), &resolution); err != nil || preview.Code != http.StatusOK || resolution.DangerousOperation == nil {
+		t.Fatalf("expected room-deletion preview, status=%d body=%s err=%v", preview.Code, preview.Body.String(), err)
+	}
+
+	result := doReq("/api/butler/execute", map[string]any{
+		"deleteToken": resolution.DangerousOperation.Token, "confirmedHighRisk": true,
+	})
+	if result.Code != http.StatusConflict {
+		t.Fatalf("expected failed room deletion, got status=%d body=%s", result.Code, result.Body.String())
+	}
+	if len(items.items) != initialCount {
+		t.Fatalf("failed batch delete partially changed inventory: before=%d after=%d", initialCount, len(items.items))
+	}
+}
+
+func TestButlerOnlyCallsExternalLLMAfterExplicitConsent(t *testing.T) {
+	srv, _, _, cookie, _ := newButlerTestServer(t)
+	calls := 0
+	var sentMessages []struct {
+		Content string `json:"content"`
+	}
+	llm := policy.NewLLMClientWithHTTPClient(
+		policy.LLMConfig{BaseURL: "https://llm.invalid", APIKey: "test-key", Model: "test-model"},
+		&http.Client{Transport: llmRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			var request struct {
+				Messages []struct {
+					Content string `json:"content"`
+				} `json:"messages"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				return nil, err
+			}
+			sentMessages = request.Messages
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"{\"room\":\"客厅\",\"device\":\"灯\",\"action\":\"turn_on\",\"params\":{},\"reply\":\"ok\"}"}}]}`)),
+				Header:     make(http.Header),
+				Request:    r,
+			}, nil
+		})},
+	)
+	srv.SetButler(nil, llm)
+	router := srv.Router()
+	parse := func(body string) policy.IntentResolution {
+		req := httptest.NewRequest(http.MethodPost, "/api/butler/parse", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Requested-With", "fetch")
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("parse status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var result policy.IntentResolution
+		if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+			t.Fatalf("decode parse response: %v", err)
+		}
+		return result
+	}
+
+	withoutConsent := parse(`{"utterance":"记住我喜欢暖色灯","conversationId":"consent-test"}`)
+	if calls != 0 || withoutConsent.Source != "keyword-fallback" {
+		t.Fatalf("external LLM called without consent: calls=%d source=%s", calls, withoutConsent.Source)
+	}
+	withConsent := parse(`{"utterance":"打开客厅主灯","conversationId":"consent-test","allowExternalLLM":true}`)
+	if calls != 1 || withConsent.Source != "deepseek" {
+		t.Fatalf("explicit consent did not enable external LLM: calls=%d source=%s", calls, withConsent.Source)
+	}
+	if len(sentMessages) != 3 || sentMessages[1].Content != "记住我喜欢暖色灯" || sentMessages[2].Content != "打开客厅主灯" {
+		t.Fatalf("external request did not include the latest prior user input: %#v", sentMessages)
+	}
 }
 
 type fakeButlerItemTypeStore struct {

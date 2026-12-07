@@ -34,6 +34,12 @@ type butlerSessionStore struct {
 	deletions      map[string]pendingDeletion
 }
 
+const (
+	butlerSessionTTL    = 30 * time.Minute
+	maxButlerSessions   = 1024
+	maxPendingDeletions = 256
+)
+
 type butlerTurn struct {
 	utterance string
 	at        time.Time
@@ -55,18 +61,83 @@ func newButlerSessionStore() *butlerSessionStore {
 	}
 }
 
+func butlerSessionKey(userID uuid.UUID, conversationID string) string {
+	return userID.String() + ":" + conversationID
+}
+
+func (b *butlerSessionStore) cleanupExpiredLocked(now time.Time) {
+	cutoff := now.Add(-butlerSessionTTL)
+	for key, turns := range b.turns {
+		fresh := make([]butlerTurn, 0, len(turns))
+		for _, turn := range turns {
+			if turn.at.After(cutoff) {
+				fresh = append(fresh, turn)
+			}
+		}
+		clear(turns)
+		if len(fresh) == 0 {
+			delete(b.turns, key)
+		} else {
+			b.turns[key] = fresh
+		}
+	}
+	for key, updated := range b.contextUpdated {
+		if !updated.After(cutoff) {
+			delete(b.contexts, key)
+			delete(b.contextUpdated, key)
+		}
+	}
+	for token, op := range b.deletions {
+		if !now.Before(op.expires) {
+			delete(b.deletions, token)
+		}
+	}
+	b.limitSessionsLocked()
+}
+
+func (b *butlerSessionStore) cleanupExpired() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.cleanupExpiredLocked(time.Now())
+}
+
+func (b *butlerSessionStore) limitSessionsLocked() {
+	for {
+		keys := make(map[string]struct{}, len(b.turns)+len(b.contextUpdated))
+		for key := range b.turns {
+			keys[key] = struct{}{}
+		}
+		for key := range b.contextUpdated {
+			keys[key] = struct{}{}
+		}
+		if len(keys) <= maxButlerSessions {
+			return
+		}
+		var oldestKey string
+		var oldest time.Time
+		for key := range keys {
+			last := b.contextUpdated[key]
+			turns := b.turns[key]
+			if len(turns) > 0 && turns[len(turns)-1].at.After(last) {
+				last = turns[len(turns)-1].at
+			}
+			if oldestKey == "" || last.Before(oldest) {
+				oldestKey, oldest = key, last
+			}
+		}
+		clear(b.turns[oldestKey])
+		delete(b.turns, oldestKey)
+		delete(b.contexts, oldestKey)
+		delete(b.contextUpdated, oldestKey)
+	}
+}
+
 func (b *butlerSessionStore) history(userID uuid.UUID, conversationID string) []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	key := userID.String() + ":" + conversationID
-	cutoff := time.Now().Add(-30 * time.Minute)
-	turns := b.turns[key][:0]
-	for _, turn := range b.turns[key] {
-		if turn.at.After(cutoff) {
-			turns = append(turns, turn)
-		}
-	}
-	b.turns[key] = turns
+	b.cleanupExpiredLocked(time.Now())
+	key := butlerSessionKey(userID, conversationID)
+	turns := b.turns[key]
 	start := 0
 	if len(turns) > 5 {
 		start = len(turns) - 5
@@ -81,18 +152,33 @@ func (b *butlerSessionStore) history(userID uuid.UUID, conversationID string) []
 func (b *butlerSessionStore) appendTurn(userID uuid.UUID, conversationID, utterance string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	key := userID.String() + ":" + conversationID
+	b.cleanupExpiredLocked(time.Now())
+	key := butlerSessionKey(userID, conversationID)
 	turns := append(b.turns[key], butlerTurn{utterance: utterance, at: time.Now()})
 	if len(turns) > 5 {
-		turns = turns[len(turns)-5:]
+		copy(turns, turns[len(turns)-5:])
+		clear(turns[5:])
+		turns = turns[:5]
 	}
 	b.turns[key] = turns
+	b.limitSessionsLocked()
 }
 
 func (b *butlerSessionStore) stageDeletion(op pendingDeletion) string {
 	token := uuid.NewString()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.cleanupExpiredLocked(time.Now())
+	if len(b.deletions) >= maxPendingDeletions {
+		var oldestToken string
+		var oldestExpiry time.Time
+		for existing, pending := range b.deletions {
+			if oldestToken == "" || pending.expires.Before(oldestExpiry) {
+				oldestToken, oldestExpiry = existing, pending.expires
+			}
+		}
+		delete(b.deletions, oldestToken)
+	}
 	b.deletions[token] = op
 	return token
 }
@@ -100,6 +186,7 @@ func (b *butlerSessionStore) stageDeletion(op pendingDeletion) string {
 func (b *butlerSessionStore) takeDeletion(token string, userID uuid.UUID) (pendingDeletion, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.cleanupExpiredLocked(time.Now())
 	op, ok := b.deletions[token]
 	delete(b.deletions, token)
 	return op, ok && op.userID == userID && time.Now().Before(op.expires)
@@ -108,20 +195,19 @@ func (b *butlerSessionStore) takeDeletion(token string, userID uuid.UUID) (pendi
 func (b *butlerSessionStore) get(userID uuid.UUID, conversationID string) policy.SessionContext {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	key := userID.String() + ":" + conversationID
-	if time.Since(b.contextUpdated[key]) > 30*time.Minute {
-		delete(b.contexts, key)
-		delete(b.contextUpdated, key)
-	}
+	b.cleanupExpiredLocked(time.Now())
+	key := butlerSessionKey(userID, conversationID)
 	return b.contexts[key]
 }
 
 func (b *butlerSessionStore) updateContext(userID uuid.UUID, conversationID string, ctx policy.SessionContext) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	key := userID.String() + ":" + conversationID
+	b.cleanupExpiredLocked(time.Now())
+	key := butlerSessionKey(userID, conversationID)
 	b.contexts[key] = ctx
 	b.contextUpdated[key] = time.Now()
+	b.limitSessionsLocked()
 }
 
 // ProbeButler 非破坏性检测外部 LLM（DeepSeek / OpenAI 兼容）连通性。
@@ -140,14 +226,15 @@ func (s *Server) ProbeButler(w http.ResponseWriter, r *http.Request) {
 }
 
 type butlerParseRequest struct {
-	Utterance      string `json:"utterance"`
-	ConversationID string `json:"conversationId"`
-	ForceFallback  bool   `json:"forceFallback,omitempty"`
-	ClarifyItemID  string `json:"clarifyItemId,omitempty"`
+	Utterance        string `json:"utterance"`
+	ConversationID   string `json:"conversationId"`
+	AllowExternalLLM bool   `json:"allowExternalLLM,omitempty"`
+	ForceFallback    bool   `json:"forceFallback,omitempty"`
+	ClarifyItemID    string `json:"clarifyItemId,omitempty"`
 }
 
-// ParseButler 解析单句自然语言并完成本地白名单校验、指代消解、歧义反问与高危判定。
-// 遵循 SRS §4.5–4.6：外发给 LLM 的仅限单句 utterance 文本，户型与设备列表只留在本机。
+// ParseButler 解析当前自然语言输入并完成本地白名单校验、指代消解、歧义反问与高危判定。
+// 遵循 SRS §4.5–4.6：只有显式授权后才向 LLM 发送最近五条会话输入；户型与设备数据只留在本机。
 func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 	var req butlerParseRequest
 	if !decodeJSONBody(w, r, &req) {
@@ -177,6 +264,7 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "conversationId 无效")
 		return
 	}
+	defer s.butlerSessions.appendTurn(userID, conversationID, utterance)
 
 	devices, err := s.buildDeviceSnapshots(r.Context())
 	if err != nil {
@@ -189,7 +277,7 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 	source := "keyword-fallback"
 	parsedOK := false
 
-	if !req.ForceFallback && s.llm != nil && s.llm.Configured() {
+	if req.AllowExternalLLM && !req.ForceFallback && s.llm != nil && s.llm.Configured() {
 		if p, err := s.llm.ParseUtteranceWithHistory(r.Context(), s.butlerSessions.history(userID, conversationID), utterance); err == nil {
 			parsed = p
 			source = "deepseek"
@@ -305,7 +393,6 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resolution := policy.ResolveIntent(parsed, source, targetDevices, userCtx)
-	s.butlerSessions.appendTurn(userID, conversationID, utterance)
 	writeJSON(w, http.StatusOK, resolution)
 }
 
@@ -379,13 +466,13 @@ func (s *Server) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 			}
 			deleted++
 		}
-		for _, id := range op.itemIDs {
-			n, err := s.items.DeleteItem(r.Context(), id)
-			if err != nil || n != 1 {
-				writeError(w, http.StatusConflict, gen.CONFLICT, "设备已变化，删除未能完整完成")
+		if len(op.itemIDs) > 0 {
+			n, err := s.items.DeleteItems(r.Context(), op.itemIDs)
+			if err != nil || n != int64(len(op.itemIDs)) {
+				writeError(w, http.StatusConflict, gen.CONFLICT, "设备已变化，删除未能完成；未删除任何设备")
 				return
 			}
-			deleted++
+			deleted += int(n)
 		}
 		writeJSON(w, http.StatusOK, butlerExecuteResponse{Status: "ok", Emotion: policy.EmotionSurprised, Reply: fmt.Sprintf("已删除%s（%d 个设备）。", op.target, deleted), Results: []butlerExecuteItemResult{}})
 		return
