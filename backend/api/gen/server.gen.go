@@ -1601,6 +1601,15 @@ type NotFound = Error
 // Unauthenticated defines model for Unauthenticated.
 type Unauthenticated = Error
 
+// ParseButlerJSONBody defines parameters for ParseButler.
+type ParseButlerJSONBody struct {
+	AllowExternalLLM *bool   `json:"allowExternalLLM,omitempty"`
+	ClarifyItemId    *string `json:"clarifyItemId,omitempty"`
+	ConversationId   string  `json:"conversationId"`
+	ForceFallback    *bool   `json:"forceFallback,omitempty"`
+	Utterance        string  `json:"utterance"`
+}
+
 // ListCommandLogsParams defines parameters for ListCommandLogs.
 type ListCommandLogsParams struct {
 	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
@@ -1649,6 +1658,9 @@ type AdvanceSimulationJSONBody struct {
 
 // LoginJSONRequestBody defines body for Login for application/json ContentType.
 type LoginJSONRequestBody = LoginRequest
+
+// ParseButlerJSONRequestBody defines body for ParseButler for application/json ContentType.
+type ParseButlerJSONRequestBody ParseButlerJSONBody
 
 // CreateItemTypeJSONRequestBody defines body for CreateItemType for application/json ContentType.
 type CreateItemTypeJSONRequestBody = ItemTypeInput
@@ -1715,7 +1727,7 @@ type ServerInterface interface {
 	// ExecuteButler 下发用户确认后的智能管家指令（经统一控制层 CommandHandler 执行）
 	// (POST /api/butler/execute)
 	ExecuteButler(w http.ResponseWriter, r *http.Request)
-	// ParseButler 解析单句自然语言指令（E3）
+	// ParseButler 解析当前自然语言指令（E3）
 	// (POST /api/butler/parse)
 	ParseButler(w http.ResponseWriter, r *http.Request)
 	// ProbeButler 非破坏性检测外部 LLM（DeepSeek / OpenAI 兼容）连通性
@@ -1901,7 +1913,7 @@ func (_ Unimplemented) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// ParseButler 解析单句自然语言指令（E3）
+// ParseButler 解析当前自然语言指令（E3）
 // (POST /api/butler/parse)
 func (_ Unimplemented) ParseButler(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
