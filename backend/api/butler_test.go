@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -19,6 +20,25 @@ import (
 	itemstore "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 	storegen "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store/gen"
 )
+
+func TestButlerSessionHistoryKeepsFiveAndIsolatesConversations(t *testing.T) {
+	store := newButlerSessionStore()
+	user := uuid.New()
+	otherUser := uuid.New()
+	for i := 0; i < 6; i++ {
+		store.appendTurn(user, "chat-a", fmt.Sprintf("turn-%d", i))
+	}
+	history := store.history(user, "chat-a")
+	if len(history) != 5 || history[0] != "turn-1" || history[4] != "turn-5" {
+		t.Fatalf("unexpected rolling history: %#v", history)
+	}
+	if got := store.history(user, "chat-b"); len(got) != 0 {
+		t.Fatalf("conversation history leaked: %#v", got)
+	}
+	if got := store.history(otherUser, "chat-a"); len(got) != 0 {
+		t.Fatalf("user history leaked: %#v", got)
+	}
+}
 
 type fakeButlerAccounts struct {
 	acct Account
@@ -120,7 +140,15 @@ func (f *fakeButlerItemStore) CreateItem(context.Context, itemstore.ItemCreate) 
 func (f *fakeButlerItemStore) UpdateItem(context.Context, itemstore.ItemUpdate) (itemstore.Item, error) {
 	return itemstore.Item{}, nil
 }
-func (f *fakeButlerItemStore) DeleteItem(context.Context, uuid.UUID) (int64, error) { return 0, nil }
+func (f *fakeButlerItemStore) DeleteItem(_ context.Context, id uuid.UUID) (int64, error) {
+	for i, it := range f.items {
+		if it.ID == id {
+			f.items = append(f.items[:i], f.items[i+1:]...)
+			return 1, nil
+		}
+	}
+	return 0, nil
+}
 
 type fakeButlerItemTypeStore struct {
 	types []ItemType
@@ -339,5 +367,23 @@ func TestButlerEndpointsEndToEnd(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &report)
 	if len(report.Suggestions) != 0 {
 		t.Fatalf("expected 0 suggestions after dismiss, got %d", len(report.Suggestions))
+	}
+
+	// Destructive natural-language commands require a bound token and a second confirmation.
+	rec = doReq(http.MethodPost, "/api/butler/parse", map[string]any{
+		"utterance": "删除客厅空调", "conversationId": "delete-flow",
+	})
+	var deletePreview policy.IntentResolution
+	if err := json.Unmarshal(rec.Body.Bytes(), &deletePreview); err != nil || rec.Code != http.StatusOK || deletePreview.DangerousOperation == nil || deletePreview.DangerousOperation.Count != 1 {
+		t.Fatalf("expected a single-device deletion preview, status=%d body=%s err=%v", rec.Code, rec.Body.String(), err)
+	}
+	rec = doReq(http.MethodPost, "/api/butler/execute", map[string]any{
+		"deleteToken": deletePreview.DangerousOperation.Token, "confirmedHighRisk": true,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("confirmed deletion status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if _, err := srv.items.GetItem(context.Background(), acID); err == nil {
+		t.Fatal("expected the confirmed deletion to remove the requested item")
 	}
 }

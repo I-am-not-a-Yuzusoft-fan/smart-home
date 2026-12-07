@@ -30,6 +30,19 @@ import type { MascotEvent } from './director.ts'
 import type { LoadedSakuraPack } from './sakuraImport.ts'
 
 const CHAT_STORAGE_KEY = 'smarthome:butler-chat-v1'
+const CONVERSATION_KEY = 'smarthome:butler-conversation-v1'
+
+function getConversationId() {
+  try {
+    const existing = sessionStorage.getItem(CONVERSATION_KEY)
+    if (existing) return existing
+    const id = crypto.randomUUID()
+    sessionStorage.setItem(CONVERSATION_KEY, id)
+    return id
+  } catch {
+    return crypto.randomUUID()
+  }
+}
 
 type ChatMessage = {
   id: string
@@ -74,6 +87,7 @@ export default function ButlerPanel({
 }: Props) {
   const [tab, setTab] = useState<'chat' | 'habits'>('chat')
   const [messages, setMessages] = useState<ChatMessage[]>(() => loadMessages())
+  const [conversationId, setConversationId] = useState(() => getConversationId())
   const [input, setInput] = useState('')
   const [sending, setSending] = useState(false)
   const [executingId, setExecutingId] = useState<string | null>(null)
@@ -152,6 +166,7 @@ export default function ButlerPanel({
     try {
       const res = await parseButler({
         utterance: text,
+        conversationId,
         forceFallback,
         clarifyItemId,
       })
@@ -188,7 +203,7 @@ export default function ButlerPanel({
 
   const handleConfirmExecute = async (msg: ChatMessage) => {
     const res = msg.parseResult
-    if (!res || res.actions.length === 0) return
+    if (!res || (res.actions.length === 0 && !res.dangerousOperation)) return
     setExecutingId(msg.id)
     try {
       const exec = await executeButler({
@@ -198,6 +213,8 @@ export default function ButlerPanel({
           value: a.value,
         })),
         confirmedHighRisk: res.highRisk,
+        conversationId,
+        deleteToken: res.dangerousOperation?.token,
       })
       setMessages((prev) =>
         prev.map((m) => (m.id === msg.id ? { ...m, executed: true } : m)),
@@ -396,7 +413,12 @@ export default function ButlerPanel({
             {messages.length > 0 ? (
               <button
                 type="button"
-                onClick={() => setMessages([])}
+                onClick={() => {
+                  setMessages([])
+                  const next = crypto.randomUUID()
+                  setConversationId(next)
+                  try { sessionStorage.setItem(CONVERSATION_KEY, next) } catch { /* ignore */ }
+                }}
                 title="清空对话"
                 className="text-text-muted hover:text-text-primary"
               >
@@ -539,7 +561,7 @@ export default function ButlerPanel({
                           </div>
                         ) : msg.cancelled ? (
                           <div className="text-[11px] text-text-muted">已取消</div>
-                        ) : pr.actions.length > 0 ? (
+                        ) : pr.actions.length > 0 || pr.dangerousOperation ? (
                           <div className="flex items-center gap-1.5">
                             <button
                               type="button"

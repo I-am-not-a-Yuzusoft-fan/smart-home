@@ -128,15 +128,28 @@ type chatResponse struct {
 
 // ParseUtterance 仅将单句文本发往外部 LLM，返回领域无关的 ParsedIntent。
 func (c *LLMClient) ParseUtterance(ctx context.Context, utterance string) (ParsedIntent, error) {
+	return c.ParseUtteranceWithHistory(ctx, nil, utterance)
+}
+
+// ParseUtteranceWithHistory sends at most five prior user utterances plus the
+// current utterance. Device inventory and command state remain local.
+func (c *LLMClient) ParseUtteranceWithHistory(ctx context.Context, history []string, utterance string) (ParsedIntent, error) {
 	if !c.Configured() {
 		return ParsedIntent{}, errors.New("LLM_NOT_CONFIGURED")
 	}
+	messages := []chatMessage{{Role: "system", Content: intentSystemPrompt}}
+	if len(history) > 5 {
+		history = history[len(history)-5:]
+	}
+	for _, turn := range history {
+		if turn = strings.TrimSpace(turn); turn != "" {
+			messages = append(messages, chatMessage{Role: "user", Content: turn})
+		}
+	}
+	messages = append(messages, chatMessage{Role: "user", Content: strings.TrimSpace(utterance)})
 	payload, err := json.Marshal(chatRequest{
-		Model: c.cfg.Model,
-		Messages: []chatMessage{
-			{Role: "system", Content: intentSystemPrompt},
-			{Role: "user", Content: strings.TrimSpace(utterance)},
-		},
+		Model:          c.cfg.Model,
+		Messages:       messages,
 		ResponseFormat: &respFormat{Type: "json_object"},
 		MaxTokens:      320,
 		Temperature:    0.1,

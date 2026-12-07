@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -42,12 +41,11 @@ func TestFileTokenStoreSetTokenMergesAndUsesStrictPerms(t *testing.T) {
 		t.Fatalf("expected second token saved, got %q ok=%v", got2, ok2)
 	}
 
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatalf("stat credentials file failed: %v", err)
+	if err := verifyCredentialPathPermissions(path, 0o600); err != nil {
+		t.Fatalf("credentials file is not private: %v", err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("expected 0600 permissions, got %o", perm)
+	if err := verifyCredentialPathPermissions(filepath.Dir(path), 0o700); err != nil {
+		t.Fatalf("credentials directory is not private: %v", err)
 	}
 
 	if err := store.SetToken("", "00112233445566778899aabbccddeeff"); err == nil {

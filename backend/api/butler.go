@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -26,26 +27,101 @@ type ButlerStore interface {
 
 // butlerSessionStore 在内存中按用户保存最近指代上下文（FR-9.1 / FR-9.2）。
 type butlerSessionStore struct {
-	mu       sync.RWMutex
-	contexts map[uuid.UUID]policy.SessionContext
+	mu             sync.RWMutex
+	contexts       map[string]policy.SessionContext
+	contextUpdated map[string]time.Time
+	turns          map[string][]butlerTurn
+	deletions      map[string]pendingDeletion
+}
+
+type butlerTurn struct {
+	utterance string
+	at        time.Time
+}
+type pendingDeletion struct {
+	userID  uuid.UUID
+	itemIDs []uuid.UUID
+	modeIDs []uuid.UUID
+	target  string
+	expires time.Time
 }
 
 func newButlerSessionStore() *butlerSessionStore {
 	return &butlerSessionStore{
-		contexts: make(map[uuid.UUID]policy.SessionContext),
+		contexts:       make(map[string]policy.SessionContext),
+		contextUpdated: make(map[string]time.Time),
+		turns:          make(map[string][]butlerTurn),
+		deletions:      make(map[string]pendingDeletion),
 	}
 }
 
-func (b *butlerSessionStore) get(userID uuid.UUID) policy.SessionContext {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return b.contexts[userID]
-}
-
-func (b *butlerSessionStore) updateContext(userID uuid.UUID, ctx policy.SessionContext) {
+func (b *butlerSessionStore) history(userID uuid.UUID, conversationID string) []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.contexts[userID] = ctx
+	key := userID.String() + ":" + conversationID
+	cutoff := time.Now().Add(-30 * time.Minute)
+	turns := b.turns[key][:0]
+	for _, turn := range b.turns[key] {
+		if turn.at.After(cutoff) {
+			turns = append(turns, turn)
+		}
+	}
+	b.turns[key] = turns
+	start := 0
+	if len(turns) > 5 {
+		start = len(turns) - 5
+	}
+	out := make([]string, 0, len(turns)-start)
+	for _, turn := range turns[start:] {
+		out = append(out, turn.utterance)
+	}
+	return out
+}
+
+func (b *butlerSessionStore) appendTurn(userID uuid.UUID, conversationID, utterance string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	key := userID.String() + ":" + conversationID
+	turns := append(b.turns[key], butlerTurn{utterance: utterance, at: time.Now()})
+	if len(turns) > 5 {
+		turns = turns[len(turns)-5:]
+	}
+	b.turns[key] = turns
+}
+
+func (b *butlerSessionStore) stageDeletion(op pendingDeletion) string {
+	token := uuid.NewString()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.deletions[token] = op
+	return token
+}
+
+func (b *butlerSessionStore) takeDeletion(token string, userID uuid.UUID) (pendingDeletion, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	op, ok := b.deletions[token]
+	delete(b.deletions, token)
+	return op, ok && op.userID == userID && time.Now().Before(op.expires)
+}
+
+func (b *butlerSessionStore) get(userID uuid.UUID, conversationID string) policy.SessionContext {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	key := userID.String() + ":" + conversationID
+	if time.Since(b.contextUpdated[key]) > 30*time.Minute {
+		delete(b.contexts, key)
+		delete(b.contextUpdated, key)
+	}
+	return b.contexts[key]
+}
+
+func (b *butlerSessionStore) updateContext(userID uuid.UUID, conversationID string, ctx policy.SessionContext) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	key := userID.String() + ":" + conversationID
+	b.contexts[key] = ctx
+	b.contextUpdated[key] = time.Now()
 }
 
 // ProbeButler 非破坏性检测外部 LLM（DeepSeek / OpenAI 兼容）连通性。
@@ -64,9 +140,10 @@ func (s *Server) ProbeButler(w http.ResponseWriter, r *http.Request) {
 }
 
 type butlerParseRequest struct {
-	Utterance     string `json:"utterance"`
-	ForceFallback bool   `json:"forceFallback,omitempty"`
-	ClarifyItemID string `json:"clarifyItemId,omitempty"`
+	Utterance      string `json:"utterance"`
+	ConversationID string `json:"conversationId"`
+	ForceFallback  bool   `json:"forceFallback,omitempty"`
+	ClarifyItemID  string `json:"clarifyItemId,omitempty"`
 }
 
 // ParseButler 解析单句自然语言并完成本地白名单校验、指代消解、歧义反问与高危判定。
@@ -92,6 +169,14 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	userID := uuid.UUID(acct.ID)
+	conversationID := strings.TrimSpace(req.ConversationID)
+	if conversationID == "" {
+		conversationID = "default"
+	}
+	if len(conversationID) > 80 {
+		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "conversationId 无效")
+		return
+	}
 
 	devices, err := s.buildDeviceSnapshots(r.Context())
 	if err != nil {
@@ -105,7 +190,7 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 	parsedOK := false
 
 	if !req.ForceFallback && s.llm != nil && s.llm.Configured() {
-		if p, err := s.llm.ParseUtterance(r.Context(), utterance); err == nil {
+		if p, err := s.llm.ParseUtteranceWithHistory(r.Context(), s.butlerSessions.history(userID, conversationID), utterance); err == nil {
 			parsed = p
 			source = "deepseek"
 			parsedOK = true
@@ -155,8 +240,72 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	userCtx := s.butlerSessions.get(userID)
+	userCtx := s.butlerSessions.get(userID, conversationID)
+	if parsed.Action == "delete" {
+		if strings.Contains(utterance, "场景") || strings.Contains(utterance, "模式") {
+			if s.modes == nil {
+				writeError(w, http.StatusServiceUnavailable, gen.INTERNAL, "场景服务未就绪")
+				return
+			}
+			modes, err := s.modes.ListModes(r.Context())
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, gen.INTERNAL, "读取场景列表失败")
+				return
+			}
+			var matchID uuid.UUID
+			matchName := ""
+			for _, mode := range modes {
+				if strings.Contains(utterance, mode.Name) {
+					if matchName != "" {
+						matchName = ""
+						break
+					}
+					matchName = mode.Name
+					matchID = uuid.UUID(mode.ID.Bytes)
+				}
+			}
+			if matchName == "" {
+				writeJSON(w, http.StatusOK, policy.ResolveIntent(parsed, source, targetDevices, userCtx))
+				return
+			}
+			token := s.butlerSessions.stageDeletion(pendingDeletion{userID: userID, modeIDs: []uuid.UUID{matchID}, target: matchName + "场景", expires: time.Now().Add(5 * time.Minute)})
+			writeJSON(w, http.StatusOK, policy.IntentResolution{Status: "confirm", Source: source, Intent: parsed, Actions: []policy.PlannedAction{}, HighRisk: true, HighRiskReason: "删除场景不可撤销，请再次确认。", Emotion: policy.EmotionSurprised, Reply: "即将删除「" + matchName + "」场景。确认后立即执行。", DangerousOperation: &policy.DangerousOperation{Token: token, Target: matchName + "场景", Count: 1}})
+			return
+		}
+		matches := make([]policy.DeviceSnapshot, 0)
+		for _, device := range devices {
+			if parsed.Batch && strings.TrimSpace(parsed.Room) != "" && device.RoomName == parsed.Room {
+				matches = append(matches, device)
+			} else if parsed.Device != "" && strings.Contains(strings.ToLower(device.Name), strings.ToLower(parsed.Device)) {
+				matches = append(matches, device)
+			}
+		}
+		if len(matches) == 0 || (!parsed.Batch && len(matches) != 1) {
+			resolution := policy.ResolveIntent(parsed, source, targetDevices, userCtx)
+			writeJSON(w, http.StatusOK, resolution)
+			return
+		}
+		ids := make([]uuid.UUID, 0, len(matches))
+		for _, match := range matches {
+			id, err := uuid.Parse(match.ID)
+			if err == nil {
+				ids = append(ids, id)
+			}
+		}
+		if len(ids) != len(matches) {
+			writeError(w, http.StatusInternalServerError, gen.INTERNAL, "删除目标 ID 无效")
+			return
+		}
+		target := matches[0].Name
+		if parsed.Batch {
+			target = parsed.Room + "设备"
+		}
+		token := s.butlerSessions.stageDeletion(pendingDeletion{userID: userID, itemIDs: ids, target: target, expires: time.Now().Add(5 * time.Minute)})
+		writeJSON(w, http.StatusOK, policy.IntentResolution{Status: "confirm", Source: source, Intent: parsed, Actions: []policy.PlannedAction{}, HighRisk: true, HighRiskReason: "删除操作不可撤销，请再次确认。", Emotion: policy.EmotionSurprised, Reply: fmt.Sprintf("即将删除%s（%d 个设备）。确认后立即执行。", target, len(ids)), DangerousOperation: &policy.DangerousOperation{Token: token, Target: target, Count: len(ids)}})
+		return
+	}
 	resolution := policy.ResolveIntent(parsed, source, targetDevices, userCtx)
+	s.butlerSessions.appendTurn(userID, conversationID, utterance)
 	writeJSON(w, http.StatusOK, resolution)
 }
 
@@ -169,6 +318,8 @@ type butlerExecuteAction struct {
 type butlerExecuteRequest struct {
 	Actions           []butlerExecuteAction `json:"actions"`
 	ConfirmedHighRisk bool                  `json:"confirmedHighRisk,omitempty"`
+	ConversationID    string                `json:"conversationId"`
+	DeleteToken       string                `json:"deleteToken,omitempty"`
 }
 
 type butlerExecuteItemResult struct {
@@ -192,6 +343,53 @@ func (s *Server) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &req) {
 		return
 	}
+	acct, ok := AccountFrom(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, gen.UNAUTHENTICATED, "未登录")
+		return
+	}
+	userID := uuid.UUID(acct.ID)
+	conversationID := strings.TrimSpace(req.ConversationID)
+	if conversationID == "" {
+		conversationID = "default"
+	}
+	if strings.TrimSpace(req.DeleteToken) != "" {
+		if !req.ConfirmedHighRisk {
+			writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "删除操作必须经过二次确认")
+			return
+		}
+		if acct.Role != "admin" {
+			writeError(w, http.StatusForbidden, gen.FORBIDDEN, "只有管理员可以删除设备")
+			return
+		}
+		op, valid := s.butlerSessions.takeDeletion(req.DeleteToken, userID)
+		if !valid {
+			writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "删除确认已过期或无效，请重新发起操作")
+			return
+		}
+		deleted := 0
+		for _, id := range op.modeIDs {
+			if s.modes == nil {
+				writeError(w, http.StatusServiceUnavailable, gen.INTERNAL, "场景服务未就绪")
+				return
+			}
+			if err := s.modes.DeleteMode(r.Context(), id); err != nil {
+				writeError(w, http.StatusConflict, gen.CONFLICT, "场景已变化，删除失败")
+				return
+			}
+			deleted++
+		}
+		for _, id := range op.itemIDs {
+			n, err := s.items.DeleteItem(r.Context(), id)
+			if err != nil || n != 1 {
+				writeError(w, http.StatusConflict, gen.CONFLICT, "设备已变化，删除未能完整完成")
+				return
+			}
+			deleted++
+		}
+		writeJSON(w, http.StatusOK, butlerExecuteResponse{Status: "ok", Emotion: policy.EmotionSurprised, Reply: fmt.Sprintf("已删除%s（%d 个设备）。", op.target, deleted), Results: []butlerExecuteItemResult{}})
+		return
+	}
 	if len(req.Actions) == 0 {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "待执行指令列表不能为空")
 		return
@@ -204,13 +402,6 @@ func (s *Server) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "批量影响 3 台及以上设备属于高危操作，请完成二次确认后再执行")
 		return
 	}
-
-	acct, ok := AccountFrom(r.Context())
-	if !ok {
-		writeError(w, http.StatusUnauthorized, gen.UNAUTHENTICATED, "未登录")
-		return
-	}
-	userID := uuid.UUID(acct.ID)
 
 	// 预先读取设备名称与房间名，用于执行成功后更新指代上下文
 	devByID := make(map[string]policy.DeviceSnapshot)
@@ -279,7 +470,7 @@ func (s *Server) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if lastSuccess.LastItemID != "" {
-		s.butlerSessions.updateContext(userID, lastSuccess)
+		s.butlerSessions.updateContext(userID, conversationID, lastSuccess)
 	}
 
 	resp := butlerExecuteResponse{Results: results}
