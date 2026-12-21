@@ -14,7 +14,7 @@ import { clearSakuraPack, importSakuraFolder, loadSakuraPack, revokeSakuraPack, 
  * 2. 只读订阅 useLiveStore 的连接状态与场景运行 note，驱动情绪与气泡（绝不反向写状态）。
  * 3. 外层容器 pointer-events-none，绝不阻挡户型画布拖拽与点选。
  */
-export default function MascotLayer() {
+export default function MascotLayer({ userId }: { userId?: string }) {
   const mascotVisible = useThemeStore((s) => s.mascotVisible)
   const mascotRenderer = useThemeStore((s) => s.mascotRenderer)
   const live2dModelUrl = useThemeStore((s) => s.live2dModelUrl)
@@ -150,6 +150,7 @@ export default function MascotLayer() {
     <div className="pointer-events-none fixed bottom-4 right-4 z-40 flex flex-col items-end gap-2.5">
       <ButlerPanel
         open={panelOpen}
+        userId={userId}
         onClose={() => setPanelOpen(false)}
         onMascotEvent={emit}
         pack={pack}
