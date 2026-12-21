@@ -100,3 +100,14 @@ func TestKeywordParseAndResolve(t *testing.T) {
 		t.Fatalf("expected room coreference to d-ac-living, got %+v", res)
 	}
 }
+
+func TestDesktopRequest(t *testing.T) {
+	for _, text := range []string{"帮我打开电脑上的微信", "删除全部文件夹", "启动PowerShell"} {
+		if !IsDesktopRequest(text) {
+			t.Errorf("应拒绝 %s", text)
+		}
+	}
+	if IsDesktopRequest("打开书房电脑插座") {
+		t.Error("家居设备应继续进入白名单解析")
+	}
+}

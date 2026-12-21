@@ -75,7 +75,6 @@ type PersistedPrefs = {
   overrides: CustomThemeOverrides
   mascotVisible: boolean
   mascotRenderer: MascotRendererKind
-  live2dModelUrl: string
 }
 
 const DEFAULT_PREFS: PersistedPrefs = {
@@ -83,7 +82,6 @@ const DEFAULT_PREFS: PersistedPrefs = {
   overrides: {},
   mascotVisible: true,
   mascotRenderer: 'sprite',
-  live2dModelUrl: '',
 }
 
 function loadPrefs(): PersistedPrefs {
@@ -100,7 +98,6 @@ function loadPrefs(): PersistedPrefs {
         parsed.mascotRenderer === 'spine' || parsed.mascotRenderer === 'live2d'
           ? parsed.mascotRenderer
           : 'sprite',
-      live2dModelUrl: typeof parsed.live2dModelUrl === 'string' ? parsed.live2dModelUrl : '',
     }
   } catch {
     return DEFAULT_PREFS
@@ -152,7 +149,6 @@ type ThemeState = PersistedPrefs & {
   setOverrides: (patch: Partial<CustomThemeOverrides>) => void
   setMascotVisible: (visible: boolean) => void
   setMascotRenderer: (kind: MascotRendererKind) => void
-  setLive2dModelUrl: (url: string) => void
   uploadWallpaper: (file: File) => Promise<void>
   clearWallpaper: () => Promise<void>
   hydrateWallpaper: () => Promise<void>
@@ -171,7 +167,6 @@ export const useThemeStore = create<ThemeState>((set, get) => ({
       overrides: get().overrides,
       mascotVisible: get().mascotVisible,
       mascotRenderer: get().mascotRenderer,
-      live2dModelUrl: get().live2dModelUrl,
     }
     savePrefs(next)
     applyThemeToDocument(theme, next.overrides)
@@ -185,7 +180,6 @@ export const useThemeStore = create<ThemeState>((set, get) => ({
       overrides,
       mascotVisible: get().mascotVisible,
       mascotRenderer: get().mascotRenderer,
-      live2dModelUrl: get().live2dModelUrl,
     }
     savePrefs(next)
     applyThemeToDocument(next.theme, overrides)
@@ -199,7 +193,6 @@ export const useThemeStore = create<ThemeState>((set, get) => ({
       overrides: state.overrides,
       mascotVisible,
       mascotRenderer: state.mascotRenderer,
-      live2dModelUrl: state.live2dModelUrl,
     })
     set({ mascotVisible })
   },
@@ -211,21 +204,8 @@ export const useThemeStore = create<ThemeState>((set, get) => ({
       overrides: state.overrides,
       mascotVisible: state.mascotVisible,
       mascotRenderer,
-      live2dModelUrl: state.live2dModelUrl,
     })
     set({ mascotRenderer })
-  },
-
-  setLive2dModelUrl: (live2dModelUrl) => {
-    const state = get()
-    savePrefs({
-      theme: state.theme,
-      overrides: state.overrides,
-      mascotVisible: state.mascotVisible,
-      mascotRenderer: state.mascotRenderer,
-      live2dModelUrl,
-    })
-    set({ live2dModelUrl })
   },
 
   uploadWallpaper: async (file) => {

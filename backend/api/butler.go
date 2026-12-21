@@ -264,6 +264,14 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "conversationId 无效")
 		return
 	}
+	// 桌面操作不能借用“打开”“删除”等家居动词，也不写入后续指代上下文。
+	if policy.IsDesktopRequest(utterance) {
+		writeJSON(w, http.StatusOK, policy.IntentResolution{
+			Status: "rejected", Source: "keyword-fallback", Emotion: policy.EmotionConfused,
+			Actions: []policy.PlannedAction{}, Reply: "我只能控制智能家居设备和场景，无法操作电脑或应用。",
+		})
+		return
+	}
 	defer s.butlerSessions.appendTurn(userID, conversationID, utterance)
 
 	devices, err := s.buildDeviceSnapshots(r.Context())
@@ -301,7 +309,7 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 			Source:  source,
 			Actions: make([]policy.PlannedAction, 0),
 			Emotion: policy.EmotionConfused,
-			Reply:   "抱歉，我没太理解这句话。你可以试试下面这些说法：",
+			Reply:   "我只能处理智能家居设备和场景指令。请试试下面这些说法：",
 			Examples: []string{
 				"把客厅空调调到 26 度",
 				"打开客厅主灯",

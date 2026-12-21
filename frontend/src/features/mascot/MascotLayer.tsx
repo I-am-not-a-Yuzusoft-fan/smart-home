@@ -4,7 +4,7 @@ import { toast } from 'sonner'
 import { useThemeStore } from '../../lib/themeStore.ts'
 import { useLiveStore } from '../../store/liveState.ts'
 import ButlerPanel from './ButlerPanel.tsx'
-import { createInitialMascotState, reduceMascot, type MascotEvent } from './director.ts'
+import { createInitialMascotState, homeNotice, reduceMascot, type MascotEvent } from './director.ts'
 import { MascotRenderer } from './MascotRenderers.tsx'
 import { clearSakuraPack, importSakuraFolder, loadSakuraPack, revokeSakuraPack, type LoadedSakuraPack } from './sakuraImport.ts'
 
@@ -17,7 +17,14 @@ import { clearSakuraPack, importSakuraFolder, loadSakuraPack, revokeSakuraPack, 
 export default function MascotLayer() {
   const mascotVisible = useThemeStore((s) => s.mascotVisible)
   const mascotRenderer = useThemeStore((s) => s.mascotRenderer)
-  const live2dModelUrl = useThemeStore((s) => s.live2dModelUrl)
+  const live2d = mascotRenderer === 'live2d'
+  const [offset, setOffset] = useState({ x: 0, y: 0 })
+  const drag = useRef<{ x: number; y: number; moved: boolean } | null>(null)
+  useEffect(() => {
+    const reset = () => setOffset({ x: 0, y: 0 })
+    window.addEventListener('resize', reset)
+    return () => window.removeEventListener('resize', reset)
+  }, [])
 
   const [panelOpen, setPanelOpen] = useState(false)
   const [pack, setPack] = useState<LoadedSakuraPack | null>(null)
@@ -45,7 +52,7 @@ export default function MascotLayer() {
   }, [pack])
 
   useEffect(() => {
-    if (!mascotVisible) {
+    if (!mascotVisible || live2d) {
       setPack((prev) => {
         revokeSakuraPack(prev)
         return null
@@ -66,7 +73,7 @@ export default function MascotLayer() {
     return () => {
       active = false
     }
-  }, [mascotVisible])
+  }, [mascotVisible, live2d])
 
   useEffect(() => {
     return () => {
@@ -89,6 +96,22 @@ export default function MascotLayer() {
     }
     prevConnectedRef.current = connected
   }, [connected, mascotVisible, emit])
+
+  useEffect(() => {
+    if (!mascotVisible) return
+    return useLiveStore.subscribe((next, prev) => {
+      const change = next.lastChange
+      if (change && change !== prev.lastChange) {
+        const { itemId, capabilityKey, value } = change
+        const event = homeNotice(capabilityKey, value, prev.states[`${itemId}:${capabilityKey}`]?.value)
+        if (event) emit(event)
+      }
+      const id = next.latestRunId
+      if (!id || next.runStatuses[id] === prev.runStatuses[id]) return
+      if (next.runStatuses[id] === 'ok') emit({ type: 'COMMAND_OK', summary: '场景执行完成。' })
+      if (next.runStatuses[id] === 'failed') emit({ type: 'COMMAND_REJECTED', reason: '场景执行失败，请查看执行详情。' })
+    })
+  }, [mascotVisible, emit])
 
   // 只读订阅场景运行步骤 note 或拦截 error（例如室外舒适温度说明、守卫拦截）
   const latestRunId = useLiveStore((s) => s.latestRunId)
@@ -149,6 +172,7 @@ export default function MascotLayer() {
   return (
     <div className="pointer-events-none fixed bottom-4 right-4 z-40 flex flex-col items-end gap-2.5">
       <ButlerPanel
+        live2d={live2d}
         open={panelOpen}
         onClose={() => setPanelOpen(false)}
         onMascotEvent={emit}
@@ -157,12 +181,20 @@ export default function MascotLayer() {
         onClearPack={handleClearPack}
       />
 
-      <div className="pointer-events-auto relative flex items-end gap-2">
+      <div className="pointer-events-auto relative flex items-end gap-2"
+        style={live2d && !panelOpen ? { transform: `translate(${offset.x}px, ${offset.y}px)` } : undefined}>
         {/* 实时气泡 */}
         {mascot.bubble && !panelOpen ? (
           <div
-            className="mb-2 max-w-[240px] rounded-2xl rounded-br-sm border border-border-default bg-bg-surface/95 px-3 py-2 text-xs leading-relaxed text-text-primary shadow-lg"
-            style={{ backdropFilter: 'blur(var(--glass-blur, 12px))' }}
+            style={live2d ? {
+              position: 'absolute',
+              right: Math.min(innerWidth - Math.min(220, innerWidth - 40) - 32 + offset.x, 0),
+              width: Math.min(220, innerWidth - 40),
+              maxHeight: offset.y < -150 ? 136 : Math.max(45, Math.min(136, innerHeight - 236 + offset.y)),
+              overflowY: 'auto',
+              bottom: offset.y < -150 ? -135 : Math.min(210, innerHeight - 65 + offset.y),
+            } : undefined}
+            className="z-10 mb-2 max-w-[240px] rounded-2xl rounded-br-sm border border-border-default bg-bg-surface/95 px-3 py-2 text-xs leading-relaxed text-text-primary shadow-lg"
           >
             {mascot.bubble}
           </div>
@@ -171,10 +203,30 @@ export default function MascotLayer() {
         {/* 看板娘立绘按钮 */}
         <button
           type="button"
-          onClick={() => setPanelOpen((v) => !v)}
+          onPointerDown={e => {
+            drag.current = null
+            if (!live2d || panelOpen || e.button !== 0 || !e.isPrimary) return
+            e.currentTarget.setPointerCapture(e.pointerId)
+            drag.current = { x: e.clientX - offset.x, y: e.clientY - offset.y, moved: false }
+          }}
+          onPointerMove={e => {
+            const start = drag.current
+            if (!start || !e.currentTarget.hasPointerCapture(e.pointerId)) return
+            const x = e.clientX - start.x, y = e.clientY - start.y
+            if (!start.moved && Math.hypot(x - offset.x, y - offset.y) < 5) return
+            start.moved = true
+            setOffset({
+              x: Math.min(0, Math.max(192 - innerWidth, x)),
+              y: Math.min(0, Math.max(232 - innerHeight, y)),
+            })
+          }}
+          onClick={e => {
+            if (!e.detail || !drag.current?.moved) setPanelOpen(v => !v)
+            drag.current = null
+          }}
           aria-label={panelOpen ? '收起智能管家' : '打开智能管家'}
-          className="group relative flex h-24 w-24 items-end justify-center rounded-2xl border border-border-default/80 bg-bg-surface/85 p-1 shadow-xl transition-transform hover:scale-[1.03] active:scale-[0.98]"
-          style={{ backdropFilter: 'blur(var(--glass-blur, 12px))' }}
+          className={live2d ? (panelOpen ? "relative h-24 w-[77px]" : "relative h-[200px] w-40 touch-none cursor-grab active:cursor-grabbing") : "group relative flex h-24 w-24 items-end justify-center rounded-2xl border border-border-default/80 bg-bg-surface/85 p-1 shadow-xl transition-transform hover:scale-[1.03] active:scale-[0.98]"}
+          style={live2d ? undefined : { backdropFilter: 'blur(var(--glass-blur, 12px))' }}
         >
           <MascotRenderer
             mood={mascot.mood}
@@ -182,7 +234,6 @@ export default function MascotLayer() {
             nodTick={mascot.nodTick}
             pack={pack}
             rendererKind={mascotRenderer}
-            live2dModelUrl={live2dModelUrl}
           />
           <span className="absolute -left-1.5 -top-1.5 flex items-center gap-0.5 rounded-full bg-accent px-1.5 py-0.5 text-[10px] font-medium text-white shadow">
             <Sparkles className="h-2.5 w-2.5" />

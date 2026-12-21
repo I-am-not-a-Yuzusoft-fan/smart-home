@@ -133,3 +133,13 @@ python3 scripts/check-docs.py
   - [03-概要设计说明书](docs/deliverables/03-概要设计说明书.md)
   - [04-详细设计说明书](docs/deliverables/04-详细设计说明书.md)
 - `THIRD_PARTY.md` — 开源字体/图标/3D/贴图与依赖署名清单
+
+## 夜乃樱 Live2D 管家
+
+![夜乃樱温度提醒](docs/yoruno-preview.png)
+
+角色资源不随仓库分发。将已授权的夜乃樱角色包中 `live2d/` 下的全部内容复制到 `frontend/public/yoruno/`，保留已有的 Cubism Core 文件。确认 `frontend/public/yoruno/model.model3.json` 存在，生产部署请在复制后重新构建。
+
+在顶栏「外观皮肤与看板娘设置」中打开看板娘，选择 Live2D。拖动角色可临时调整位置，单击打开原有管家面板。默认保留立绘，WebGL 或模型加载失败时也显示立绘。无需启动桌宠、安装 .NET 或填写模型 URL。
+
+角色只读取管家结果及实时家居事件。门磁打开、温度上升至 35 ℃、湿度上升至 80% 时会提醒。设备若上报布尔型 `smoke`、`water_leak`、`online` 增量，也能触发相应提醒。演示设备未提供这三种上报。首次快照不触发提醒。控制仍经原有 Go 策略、白名单和确认流程。

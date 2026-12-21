@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { motion } from 'motion/react'
 import type { MascotRendererKind } from '../../lib/themeStore.ts'
 import type { MascotMood } from './director.ts'
@@ -10,7 +10,6 @@ type RendererProps = {
   nodTick: number
   pack: LoadedSakuraPack | null
   rendererKind: MascotRendererKind
-  live2dModelUrl: string
 }
 
 /**
@@ -185,19 +184,31 @@ function SpineRenderer(props: RendererProps) {
   )
 }
 
-/**
- * 可选 Live2D URL 扩展槽：未填 URL 或加载失败时静默降级为 SpriteRenderer。
- */
 function Live2DRenderer(props: RendererProps) {
-  const hasUrl = props.live2dModelUrl.trim().length > 0
+  const canvas = useRef<HTMLCanvasElement>(null)
+  const pose = useRef(props)
+  const [ready, setReady] = useState(false)
+  useEffect(() => { pose.current = props }, [props])
+  useEffect(() => {
+    const controller = new AbortController()
+    const { signal } = controller
+    const fail = (error: unknown) => {
+      if (signal.aborted) return
+      controller.abort()
+      setReady(false)
+      console.warn('夜乃樱加载失败，已切换为立绘', error)
+    }
+    void import('./yoruno.ts').then(async ({ mountYoruno }) => {
+      if (signal.aborted) return
+      await mountYoruno(canvas.current!, () => pose.current, signal, fail)
+      if (!signal.aborted) setReady(true)
+    }).catch(fail)
+    return () => controller.abort()
+  }, [])
   return (
     <div className="relative h-full w-full">
-      <SpriteRenderer mood={props.mood} speaking={props.speaking} nodTick={props.nodTick} pack={props.pack} />
-      {!hasUrl ? (
-        <span className="pointer-events-none absolute bottom-1 left-1/2 -translate-x-1/2 whitespace-nowrap rounded bg-black/65 px-1.5 py-0.5 text-[9px] text-white">
-          未填 Live2D URL · 立绘兜底
-        </span>
-      ) : null}
+      {!ready && <SpriteRenderer {...props} />}
+      <canvas ref={canvas} aria-hidden="true" className="pointer-events-none absolute inset-0 h-full w-full" />
     </div>
   )
 }

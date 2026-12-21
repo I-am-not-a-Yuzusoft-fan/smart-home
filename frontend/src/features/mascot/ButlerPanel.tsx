@@ -61,6 +61,7 @@ type Props = {
   open: boolean
   onClose: () => void
   onMascotEvent: (ev: MascotEvent) => void
+  live2d: boolean
   pack: LoadedSakuraPack | null
   onImportFolder: (files: FileList) => Promise<void>
   onClearPack: () => Promise<void>
@@ -82,6 +83,7 @@ export default function ButlerPanel({
   open,
   onClose,
   onMascotEvent,
+  live2d,
   pack,
   onImportFolder,
   onClearPack,
@@ -298,7 +300,7 @@ export default function ButlerPanel({
           </div>
           <div className="min-w-0">
             <div className="truncate text-xs font-semibold text-text-primary">
-              {pack?.name ?? '智能管家 · 小樱'}
+              {live2d ? '智能管家 · 夜乃樱' : pack?.name ?? '智能管家 · 小樱'}
             </div>
             <div className="flex items-center gap-1.5 text-[10px] text-text-muted">
               <span
@@ -333,33 +335,36 @@ export default function ButlerPanel({
             <span>测速</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => folderInputRef.current?.click()}
-            title="导入本地 sakura/ 立绘文件夹（仅存于本机 IndexedDB）"
-            className="flex h-7 w-7 items-center justify-center rounded-md border border-border-default bg-bg-app text-text-secondary hover:bg-bg-subtle"
-          >
-            <FolderUp className="h-3.5 w-3.5" />
-          </button>
-          <input
-            ref={folderInputRef}
-            type="file"
-            multiple
-            // @ts-expect-error webkitdirectory is supported by Chromium/WebKit/Gecko
-            webkitdirectory=""
-            className="hidden"
-            onChange={async (e) => {
-              const files = e.target.files
-              if (!files || files.length === 0) return
-              try {
-                await onImportFolder(files)
-              } finally {
-                e.target.value = ''
-              }
-            }}
-          />
-
-          {pack?.source === 'indexeddb' ? (
+          {!live2d && (
+            <>
+              <button
+                type="button"
+                onClick={() => folderInputRef.current?.click()}
+                title="导入本地 sakura/ 立绘文件夹（仅存于本机 IndexedDB）"
+                className="flex h-7 w-7 items-center justify-center rounded-md border border-border-default bg-bg-app text-text-secondary hover:bg-bg-subtle"
+              >
+                <FolderUp className="h-3.5 w-3.5" />
+              </button>
+              <input
+                ref={folderInputRef}
+                type="file"
+                multiple
+                // @ts-expect-error webkitdirectory is supported by Chromium/WebKit/Gecko
+                webkitdirectory=""
+                className="hidden"
+                onChange={async (e) => {
+                  const files = e.target.files
+                  if (!files || files.length === 0) return
+                  try {
+                    await onImportFolder(files)
+                  } finally {
+                    e.target.value = ''
+                  }
+                }}
+              />
+            </>
+          )}
+          {!live2d && pack?.source === 'indexeddb' ? (
             <button
               type="button"
               onClick={() => void onClearPack()}

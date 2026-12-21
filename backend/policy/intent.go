@@ -592,3 +592,14 @@ func toFloat64(v any) (float64, bool) {
 		return 0, false
 	}
 }
+
+// IsDesktopRequest 在进入模型解析前拦截明确的桌面目标。设备授权仍由本地白名单负责。
+func IsDesktopRequest(text string) bool {
+	text = strings.ToLower(text)
+	for _, target := range []string{"微信", "浏览器", "电脑桌面", "文件夹", "删除文件", "终端命令", "命令行", "powershell", "cmd.exe", "chrome.exe", "运行脚本", "打开应用"} {
+		if strings.Contains(text, target) {
+			return true
+		}
+	}
+	return false
+}

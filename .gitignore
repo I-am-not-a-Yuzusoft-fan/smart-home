@@ -68,3 +68,7 @@ mattpocock-skills-zh/
 
 # 本地自有角色立绘与商业 Spine 运行时（零版权资产入公仓）
 frontend/public/mascots/local/
+
+# Steam Workshop character assets are installed locally.
+/frontend/public/yoruno/*
+!/frontend/public/yoruno/live2dcubismcore.min.js

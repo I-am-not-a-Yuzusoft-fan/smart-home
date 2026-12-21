@@ -41,3 +41,9 @@
 ## 4. 原创程序化模型与 2D 俯视矢量图例
 
 其余智能家居设备（吸顶灯、氛围灯带、空调、旋转落地扇、双开窗帘、电动推窗器、智能门锁、加湿器、空气净化器、智能插座、4 类传感器）及运行时自定义类型（FR-2.4）的 3D 复合模型与 2D 建筑俯视矢量图例均为本仓库原创代码生成（MIT）。
+
+## 夜乃樱 Web 渲染
+
+- `frontend/public/yoruno/` 的角色资源来自本地 AI 桌宠项目的夜乃樱角色包，仅复制 Live2D 模型及其依赖。未确认模型的公开再分发许可，公开发布前请核对原作者授权。
+- [Live2D Cubism Core for Web](https://cubism.live2d.com/sdk-web/cubismcore/live2dcubismcore.min.js) 存放在该目录，保留原始版权声明及许可链接。
+- 前端使用 [PixiJS](https://github.com/pixijs/pixijs) 和 [pixi-live2d-display](https://github.com/guansss/pixi-live2d-display) 的 Cubism 适配器。

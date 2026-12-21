@@ -8,7 +8,6 @@ import {
 } from '../../lib/themeStore.ts'
 import { cn } from '../../lib/utils.ts'
 import { Button } from '../ui/button.tsx'
-import { Input } from '../ui/input.tsx'
 import { Label } from '../ui/label.tsx'
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover.tsx'
 import { Slider } from '../ui/slider.tsx'
@@ -32,12 +31,10 @@ export default function ThemeCustomizerPopover() {
   const wallpaperUrl = useThemeStore((s) => s.wallpaperUrl)
   const mascotVisible = useThemeStore((s) => s.mascotVisible)
   const mascotRenderer = useThemeStore((s) => s.mascotRenderer)
-  const live2dModelUrl = useThemeStore((s) => s.live2dModelUrl)
   const setTheme = useThemeStore((s) => s.setTheme)
   const setOverrides = useThemeStore((s) => s.setOverrides)
   const setMascotVisible = useThemeStore((s) => s.setMascotVisible)
   const setMascotRenderer = useThemeStore((s) => s.setMascotRenderer)
-  const setLive2dModelUrl = useThemeStore((s) => s.setLive2dModelUrl)
   const uploadWallpaper = useThemeStore((s) => s.uploadWallpaper)
   const clearWallpaper = useThemeStore((s) => s.clearWallpaper)
   const resetAll = useThemeStore((s) => s.resetAll)
@@ -250,12 +247,7 @@ export default function ThemeCustomizerPopover() {
               </div>
 
               {mascotRenderer === 'live2d' ? (
-                <Input
-                  value={live2dModelUrl}
-                  onChange={(e) => setLive2dModelUrl(e.target.value)}
-                  placeholder="输入开源 .model3.json URL（留空回退立绘）"
-                  className="h-7 text-[11px]"
-                />
+                <p className="text-[11px] text-text-muted">夜乃樱 · 拖动调整位置，点击打开管家</p>
               ) : null}
             </div>
           ) : null}
