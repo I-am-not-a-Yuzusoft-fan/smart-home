@@ -96,6 +96,9 @@ func (s *FileTokenStore) SetToken(deviceID, token string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
+	if err := restrictCredentialPath(dir, 0o700); err != nil {
+		return fmt.Errorf("限制凭据目录访问失败: %w", err)
+	}
 	encoded, err := json.MarshalIndent(tokens, "", "  ")
 	if err != nil {
 		return err
@@ -111,9 +114,11 @@ func (s *FileTokenStore) SetToken(deviceID, token string) error {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
 	}
-	if err := tmp.Chmod(0o600); err != nil {
+	// Apply access controls before writing any secret bytes. On Windows, chmod
+	// does not provide Unix-style owner-only permissions.
+	if err := restrictCredentialPath(tmpName, 0o600); err != nil {
 		cleanup()
-		return err
+		return fmt.Errorf("限制凭据文件访问失败: %w", err)
 	}
 	if _, err := tmp.Write(encoded); err != nil {
 		cleanup()
@@ -131,5 +136,5 @@ func (s *FileTokenStore) SetToken(deviceID, token string) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	return os.Chmod(s.Path, 0o600)
+	return restrictCredentialPath(s.Path, 0o600)
 }

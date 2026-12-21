@@ -877,6 +877,7 @@ export type ButlerParseResult = {
   emotion: ButlerEmotion
   reply: string
   examples?: string[]
+  dangerousOperation?: { token: string; target: string; count: number }
 }
 
 export type ButlerExecuteItemResult = {
@@ -928,6 +929,8 @@ export const probeButler = () =>
 /** 解析自然语言指令（外部 LLM 或本地关键词降级 + 本地白名单/指代/歧义/高危校验）。 */
 export const parseButler = (input: {
   utterance: string
+  conversationId: string
+  allowExternalLLM?: boolean
   forceFallback?: boolean
   clarifyItemId?: string
 }) =>
@@ -939,7 +942,9 @@ export const parseButler = (input: {
 /** 下发用户确认后的智能管家指令（经统一控制层 CommandHandler 执行）。 */
 export const executeButler = (input: {
   actions: Array<{ itemId: string; capabilityKey: string; value: unknown }>
+  conversationId?: string
   confirmedHighRisk?: boolean
+  deleteToken?: string
 }) =>
   request<ButlerExecuteResult>('/api/butler/execute', {
     method: 'POST',

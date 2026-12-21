@@ -123,6 +123,7 @@ func main() {
 	srv.SetModeRunner(modeRunner)
 	llmClient := policy.NewLLMClient(policy.LoadLLMConfigFromEnv())
 	srv.SetButler(itemstore.NewButlerStore(pool), llmClient)
+	srv.StartButlerSessionCleanup(ctx)
 	srv.SetMijiaQR(mijialan.NewQRSessionManager(mijialan.NewXiaomiCloudClient()), tokenStore)
 	if llmClient.Configured() {
 		log.Info("智能管家已启用外部 LLM", "model", llmClient.Model())

@@ -10,12 +10,12 @@ import (
 
 // 看板娘 6 种标准情绪（对齐本地 sakura/character.json）
 const (
-	EmotionNeutral   = "中性"
+	EmotionNeutral    = "中性"
 	EmotionDispleased = "不满"
-	EmotionShy       = "害羞"
-	EmotionRequest   = "请求"
-	EmotionConfused  = "困惑"
-	EmotionSurprised = "惊讶"
+	EmotionShy        = "害羞"
+	EmotionRequest    = "请求"
+	EmotionConfused   = "困惑"
+	EmotionSurprised  = "惊讶"
 )
 
 // NormalizeEmotion 将任意情绪标签归一化到 6 种标准情绪。
@@ -93,21 +93,28 @@ type ClarifyOption struct {
 
 // IntentResolution 是策略层对一条自然语言指令的完整判定结果。
 type IntentResolution struct {
-	Status          string          `json:"status"` // confirm | clarify | rejected | unparseable
-	Source          string          `json:"source"` // deepseek | keyword-fallback
-	Intent          ParsedIntent    `json:"intent"`
-	Actions         []PlannedAction `json:"actions"`
-	ClarifyOptions  []ClarifyOption `json:"clarifyOptions,omitempty"`
-	HighRisk        bool            `json:"highRisk"`
-	HighRiskReason  string          `json:"highRiskReason,omitempty"`
-	Emotion         string          `json:"emotion"`
-	Reply           string          `json:"reply"`
-	Examples        []string        `json:"examples,omitempty"`
+	Status             string              `json:"status"` // confirm | clarify | rejected | unparseable
+	Source             string              `json:"source"` // deepseek | keyword-fallback
+	Intent             ParsedIntent        `json:"intent"`
+	Actions            []PlannedAction     `json:"actions"`
+	ClarifyOptions     []ClarifyOption     `json:"clarifyOptions,omitempty"`
+	HighRisk           bool                `json:"highRisk"`
+	HighRiskReason     string              `json:"highRiskReason,omitempty"`
+	Emotion            string              `json:"emotion"`
+	Reply              string              `json:"reply"`
+	Examples           []string            `json:"examples,omitempty"`
+	DangerousOperation *DangerousOperation `json:"dangerousOperation,omitempty"`
+}
+
+type DangerousOperation struct {
+	Token  string `json:"token"`
+	Target string `json:"target"`
+	Count  int    `json:"count"`
 }
 
 var (
-	reNumber = regexp.MustCompile(`(-?\d+(?:\.\d+)?)`)
-	knownRooms = []string{"客厅", "主卧", "次卧", "卧室", "书房", "厨房", "卫生间", "阳台", "走廊"}
+	reNumber      = regexp.MustCompile(`(-?\d+(?:\.\d+)?)`)
+	knownRooms    = []string{"客厅", "主卧", "次卧", "卧室", "书房", "厨房", "卫生间", "阳台", "走廊"}
 	deviceAliases = []struct {
 		keyword string
 		canon   string
@@ -164,6 +171,9 @@ func KeywordParse(utterance string) (ParsedIntent, bool) {
 	// 3. 高危删除/清空意图（FR-8.5 类 3）
 	if strings.Contains(text, "删除") || strings.Contains(text, "清空") || strings.Contains(text, "移除") {
 		intent.Action = "delete"
+		if strings.Contains(text, "设备") && intent.Room != "" {
+			intent.Batch = true
+		}
 		intent.Device = extractDeviceKeyword(text)
 		intent.Emotion = EmotionSurprised
 		return intent, true
@@ -291,11 +301,11 @@ func ResolveIntent(parsed ParsedIntent, source string, devices []DeviceSnapshot,
 
 	// 高危类别 3：删除 / 清空操作（FR-8.5）
 	if parsed.Action == "delete" {
-		res.Status = "confirm"
+		res.Status = "rejected"
 		res.HighRisk = true
-		res.HighRiskReason = "检测到删除或清空类高危指令，出于安全保护，请在对应管理界面手动确认后再执行。"
+		res.HighRiskReason = "无法安全识别要删除的对象，请指定设备名称或房间。"
 		res.Emotion = EmotionSurprised
-		res.Reply = "这属于删除/覆盖类高危操作，我不能直接替你删掉，请二次确认或前往管理面板操作。"
+		res.Reply = "请明确指定一台设备名称，或指定房间清空设备；无法确认目标时不会执行删除。"
 		return res
 	}
 
