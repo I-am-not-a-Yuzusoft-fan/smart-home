@@ -1215,6 +1215,32 @@ paths:
     post:
       operationId: executeButler
       summary: 下发用户确认后的智能管家指令（经统一控制层 CommandHandler 执行）
+      description: 常规控制指令经 actions 逐条下发；危险删除操作须传入 conversationId、confirmedHighRisk=true 与账号绑定的一次性 deleteToken，非管理员返回 403、目标已变化返回 409。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                actions:
+                  type: array
+                  items:
+                    type: object
+                    required: [itemId, capabilityKey]
+                    properties:
+                      itemId:
+                        type: string
+                      capabilityKey:
+                        type: string
+                      value: {}
+                confirmedHighRisk:
+                  type: boolean
+                conversationId:
+                  type: string
+                  maxLength: 80
+                deleteToken:
+                  type: string
       responses:
         "200":
           description: 逐条执行结果（ok / partial / rejected）
@@ -1222,6 +1248,10 @@ paths:
           $ref: "#/components/responses/InvalidRequest"
         "401":
           $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
 
   /api/butler/suggestions:
     get:

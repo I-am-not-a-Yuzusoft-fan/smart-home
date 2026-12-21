@@ -29,19 +29,28 @@ import {
 import type { MascotEvent } from './director.ts'
 import type { LoadedSakuraPack } from './sakuraImport.ts'
 
-const CHAT_STORAGE_KEY = 'smarthome:butler-chat-v1'
-const CONVERSATION_KEY = 'smarthome:butler-conversation-v1'
-const EXTERNAL_LLM_CONSENT_KEY = 'smarthome:butler-external-llm-consent-v1'
+const chatKey = (scope: string) => `smarthome:butler-chat-v2:${scope}`
+const conversationKey = (scope: string) => `smarthome:butler-conversation-v2:${scope}`
+const externalLLMConsentKey = (scope: string) => `smarthome:butler-external-llm-consent-v2:${scope}`
 
-function getConversationId() {
+function getConversationId(scope: string) {
   try {
-    const existing = sessionStorage.getItem(CONVERSATION_KEY)
+    const key = conversationKey(scope)
+    const existing = sessionStorage.getItem(key)
     if (existing) return existing
     const id = crypto.randomUUID()
-    sessionStorage.setItem(CONVERSATION_KEY, id)
+    sessionStorage.setItem(key, id)
     return id
   } catch {
     return crypto.randomUUID()
+  }
+}
+
+function loadConsent(scope: string): boolean {
+  try {
+    return sessionStorage.getItem(externalLLMConsentKey(scope)) === 'true'
+  } catch {
+    return false
   }
 }
 
@@ -58,19 +67,20 @@ type ChatMessage = {
 }
 
 type Props = {
+  live2d?: boolean
   open: boolean
+  userId?: string
   onClose: () => void
   onMascotEvent: (ev: MascotEvent) => void
-  live2d: boolean
   pack: LoadedSakuraPack | null
   onImportFolder: (files: FileList) => Promise<void>
   onClearPack: () => Promise<void>
 }
 
-function loadMessages(): ChatMessage[] {
+function loadMessages(scope: string): ChatMessage[] {
   if (typeof sessionStorage === 'undefined') return []
   try {
-    const raw = sessionStorage.getItem(CHAT_STORAGE_KEY)
+    const raw = sessionStorage.getItem(chatKey(scope))
     if (!raw) return []
     const parsed = JSON.parse(raw) as ChatMessage[]
     return Array.isArray(parsed) ? parsed.slice(-20) : []
@@ -80,24 +90,29 @@ function loadMessages(): ChatMessage[] {
 }
 
 export default function ButlerPanel({
+  live2d = false,
   open,
+  userId,
   onClose,
   onMascotEvent,
-  live2d,
   pack,
   onImportFolder,
   onClearPack,
 }: Props) {
+  const storageScope = userId && userId.trim() ? userId.trim() : 'anon'
   const [tab, setTab] = useState<'chat' | 'habits'>('chat')
-  const [messages, setMessages] = useState<ChatMessage[]>(() => loadMessages())
-  const [conversationId, setConversationId] = useState(() => getConversationId())
-  const [allowExternalLLM, setAllowExternalLLM] = useState(() => {
-    try {
-      return sessionStorage.getItem(EXTERNAL_LLM_CONSENT_KEY) === 'true'
-    } catch {
-      return false
-    }
-  })
+  const [messages, setMessages] = useState<ChatMessage[]>(() => loadMessages(storageScope))
+  const [conversationId, setConversationId] = useState(() => getConversationId(storageScope))
+  const [allowExternalLLM, setAllowExternalLLM] = useState(() => loadConsent(storageScope))
+  const prevScopeRef = useRef(storageScope)
+
+  useEffect(() => {
+    if (prevScopeRef.current === storageScope) return
+    prevScopeRef.current = storageScope
+    setMessages(loadMessages(storageScope))
+    setConversationId(getConversationId(storageScope))
+    setAllowExternalLLM(loadConsent(storageScope))
+  }, [storageScope])
   const [input, setInput] = useState('')
   const [sending, setSending] = useState(false)
   const [executingId, setExecutingId] = useState<string | null>(null)
@@ -115,11 +130,11 @@ export default function ButlerPanel({
 
   useEffect(() => {
     try {
-      sessionStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(messages.slice(-20)))
+      sessionStorage.setItem(chatKey(storageScope), JSON.stringify(messages.slice(-20)))
     } catch {
       // ignore quota errors
     }
-  }, [messages])
+  }, [messages, storageScope])
 
   useEffect(() => {
     if (open && listRef.current) {
@@ -335,36 +350,33 @@ export default function ButlerPanel({
             <span>测速</span>
           </button>
 
-          {!live2d && (
-            <>
-              <button
-                type="button"
-                onClick={() => folderInputRef.current?.click()}
-                title="导入本地 sakura/ 立绘文件夹（仅存于本机 IndexedDB）"
-                className="flex h-7 w-7 items-center justify-center rounded-md border border-border-default bg-bg-app text-text-secondary hover:bg-bg-subtle"
-              >
-                <FolderUp className="h-3.5 w-3.5" />
-              </button>
-              <input
-                ref={folderInputRef}
-                type="file"
-                multiple
-                // @ts-expect-error webkitdirectory is supported by Chromium/WebKit/Gecko
-                webkitdirectory=""
-                className="hidden"
-                onChange={async (e) => {
-                  const files = e.target.files
-                  if (!files || files.length === 0) return
-                  try {
-                    await onImportFolder(files)
-                  } finally {
-                    e.target.value = ''
-                  }
-                }}
-              />
-            </>
-          )}
-          {!live2d && pack?.source === 'indexeddb' ? (
+          <button
+            type="button"
+            onClick={() => folderInputRef.current?.click()}
+            title="导入本地 sakura/ 立绘文件夹（仅存于本机 IndexedDB）"
+            className="flex h-7 w-7 items-center justify-center rounded-md border border-border-default bg-bg-app text-text-secondary hover:bg-bg-subtle"
+          >
+            <FolderUp className="h-3.5 w-3.5" />
+          </button>
+          <input
+            ref={folderInputRef}
+            type="file"
+            multiple
+            // @ts-expect-error webkitdirectory is supported by Chromium/WebKit/Gecko
+            webkitdirectory=""
+            className="hidden"
+            onChange={async (e) => {
+              const files = e.target.files
+              if (!files || files.length === 0) return
+              try {
+                await onImportFolder(files)
+              } finally {
+                e.target.value = ''
+              }
+            }}
+          />
+
+          {pack?.source === 'indexeddb' ? (
             <button
               type="button"
               onClick={() => void onClearPack()}
@@ -433,7 +445,7 @@ export default function ButlerPanel({
                   setMessages([])
                   const next = crypto.randomUUID()
                   setConversationId(next)
-                  try { sessionStorage.setItem(CONVERSATION_KEY, next) } catch { /* ignore */ }
+                  try { sessionStorage.setItem(conversationKey(storageScope), next) } catch { /* ignore */ }
                 }}
                 title="清空对话"
                 className="text-text-muted hover:text-text-primary"
@@ -464,8 +476,8 @@ export default function ButlerPanel({
                 const allowed = event.target.checked
                 setAllowExternalLLM(allowed)
                 try {
-                  if (allowed) sessionStorage.setItem(EXTERNAL_LLM_CONSENT_KEY, 'true')
-                  else sessionStorage.removeItem(EXTERNAL_LLM_CONSENT_KEY)
+                  if (allowed) sessionStorage.setItem(externalLLMConsentKey(storageScope), 'true')
+                  else sessionStorage.removeItem(externalLLMConsentKey(storageScope))
                 } catch {
                   // Consent applies to this tab even when session storage is unavailable.
                 }

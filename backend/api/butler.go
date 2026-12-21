@@ -41,8 +41,9 @@ const (
 )
 
 type butlerTurn struct {
-	utterance string
-	at        time.Time
+	utterance       string
+	externalConsent bool
+	at              time.Time
 }
 type pendingDeletion struct {
 	userID  uuid.UUID
@@ -133,28 +134,39 @@ func (b *butlerSessionStore) limitSessionsLocked() {
 }
 
 func (b *butlerSessionStore) history(userID uuid.UUID, conversationID string) []string {
+	return b.historyFiltered(userID, conversationID, false)
+}
+
+func (b *butlerSessionStore) historyForExternalLLM(userID uuid.UUID, conversationID string) []string {
+	return b.historyFiltered(userID, conversationID, true)
+}
+
+func (b *butlerSessionStore) historyFiltered(userID uuid.UUID, conversationID string, externalOnly bool) []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.cleanupExpiredLocked(time.Now())
 	key := butlerSessionKey(userID, conversationID)
 	turns := b.turns[key]
+	matched := make([]string, 0, len(turns))
+	for _, turn := range turns {
+		if externalOnly && !turn.externalConsent {
+			continue
+		}
+		matched = append(matched, turn.utterance)
+	}
 	start := 0
-	if len(turns) > 5 {
-		start = len(turns) - 5
+	if len(matched) > 5 {
+		start = len(matched) - 5
 	}
-	out := make([]string, 0, len(turns)-start)
-	for _, turn := range turns[start:] {
-		out = append(out, turn.utterance)
-	}
-	return out
+	return matched[start:]
 }
 
-func (b *butlerSessionStore) appendTurn(userID uuid.UUID, conversationID, utterance string) {
+func (b *butlerSessionStore) appendTurn(userID uuid.UUID, conversationID, utterance string, externalConsent bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.cleanupExpiredLocked(time.Now())
 	key := butlerSessionKey(userID, conversationID)
-	turns := append(b.turns[key], butlerTurn{utterance: utterance, at: time.Now()})
+	turns := append(b.turns[key], butlerTurn{utterance: utterance, externalConsent: externalConsent, at: time.Now()})
 	if len(turns) > 5 {
 		copy(turns, turns[len(turns)-5:])
 		clear(turns[5:])
@@ -188,8 +200,19 @@ func (b *butlerSessionStore) takeDeletion(token string, userID uuid.UUID) (pendi
 	defer b.mu.Unlock()
 	b.cleanupExpiredLocked(time.Now())
 	op, ok := b.deletions[token]
+	if !ok {
+		return pendingDeletion{}, false
+	}
+	if !time.Now().Before(op.expires) {
+		delete(b.deletions, token)
+		return pendingDeletion{}, false
+	}
+	if op.userID != userID {
+		// 他人持 token 尝试越权消费时不得销毁原发起人的令牌
+		return pendingDeletion{}, false
+	}
 	delete(b.deletions, token)
-	return op, ok && op.userID == userID && time.Now().Before(op.expires)
+	return op, true
 }
 
 func (b *butlerSessionStore) get(userID uuid.UUID, conversationID string) policy.SessionContext {
@@ -272,7 +295,8 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	defer s.butlerSessions.appendTurn(userID, conversationID, utterance)
+	externalConsent := req.AllowExternalLLM && !req.ForceFallback
+	defer s.butlerSessions.appendTurn(userID, conversationID, utterance, externalConsent)
 
 	devices, err := s.buildDeviceSnapshots(r.Context())
 	if err != nil {
@@ -286,7 +310,7 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 	parsedOK := false
 
 	if req.AllowExternalLLM && !req.ForceFallback && s.llm != nil && s.llm.Configured() {
-		if p, err := s.llm.ParseUtteranceWithHistory(r.Context(), s.butlerSessions.history(userID, conversationID), utterance); err == nil {
+		if p, err := s.llm.ParseUtteranceWithHistory(r.Context(), s.butlerSessions.historyForExternalLLM(userID, conversationID), utterance); err == nil {
 			parsed = p
 			source = "deepseek"
 			parsedOK = true
@@ -309,7 +333,7 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 			Source:  source,
 			Actions: make([]policy.PlannedAction, 0),
 			Emotion: policy.EmotionConfused,
-			Reply:   "我只能处理智能家居设备和场景指令。请试试下面这些说法：",
+			Reply:   "抱歉，我没太理解这句话。你可以试试下面这些说法：",
 			Examples: []string{
 				"把客厅空调调到 26 度",
 				"打开客厅主灯",
@@ -338,6 +362,17 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 
 	userCtx := s.butlerSessions.get(userID, conversationID)
 	if parsed.Action == "delete" {
+		if acct.Role != "admin" {
+			writeJSON(w, http.StatusOK, policy.IntentResolution{
+				Status:  "rejected",
+				Source:  source,
+				Intent:  parsed,
+				Actions: []policy.PlannedAction{},
+				Emotion: policy.EmotionDispleased,
+				Reply:   "删除设备或场景需要管理员权限。",
+			})
+			return
+		}
 		if strings.Contains(utterance, "场景") || strings.Contains(utterance, "模式") {
 			if s.modes == nil {
 				writeError(w, http.StatusServiceUnavailable, gen.INTERNAL, "场景服务未就绪")
@@ -369,8 +404,12 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		matches := make([]policy.DeviceSnapshot, 0)
-		for _, device := range devices {
-			if parsed.Batch && strings.TrimSpace(parsed.Room) != "" && device.RoomName == parsed.Room {
+		wantRoom := strings.TrimSpace(parsed.Room)
+		for _, device := range targetDevices {
+			if wantRoom != "" && device.RoomName != wantRoom {
+				continue
+			}
+			if parsed.Batch && wantRoom != "" {
 				matches = append(matches, device)
 			} else if parsed.Device != "" && strings.Contains(strings.ToLower(device.Name), strings.ToLower(parsed.Device)) {
 				matches = append(matches, device)
@@ -448,6 +487,10 @@ func (s *Server) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 	if conversationID == "" {
 		conversationID = "default"
 	}
+	if len(conversationID) > 80 {
+		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "conversationId 无效")
+		return
+	}
 	if strings.TrimSpace(req.DeleteToken) != "" {
 		if !req.ConfirmedHighRisk {
 			writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "删除操作必须经过二次确认")
@@ -482,7 +525,11 @@ func (s *Server) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 			}
 			deleted += int(n)
 		}
-		writeJSON(w, http.StatusOK, butlerExecuteResponse{Status: "ok", Emotion: policy.EmotionSurprised, Reply: fmt.Sprintf("已删除%s（%d 个设备）。", op.target, deleted), Results: []butlerExecuteItemResult{}})
+		reply := fmt.Sprintf("已删除%s（%d 个设备）。", op.target, deleted)
+		if len(op.modeIDs) > 0 && len(op.itemIDs) == 0 {
+			reply = fmt.Sprintf("已删除%s（%d 个场景）。", op.target, deleted)
+		}
+		writeJSON(w, http.StatusOK, butlerExecuteResponse{Status: "ok", Emotion: policy.EmotionSurprised, Reply: reply, Results: []butlerExecuteItemResult{}})
 		return
 	}
 	if len(req.Actions) == 0 {

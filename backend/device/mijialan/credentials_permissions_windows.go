@@ -67,6 +67,9 @@ func verifyCredentialPathPermissions(path string, _ os.FileMode) error {
 		if ace == nil {
 			return fmt.Errorf("凭据 ACL 包含无效 ACE")
 		}
+		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			return fmt.Errorf("凭据 ACL 包含非允许类型 ACE (type=%d)", ace.Header.AceType)
+		}
 		actualSID := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
 		if !actualSID.Equals(user.User.Sid) {
 			return fmt.Errorf("凭据 ACL 授权了非当前用户 SID %s (ACE type=%d flags=%d mask=%#x)", actualSID.String(), ace.Header.AceType, ace.Header.AceFlags, ace.Mask)

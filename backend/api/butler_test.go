@@ -31,7 +31,7 @@ func TestButlerSessionHistoryKeepsFiveAndIsolatesConversations(t *testing.T) {
 	user := uuid.New()
 	otherUser := uuid.New()
 	for i := 0; i < 6; i++ {
-		store.appendTurn(user, "chat-a", fmt.Sprintf("turn-%d", i))
+		store.appendTurn(user, "chat-a", fmt.Sprintf("turn-%d", i), true)
 	}
 	history := store.history(user, "chat-a")
 	if len(history) != 5 || history[0] != "turn-1" || history[4] != "turn-5" {
@@ -42,6 +42,20 @@ func TestButlerSessionHistoryKeepsFiveAndIsolatesConversations(t *testing.T) {
 	}
 	if got := store.history(otherUser, "chat-a"); len(got) != 0 {
 		t.Fatalf("user history leaked: %#v", got)
+	}
+
+	// Verify cross-user takeDeletion does NOT burn the owner's token.
+	tok := store.stageDeletion(pendingDeletion{
+		userID:  user,
+		itemIDs: []uuid.UUID{uuid.New()},
+		target:  "客厅灯",
+		expires: time.Now().Add(time.Minute),
+	})
+	if _, ok := store.takeDeletion(tok, otherUser); ok {
+		t.Fatal("otherUser must not consume owner's delete token")
+	}
+	if op, ok := store.takeDeletion(tok, user); !ok || op.target != "客厅灯" {
+		t.Fatalf("owner's delete token must remain intact after rejected cross-user attempt, got ok=%v op=%+v", ok, op)
 	}
 }
 
@@ -276,8 +290,16 @@ func TestButlerOnlyCallsExternalLLMAfterExplicitConsent(t *testing.T) {
 	if calls != 1 || withConsent.Source != "deepseek" {
 		t.Fatalf("explicit consent did not enable external LLM: calls=%d source=%s", calls, withConsent.Source)
 	}
-	if len(sentMessages) != 3 || sentMessages[1].Content != "记住我喜欢暖色灯" || sentMessages[2].Content != "打开客厅主灯" {
-		t.Fatalf("external request did not include the latest prior user input: %#v", sentMessages)
+	// Unconsented local turns must NEVER be retroactively sent to external LLM when consent is toggled on later.
+	if len(sentMessages) != 2 || sentMessages[1].Content != "打开客厅主灯" {
+		t.Fatalf("unconsented turn leaked into external LLM request: %#v", sentMessages)
+	}
+	secondConsent := parse(`{"utterance":"调暗一点","conversationId":"consent-test","allowExternalLLM":true}`)
+	if calls != 2 || secondConsent.Source != "deepseek" {
+		t.Fatalf("second consented call failed: calls=%d source=%s", calls, secondConsent.Source)
+	}
+	if len(sentMessages) != 3 || sentMessages[1].Content != "打开客厅主灯" || sentMessages[2].Content != "调暗一点" {
+		t.Fatalf("external request did not include prior consented turn: %#v", sentMessages)
 	}
 }
 
@@ -498,6 +520,38 @@ func TestButlerEndpointsEndToEnd(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &report)
 	if len(report.Suggestions) != 0 {
 		t.Fatalf("expected 0 suggestions after dismiss, got %d", len(report.Suggestions))
+	}
+
+	// Non-admin delete must be rejected at parse time without staging a token.
+	memberAcct := Account{
+		ID:          openapi_types.UUID(uuid.New()),
+		Username:    "member",
+		DisplayName: "成员",
+		Role:        "member",
+	}
+	memberSrv := New(&fakeButlerAccounts{acct: memberAcct}, &fakeButlerPlanStore{}, &fakeButlerItemTypeStore{}, &fakeButlerItemStore{}, &fakeButlerCommandHandler{}, NewSessionCodec("test-secret", time.Hour), false, "test", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	memberRouter := memberSrv.Router()
+	memberCookie := &http.Cookie{Name: SessionCookieName, Value: NewSessionCodec("test-secret", time.Hour).Sign(memberAcct.ID)}
+	mReq := httptest.NewRequest(http.MethodPost, "/api/butler/parse", strings.NewReader(`{"utterance":"删除客厅空调","conversationId":"member-del"}`))
+	mReq.Header.Set("Content-Type", "application/json")
+	mReq.Header.Set("X-Requested-With", "fetch")
+	mReq.AddCookie(memberCookie)
+	mRec := httptest.NewRecorder()
+	memberRouter.ServeHTTP(mRec, mReq)
+	var memberRes policy.IntentResolution
+	_ = json.Unmarshal(mRec.Body.Bytes(), &memberRes)
+	if memberRes.Status != "rejected" || memberRes.DangerousOperation != nil {
+		t.Fatalf("expected non-admin delete rejected without token, got %+v", memberRes)
+	}
+
+	// Room-scoped delete must NOT match a device in another room ("删除卧室空调" must not stage "客厅空调").
+	wrongRoomRec := doReq(http.MethodPost, "/api/butler/parse", map[string]any{
+		"utterance": "删除卧室空调", "conversationId": "delete-room-check",
+	})
+	var wrongRoomRes policy.IntentResolution
+	_ = json.Unmarshal(wrongRoomRec.Body.Bytes(), &wrongRoomRes)
+	if wrongRoomRes.DangerousOperation != nil {
+		t.Fatalf("expected no deletion token for non-existent bedroom AC, got %+v", wrongRoomRes)
 	}
 
 	// Destructive natural-language commands require a bound token and a second confirmation.

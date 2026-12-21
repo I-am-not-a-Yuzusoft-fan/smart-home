@@ -208,7 +208,11 @@ function Live2DRenderer(props: RendererProps) {
   return (
     <div className="relative h-full w-full">
       {!ready && <SpriteRenderer {...props} />}
-      <canvas ref={canvas} aria-hidden="true" className="pointer-events-none absolute inset-0 h-full w-full" />
+      <canvas
+        ref={canvas}
+        aria-hidden="true"
+        className={`pointer-events-none absolute inset-0 h-full w-full ${ready ? '' : 'hidden'}`}
+      />
     </div>
   )
 }

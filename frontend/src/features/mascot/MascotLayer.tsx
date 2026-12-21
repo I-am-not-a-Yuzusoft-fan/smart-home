@@ -14,7 +14,7 @@ import { clearSakuraPack, importSakuraFolder, loadSakuraPack, revokeSakuraPack, 
  * 2. 只读订阅 useLiveStore 的连接状态与场景运行 note，驱动情绪与气泡（绝不反向写状态）。
  * 3. 外层容器 pointer-events-none，绝不阻挡户型画布拖拽与点选。
  */
-export default function MascotLayer() {
+export default function MascotLayer({ userId }: { userId?: string }) {
   const mascotVisible = useThemeStore((s) => s.mascotVisible)
   const mascotRenderer = useThemeStore((s) => s.mascotRenderer)
   const live2d = mascotRenderer === 'live2d'
@@ -52,7 +52,7 @@ export default function MascotLayer() {
   }, [pack])
 
   useEffect(() => {
-    if (!mascotVisible || live2d) {
+    if (!mascotVisible) {
       setPack((prev) => {
         revokeSakuraPack(prev)
         return null
@@ -73,7 +73,7 @@ export default function MascotLayer() {
     return () => {
       active = false
     }
-  }, [mascotVisible, live2d])
+  }, [mascotVisible])
 
   useEffect(() => {
     return () => {
@@ -174,6 +174,7 @@ export default function MascotLayer() {
       <ButlerPanel
         live2d={live2d}
         open={panelOpen}
+        userId={userId}
         onClose={() => setPanelOpen(false)}
         onMascotEvent={emit}
         pack={pack}

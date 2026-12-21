@@ -136,9 +136,7 @@ python3 scripts/check-docs.py
 
 ## 夜乃樱 Live2D 管家
 
-![夜乃樱温度提醒](docs/yoruno-preview.png)
-
-角色资源不随仓库分发。将已授权的夜乃樱角色包中 `live2d/` 下的全部内容复制到 `frontend/public/yoruno/`，保留已有的 Cubism Core 文件。确认 `frontend/public/yoruno/model.model3.json` 存在，生产部署请在复制后重新构建。
+角色资源与 Live2D Cubism Core 运行时均不随公开仓库分发（已加入 `.gitignore`）。将已授权的 `live2dcubismcore.min.js` 及夜乃樱角色包 `live2d/` 下的全部内容复制到本机 `frontend/public/yoruno/`，确认 `frontend/public/yoruno/model.model3.json` 存在；生产部署请在复制后重新构建。
 
 在顶栏「外观皮肤与看板娘设置」中打开看板娘，选择 Live2D。拖动角色可临时调整位置，单击打开原有管家面板。默认保留立绘，WebGL 或模型加载失败时也显示立绘。无需启动桌宠、安装 .NET 或填写模型 URL。
 

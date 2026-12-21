@@ -7,9 +7,22 @@ let eviction: number | undefined
 let core: Promise<void> | undefined
 function loadCore() {
   return core ??= new Promise<void>((resolve, reject) => {
+    if ((window as { Live2DCubismCore?: unknown }).Live2DCubismCore) {
+      resolve()
+      return
+    }
     const script = document.createElement('script')
     script.src = '/yoruno/live2dcubismcore.min.js'
-    script.onload = () => resolve()
+    script.onload = () => {
+      if ((window as { Live2DCubismCore?: unknown }).Live2DCubismCore) {
+        resolve()
+        return
+      }
+      // 防止 Vite SPA 回退返回 200 HTML 时把失败结果永久缓存为已加载
+      core = undefined
+      script.remove()
+      reject(new Error('Cubism Core 未正确导出'))
+    }
     script.onerror = () => {
       core = undefined
       script.remove()
@@ -36,7 +49,7 @@ export async function mountYoruno(canvas: HTMLCanvasElement, pose: () => Pose, s
     if (--users) return
     eviction = window.setTimeout(() => {
       for (const [url, texture] of Object.entries(utils.TextureCache)) {
-        if (url.startsWith('/yoruno/textures/') || url.startsWith(location.origin + '/yoruno/textures/')) {
+        if (url.startsWith('/yoruno/') || url.startsWith(location.origin + '/yoruno/')) {
           texture.destroy(true)
         }
       }
@@ -85,7 +98,9 @@ export async function mountYoruno(canvas: HTMLCanvasElement, pose: () => Pose, s
       const expression = expressions[state.mood]
       if (previous !== expression) {
         previous = expression
-        void model.expression(expression).catch(fail)
+        void model.expression(expression).catch((err) => {
+          console.debug('夜乃樱表情切换跳过', expression, err)
+        })
       }
       if (moved && !reduced.matches) activeUntil = now + 600
       const interactive = now < activeUntil || now - nodStart < 600 || state.speaking
@@ -113,5 +128,8 @@ export async function mountYoruno(canvas: HTMLCanvasElement, pose: () => Pose, s
     if (!document.hidden) frame = requestAnimationFrame(render)
   }, { signal })
   signal.addEventListener('abort', () => cancelAnimationFrame(frame), { once: true })
+  // 即使在后台标签页挂载也先绘制一帧，避免切回前景前画布空白
+  model.update(0)
+  renderer.render(model)
   render(performance.now())
 }

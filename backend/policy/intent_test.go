@@ -102,12 +102,14 @@ func TestKeywordParseAndResolve(t *testing.T) {
 }
 
 func TestDesktopRequest(t *testing.T) {
-	for _, text := range []string{"帮我打开电脑上的微信", "删除全部文件夹", "启动PowerShell"} {
+	for _, text := range []string{"帮我打开电脑上的微信", "删除全部文件夹", "启动PowerShell", "打开浏览器"} {
 		if !IsDesktopRequest(text) {
 			t.Errorf("应拒绝 %s", text)
 		}
 	}
-	if IsDesktopRequest("打开书房电脑插座") {
-		t.Error("家居设备应继续进入白名单解析")
+	for _, text := range []string{"打开书房电脑插座", "打开电脑桌面台灯", "关闭卧室主灯"} {
+		if IsDesktopRequest(text) {
+			t.Errorf("家居设备应继续进入白名单解析: %s", text)
+		}
 	}
 }
