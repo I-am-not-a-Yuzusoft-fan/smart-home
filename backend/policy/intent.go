@@ -592,3 +592,19 @@ func toFloat64(v any) (float64, bool) {
 		return 0, false
 	}
 }
+
+// IsDesktopRequest 在进入模型解析前拦截明确的桌面目标；若句子同时包含明确家居设备/场景词则放行给白名单校验。
+func IsDesktopRequest(text string) bool {
+	text = strings.ToLower(text)
+	for _, homeNoun := range []string{"台灯", "灯带", "主灯", "吊灯", "床头灯", "灯", "插座", "开关", "空调", "窗帘", "风扇", "电视", "加湿器", "净化器", "门锁", "推窗器", "传感器", "门磁", "场景", "模式"} {
+		if strings.Contains(text, homeNoun) {
+			return false
+		}
+	}
+	for _, target := range []string{"微信", "浏览器", "电脑桌面", "文件夹", "删除文件", "终端命令", "命令行", "powershell", "cmd.exe", "chrome.exe", "运行脚本", "打开应用"} {
+		if strings.Contains(text, target) {
+			return true
+		}
+	}
+	return false
+}

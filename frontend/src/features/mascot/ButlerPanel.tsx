@@ -67,6 +67,7 @@ type ChatMessage = {
 }
 
 type Props = {
+  live2d?: boolean
   open: boolean
   userId?: string
   onClose: () => void
@@ -89,6 +90,7 @@ function loadMessages(scope: string): ChatMessage[] {
 }
 
 export default function ButlerPanel({
+  live2d = false,
   open,
   userId,
   onClose,
@@ -313,7 +315,7 @@ export default function ButlerPanel({
           </div>
           <div className="min-w-0">
             <div className="truncate text-xs font-semibold text-text-primary">
-              {pack?.name ?? '智能管家 · 小樱'}
+              {live2d ? '智能管家 · 夜乃樱' : pack?.name ?? '智能管家 · 小樱'}
             </div>
             <div className="flex items-center gap-1.5 text-[10px] text-text-muted">
               <span

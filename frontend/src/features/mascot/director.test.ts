@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { createInitialMascotState, reduceMascot } from './director.ts'
+import { createInitialMascotState, homeNotice, reduceMascot } from './director.ts'
 
 describe('MascotDirector state machine', () => {
   it('transitions through thinking -> reply -> idle cleanly', () => {
@@ -41,5 +41,17 @@ describe('MascotDirector state machine', () => {
     s = reduceMascot(s, { type: 'COMMAND_REJECTED', reason: '参数越界' })
     expect(s.mood).toBe('不满')
     expect(s.bubble).toBe('参数越界')
+  })
+})
+
+describe('家居提醒', () => {
+  it('仅在设备状态变化或测量值越过阈值时提醒', () => {
+    expect(homeNotice('temperature', 35, 34)?.type).toBe('BUTLER_REPLY')
+    expect(homeNotice('temperature', 36, 35)).toBeNull()
+    expect(homeNotice('humidity', 85, 70)).toMatchObject({ mood: '惊讶' })
+    expect(homeNotice('open', true, false)).toMatchObject({ mood: '惊讶' })
+    expect(homeNotice('smoke', true, true)).toBeNull()
+    expect(homeNotice('smoke', true, false)).toMatchObject({ mood: '惊讶' })
+    expect(homeNotice('on', true, false)).toBeNull()
   })
 })

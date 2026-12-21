@@ -68,3 +68,6 @@ mattpocock-skills-zh/
 
 # 本地自有角色立绘与商业 Spine 运行时（零版权资产入公仓）
 frontend/public/mascots/local/
+
+# 本地夜乃樱 Live2D 角色资源与 Cubism Core 运行时（零专有资产入公仓）
+/frontend/public/yoruno/*

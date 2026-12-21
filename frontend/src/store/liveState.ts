@@ -25,6 +25,7 @@ export type LiveRunStep = {
 }
 
 type LiveStore = {
+  lastChange?: LiveState
   states: Record<string, LiveState>
   runSteps: Record<string, Record<string, LiveRunStep>>
   runStatuses: Record<string, RunStatus>
@@ -47,7 +48,7 @@ export const useLiveStore = create<LiveStore>((set, get) => ({
   connected: false,
   lastSeq: null,
   setConnected: (connected) => set({ connected }),
-  reset: () => set({ states: {}, runSteps: {}, runStatuses: {}, latestRunId: null, lastSeq: null }),
+  reset: () => set({ states: {}, lastChange: undefined, runSteps: {}, runStatuses: {}, latestRunId: null, lastSeq: null }),
   seedRun: (run) =>
     set((store) => {
       const existing = store.runSteps[run.id] ?? {}
@@ -74,6 +75,7 @@ export const useLiveStore = create<LiveStore>((set, get) => ({
       const states = payload.states ?? []
       set({
         lastSeq: envelope.seq,
+        lastChange: undefined,
         states: Object.fromEntries(states.map((s) => [keyOf(s.itemId, s.capabilityKey), s])),
       })
       return
@@ -81,7 +83,7 @@ export const useLiveStore = create<LiveStore>((set, get) => ({
     if (envelope.type !== 'state' && envelope.type !== 'run_step') return
     // 跳号：漏了消息，丢弃全部本地缓存，交给调用方重连拿新快照与回拉执行详情（§6.3 第 3 条）。
     if (lastSeq !== null && envelope.seq > lastSeq + 1) {
-      set({ states: {}, runSteps: {}, runStatuses: {}, latestRunId: null, lastSeq: null })
+      set({ states: {}, lastChange: undefined, runSteps: {}, runStatuses: {}, latestRunId: null, lastSeq: null })
       return
     }
     // 过期或重复的增量：直接丢弃，绝不回退 lastSeq 也不覆盖更新的值。
@@ -92,6 +94,7 @@ export const useLiveStore = create<LiveStore>((set, get) => ({
       const state = envelope.payload as LiveState
       set((store) => ({
         lastSeq: envelope.seq,
+        lastChange: state,
         states: { ...store.states, [keyOf(state.itemId, state.capabilityKey)]: state },
       }))
       return
