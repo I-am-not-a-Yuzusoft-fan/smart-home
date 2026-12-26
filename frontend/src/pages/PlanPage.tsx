@@ -1,5 +1,5 @@
 import { Loader2, SlidersHorizontal, Sparkles } from 'lucide-react'
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Circle, Group, Image as KonvaImage, Layer, Line, Path, Rect, Stage, Text } from 'react-konva'
 import type Konva from 'konva'
 import { toast } from 'sonner'
@@ -59,11 +59,12 @@ import CommandLogSheet from '../components/workspace/CommandLogSheet.tsx'
 import ImportExportDialog from '../components/workspace/ImportExportDialog.tsx'
 import RoomDeviceList from '../components/workspace/RoomDeviceList.tsx'
 import ShortcutHelpDialog from '../components/workspace/ShortcutHelpDialog.tsx'
-import { resolveRoomTextureSpec, useFloorTextureImages } from '../features/assets/textures.ts'
+import { readImage, resolveRoomTextureSpec, useFloorTextureImages } from '../features/assets/textures.ts'
 import MascotLayer from '../features/mascot/MascotLayer.tsx'
 import ModesPanel from '../features/modes/ModesPanel.tsx'
-import { ItemArtwork2D } from '../features/plan/itemArtwork2d.tsx'
-import { checkItemPlacementCollision, snapFloorItemToWall } from '../features/plan/collision.ts'
+import { placementAt, type Placement } from '../features/plan/placement.ts'
+import { ItemArtwork2D, ItemGraphic } from '../features/plan/itemArtwork2d.tsx'
+import { makeOBB2D, obbsIntersect, type OBB2D } from '../features/plan/collision.ts'
 import { useThemeStore } from '../lib/themeStore.ts'
 import { useCanvasTheme, type CanvasTheme } from '../lib/useCanvasTheme.ts'
 
@@ -77,7 +78,6 @@ import {
   clampWallOffset,
   distanceToPolyline,
   distanceToSegment,
-  nearestWallAnchor,
   pointInPolygon,
   type Pt,
   type Seg,
@@ -98,7 +98,11 @@ import {
   planToImage,
   type UnderlayTransform,
 } from '../features/plan/underlay.ts'
-import { replacePlan, type WallSnapshot } from '../api/client.ts'
+import { usePlanTools } from '../features/plan/usePlanTools.ts'
+import { PlanToolBar, SelectionOverlay, WallBeacon, WallMarkers } from '../features/plan/PlanTools.tsx'
+import { bounds, wallPath } from '../features/plan/selection.ts'
+import { restoreHistory } from '../api/client.ts'
+import { emptyHistory, startPlanSession } from '../api/planSession.ts'
 import { sampleAsFile, syntheticCalibrations, type UnderlaySample } from '../features/plan/samples.ts'
 import { connectLiveState, useLiveStore } from '../store/liveState.ts'
 import { useNow } from '../features/control/useNow.ts'
@@ -135,6 +139,7 @@ const MIN_DRAG_PX = 8
 const ZOOM_MIN = 0.18
 const ZOOM_MAX = 4
 
+type DragPreview = Placement & { moving?: Item }
 type Viewport = { scale: number; x: number; y: number }
 
 /** 墙属性面板的草稿值；一律用字符串，避免"输入 4." 时被数字回写打断。 */
@@ -191,12 +196,13 @@ type SnapResult = { x: number; y: number; guide: Guide }
 export default function PlanPage({ user, onSignedOut }: Props) {
   const hostRef = useRef<HTMLDivElement>(null)
   const stageRef = useRef<Konva.Stage>(null)
-  // 撤销/重做存的是「整份墙快照」而不是操作序列：墙的 id 由服务端生成，
-  // 删了再建会换 id，门窗的 wall_id 与前置的选中态都会断，所以只能整份写回。
-  const [history, setHistory] = useState<{ past: WallSnapshot[][]; future: WallSnapshot[][] }>({
-    past: [],
-    future: [],
-  })
+  const [history, setHistory] = useState(emptyHistory)
+  const [resetOpen, setResetOpen] = useState(false)
+  const [readIssue, setReadIssue] = useState('')
+  const [imageRetry, setImageRetry] = useState(0)
+  useEffect(() => {
+    if (user.role === 'admin') return startPlanSession(setHistory, setReadIssue)
+  }, [user.role, user.id])
   const [showUnderlay, setShowUnderlay] = useState(false)
   // 画布左上角那行操作提示：一开始给新用户看，真开始缩放/平移之后就淡出——
   // 它没有背景，高倍时底下的墙和标注正好从字后面穿过去，看着像字糊在一起。
@@ -228,6 +234,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
     rooms: [],
     openings: [],
     openWalls: 0,
+    openWallIds: [],
     underlay: null,
     staleRooms: [],
     version: 0,
@@ -250,18 +257,20 @@ export default function PlanPage({ user, onSignedOut }: Props) {
       return
     }
     let cancelled = false
-    const img = new window.Image()
-    img.onload = () => {
+    setUnderlayImage(null)
+    void readImage(underlayImageUrl(sha)).then(img => {
       if (!cancelled) setUnderlayImage(img)
-    }
-    img.onerror = () => {
-      if (!cancelled) setUnderlayImage(null)
-    }
-    img.src = underlayImageUrl(sha)
-    return () => {
-      cancelled = true
-    }
-  }, [plan.underlay?.sha256])
+    }).catch(() => {
+      if (!cancelled) setError('底图读取失败，请重新读取')
+    })
+    return () => { cancelled = true }
+  }, [plan.underlay?.sha256, imageRetry])
+
+  useEffect(() => {
+    const online = () => setImageRetry(v => v + 1)
+    window.addEventListener('online', online)
+    return () => window.removeEventListener('online', online)
+  }, [])
 
   /** 底图相关的异步操作都有同一套收尾：置忙、统一报错、复位忙。 */
   const withUnderlayBusy = async (fallback: string, run: () => Promise<void>) => {
@@ -279,26 +288,23 @@ export default function PlanPage({ user, onSignedOut }: Props) {
   const saveUnderlay = (file: File) =>
     withUnderlayBusy('上传底图失败', async () => {
       setPlan(await uploadUnderlay(file))
-      // 换图是一次硬操作：撤销栈里的快照只含墙，回退过去会让人误以为能"撤销换图"。
-      setHistory({ past: [], future: [] })
     })
 
   const dropUnderlay = () =>
     withUnderlayBusy('删除底图失败', async () => {
       await clearUnderlay()
       setPlan(await getPlan())
-      setHistory({ past: [], future: [] })
     })
 
   /** 示例图：上传后若图自带定标点，顺手把比例与应用内真实尺寸对上。 */
   const loadSample = (sample: UnderlaySample) =>
     withUnderlayBusy('示例图加载失败', async () => {
-      const next = await uploadUnderlay(await sampleAsFile(sample))
-      const calibration = (await syntheticCalibrations()).get(sample.path)
-      if (!calibration || !next.underlay) {
-        setPlan(next)
-        return
-      }
+      // 先读齐示例数据，避免定标索引加载失败时底图已经被替换。
+      const file = await sampleAsFile(sample)
+      const calibration = sample.group === 'synthetic' ? (await syntheticCalibrations()).get(sample.path) : undefined
+      const next = await uploadUnderlay(file)
+      setPlan(next)
+      if (!calibration || !next.underlay) return
       const t = transformOf(next.underlay)
       // 钉住第一个标定点，只改比例与平移——和手动定标走同一个函数。
       const anchor = imageToPlan(calibration.p1, t)
@@ -375,7 +381,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('control')
   const [viewMode, setViewMode] = useState<CanvasViewMode>('2d')
   const [showTextures, setShowTextures] = useState(true)
-  const floorTextures = useFloorTextureImages(showTextures && viewMode === '2d')
+  const { loaded: floorTextures, failed: textureError } = useFloorTextureImages(showTextures && viewMode === '2d', imageRetry)
   const [leftOpen, setLeftOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1280 : true))
   const [rightOpen, setRightOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1280 : true))
   const [rightTab, setRightTab] = useState<'modes' | 'device'>('modes')
@@ -433,17 +439,22 @@ export default function PlanPage({ user, onSignedOut }: Props) {
     }
   }, [])
 
+  const loadID = useRef(0)
   const load = useCallback(async () => {
+    const id = ++loadID.current
+    setLoading(true)
+    setReadIssue('')
     try {
       const [nextPlan, nextItems, nextTypes] = await Promise.all([getPlan(), listItems(), listItemTypes()])
+      if (id !== loadID.current) return
       setPlan(nextPlan)
       setItems(nextItems)
       setTypes(nextTypes)
       setError(null)
     } catch (e) {
-      setError(e instanceof Error ? e.message : '读取户型失败')
+      if (id === loadID.current) setReadIssue(e instanceof Error ? e.message : '读取户型失败')
     } finally {
-      setLoading(false)
+      if (id === loadID.current) setLoading(false)
     }
   }, [])
 
@@ -500,6 +511,11 @@ export default function PlanPage({ user, onSignedOut }: Props) {
     const rotatedDevices = [...devices.slice(offset), ...devices.slice(0, offset)]
     return [...furniture, ...rotatedDevices, ...(selected ? [selected] : [])]
   }, [items, selectedItemId, topPhase])
+
+  const labelObstacles = useMemo(() => items.map(item => {
+    const type = typeByKey.get(item.typeKey)
+    return makeOBB2D(item.x, item.y, type?.defaultWidth ?? 60, type?.defaultDepth ?? 60, item.rotation)
+  }), [items, typeByKey])
 
   const topNonSelectedId = [...renderedItems]
     .reverse()
@@ -585,71 +601,36 @@ export default function PlanPage({ user, onSignedOut }: Props) {
     return () => observer.disconnect()
   }, [])
 
+  const restoring = useRef(false)
+  const restore = useCallback(async (action: 'undo' | 'redo' | 'reset') => {
+    if (restoring.current || saving || underlayBusy || loading || readIssue) return
+    if (action === 'undo' && !history.undo || action === 'redo' && !history.redo) return
+    restoring.current = true
+    setSaving(true)
+    try {
+      await restoreHistory(action)
+      cad.clear()
+      setSelectedId(null)
+      setSelectedItemId(null)
+      setSelectedRoomHash(null)
+      setEditing(null)
+      setDraft(null)
+      setBend(null)
+      setGuide({ kind: 'none' })
+      setCalibrating(false)
+      setCalibPoints([])
+      setBindingItem(null)
+      setHomekitBindingItem(null)
+      await load()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '恢复户型失败')
+    } finally {
+      restoring.current = false
+      setSaving(false)
+    }
+  }, [history, load, loading, saving, underlayBusy, readIssue])
+
   /** 让所有墙正好落进视口，四周留 60 px。空户型就回到 1:1 原点。 */
-  const snapshotOf = useCallback(
-    (p: Plan): WallSnapshot[] =>
-      p.walls.map((w) => ({ id: w.id, ax: w.ax, ay: w.ay, bx: w.bx, by: w.by, thickness: w.thickness })),
-    [],
-  )
-
-  /** 记一次「改动前」的快照；新改动会清空重做栈（分叉的历史没有意义）。 */
-  const remember = useCallback(
-    (before: WallSnapshot[]) =>
-      setHistory((h) => ({ past: [...h.past, before].slice(-50), future: [] })),
-    [],
-  )
-
-  /**
-   * 把某一份快照写回服务端。
-   *
-   * 409 表示别处已经改过——这时用旧快照覆盖会静默回滚别人的修改，
-   * 所以重新取全量并清空历史，把冲突摆到用户面前而不是替它做决定。
-   */
-  const applySnapshot = useCallback(
-    async (target: WallSnapshot[]) => {
-      setSaving(true)
-      try {
-        const next = await replacePlan({ version: planRef.current.version, walls: target })
-        setPlan(next)
-        setSelectedId(null)
-        setError(null)
-      } catch (e) {
-        if (e instanceof ApiError && e.status === 409) {
-          setHistory({ past: [], future: [] })
-          try {
-            setPlan(await getPlan())
-          } catch {
-            /* 取不到就保持现状，下一轮再说 */
-          }
-          setError('户型已被别处修改，已刷新到最新状态')
-        } else {
-          setError(e instanceof Error ? e.message : '操作失败')
-        }
-      } finally {
-        setSaving(false)
-      }
-    },
-    [],
-  )
-
-  const undo = useCallback(async () => {
-    const past = history.past
-    if (past.length === 0) return
-    const current = snapshotOf(planRef.current)
-    const target = past[past.length - 1]
-    setHistory({ past: past.slice(0, -1), future: [current, ...history.future].slice(0, 50) })
-    await applySnapshot(target)
-  }, [history.past, history.future, snapshotOf, applySnapshot])
-
-  const redo = useCallback(async () => {
-    const future = history.future
-    if (future.length === 0) return
-    const current = snapshotOf(planRef.current)
-    const target = future[0]
-    setHistory({ past: [...history.past, current].slice(-50), future: future.slice(1) })
-    await applySnapshot(target)
-  }, [history.past, history.future, snapshotOf, applySnapshot])
-
   const fitToContent = useCallback(() => {
     showHint()
     if (plan.corners.length === 0) {
@@ -675,7 +656,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
     }
     // 三级标注画在户型外侧（墙厚/2 + 102px 起），全览必须留出这一圈，
     // 否则最外一排总尺寸会被裁在视口外。132 是「102 + 数字高度 + 余量」。
-    const pad = 120
+    const pad = size.width < 640 || size.height < 540 ? Math.min(size.width, size.height) * 0.10 : 120
     const bw = Math.max(maxX - minX, 1)
     const bh = Math.max(maxY - minY, 1)
     const scale = clamp(Math.min((size.width - pad * 2) / bw, (size.height - pad * 2) / bh), ZOOM_MIN, ZOOM_MAX)
@@ -686,21 +667,63 @@ export default function PlanPage({ user, onSignedOut }: Props) {
     })
   }, [plan.corners, plan.walls, size.height, size.width])
 
-  // 首次读到有内容的户型时自动全览一次；之后用户自己调，不再插手。
+  // 首次打开或跨过窄屏断点时重新全览，普通编辑和缩放保持视角。
+  const compact = size.width < 640
+  useEffect(() => { fittedRef.current = false }, [compact])
   useEffect(() => {
     if (loading || !sizeReady || fittedRef.current || plan.corners.length === 0) return
     fittedRef.current = true
     fitToContent()
   }, [fitToContent, loading, plan.corners.length, sizeReady])
 
+  function focusArea(points: Pt[]) {
+    if (!points.length) return
+    const box = bounds(points)
+    const w = Math.max(1, size.width - 80)
+    const h = Math.max(1, size.height - 208)
+    const scale = clamp(Math.min(w / Math.max(1, box.right - box.left), h / Math.max(1, box.bottom - box.top)), ZOOM_MIN, ZOOM_MAX)
+    setViewport({ scale, x: size.width / 2 - box.x * scale, y: size.height / 2 - 12 - box.y * scale })
+  }
+
+  const editBusy = saving || loading || underlayBusy || !!readIssue
+  const cad = usePlanTools({
+    plan, items, types: typeByKey, active: effectiveMode === 'edit' && viewMode === '2d',
+    busy: editBusy, scale: viewport.scale, singleItem: selectedItemId, singleWall: selectedId,
+    clearSingle: () => { setSelectedId(null); setSelectedItemId(null); setSelectedRoomHash(null) },
+    stopDrawing: () => {
+      pressRef.current = null
+      setDraft(null)
+      setEditing(null)
+      setBend(null)
+      setArcMode(false)
+      setCalibrating(false)
+      setCalibPoints([])
+      setShowUnderlay(false)
+      setGuide({ kind: 'none' })
+    },
+    save: setSaving, load, zoom: focusArea, fit: fitToContent,
+  })
+
+  function locateOpenWalls() {
+    if (!cad.flashing) {
+      const points = plan.walls.filter(w => cad.problems.has(w.id)).flatMap(wallPath)
+      if (points.some(p => {
+        const x = viewport.x + p.x * viewport.scale, y = viewport.y + p.y * viewport.scale
+        return x < 16 || x > size.width - 16 || y < 85 || y > size.height - 110
+      })) focusArea(points)
+    }
+    cad.setFlashing(!cad.flashing)
+  }
+
   // 删墙也支持键盘：选中后按 Delete / Backspace；Esc 取消正在画的墙。
   useEffect(() => {
     function isTyping(target: EventTarget | null) {
       const el = target as HTMLElement | null
-      return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)
+      return !!el && (el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA' || el.isContentEditable)
     }
     function onKey(e: KeyboardEvent) {
-      if (e.code === 'Space' && !isTyping(e.target)) {
+      if (e.defaultPrevented || document.querySelector('[role="alertdialog"], [role="dialog"]')) return
+      if (e.code === 'Space' && !isTyping(e.target) && !(e.target as HTMLElement)?.closest?.('button,select,a')) {
         e.preventDefault()
         setSpaceDown(true)
       }
@@ -711,21 +734,25 @@ export default function PlanPage({ user, onSignedOut }: Props) {
         setGuide({ kind: 'none' })
         return
       }
-      if (isTyping(e.target)) return
+      if (isTyping(e.target) || e.isComposing) return
       // Ctrl/Cmd+Z 撤销，再加 Shift 重做；Ctrl+Y 也认（仅户型编辑模式生效）
+      if (resetOpen) return
       const mod = e.metaKey || e.ctrlKey
       if (effectiveMode === 'edit' && mod && (e.key === 'z' || e.key === 'Z')) {
         e.preventDefault()
-        if (e.shiftKey) void redo()
-        else void undo()
+        if (e.shiftKey) void restore('redo')
+        else void restore('undo')
         return
       }
       if (effectiveMode === 'edit' && mod && (e.key === 'y' || e.key === 'Y')) {
         e.preventDefault()
-        void redo()
+        void restore('redo')
         return
       }
       if (e.key === 'Escape') {
+        if (cad.tool) { cad.cancel(); return }
+        cad.clear()
+        pressRef.current = null
         setCalibrating(false)
         setCalibPoints([])
         setDraft(null)
@@ -742,7 +769,11 @@ export default function PlanPage({ user, onSignedOut }: Props) {
         }
         return
       }
-      if (effectiveMode !== 'edit') return
+      if (effectiveMode !== 'edit' || editBusy || resetOpen) return
+      if (!draft && !editing && !bend && !calibrating && cad.key(e)) {
+        e.preventDefault()
+        return
+      }
       if (e.key !== 'Delete' && e.key !== 'Backspace') return
       if (selectedItemId) {
         void removeItem(selectedItemId)
@@ -764,9 +795,9 @@ export default function PlanPage({ user, onSignedOut }: Props) {
       window.removeEventListener('keyup', onKeyUp)
       window.removeEventListener('blur', onBlur)
     }
-    // removeWall/undo/redo 每次渲染都是新函数，但内部只用 setState 与 props，闭包安全
+    // 删除确认要用最新的门窗和挂墙物品数量。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedId, selectedItemId, history.past.length, history.future.length])
+  }, [selectedId, selectedItemId, effectiveMode, restore, saving, items, plan, resetOpen, cad, editBusy, draft, editing, bend, calibrating])
 
   // 只认"被墙引用"的端点：删墙后留下的孤立端点既不该画出来，也不该被吸附——
   // 否则用户会吸到一个看不见的点上，还以为是 bug。
@@ -1129,6 +1160,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
   }
 
   function onMouseDown(e: Konva.KonvaEventObject<MouseEvent>) {
+    if (effectiveMode === 'edit' && (saving || loading || readIssue || restoring.current)) return
     arcKeyRef.current = e.evt.altKey || e.evt.ctrlKey
     if (bend) {
       const b = bend
@@ -1171,6 +1203,10 @@ export default function PlanPage({ user, onSignedOut }: Props) {
       }
       return
     }
+    if (cad.down(p, e.evt)) {
+      pressRef.current = null
+      return
+    }
     if (e.evt.button === 2) {
       // 右键取消进行中的画线或拖动。
       setDraft(null)
@@ -1198,7 +1234,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
     const roomHash = wallId ? null : roomAt(p.x, p.y)
     pressRef.current = { x: p.x, y: p.y, wallId, roomHash }
     // 按在空白或墙上都算「离开物品」，否则点完物品再画墙，Delete 会删错东西。
-    setSelectedItemId(null)
+    if (!e.evt.shiftKey) setSelectedItemId(null)
 
     const s = snap(p.x, p.y)
     setDraft({ ax: s.x, ay: s.y, bx: s.x, by: s.y })
@@ -1218,6 +1254,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
     }
 
     const p = toWorld(raw)
+    if (cad.tool) { cad.move(p); return }
     if (editing) {
       const anchor = editing.end === 'a' ? { x: editing.bx, y: editing.by } : { x: editing.ax, y: editing.ay }
       // 拖动端点默认自由旋转，只在线段接近水平/垂直时轻轻吸一下（8px）。
@@ -1283,6 +1320,10 @@ export default function PlanPage({ user, onSignedOut }: Props) {
     const raw = stage.getPointerPosition()
     const press = pressRef.current
     pressRef.current = null
+    if (cad.tool) {
+      if (raw) cad.up(toWorld(raw), e.evt)
+      return
+    }
 
     if (editing) {
       const cur = editing
@@ -1303,11 +1344,16 @@ export default function PlanPage({ user, onSignedOut }: Props) {
 
     // 几乎没动 = 点击：点中墙就选中，点空白就取消选中。
     if (moved < MIN_DRAG_PX) {
+      if (e.evt.shiftKey && press.wallId) { cad.toggle(press.wallId, false); return }
+      cad.clear()
+      setSelectedItemId(null)
       setSelectedId(press.wallId)
       // 墙优先：有墙就选墙，没有再看落点有没有踩中房间。
       setSelectedRoomHash(press.wallId ? null : press.roomHash)
       return
     }
+    cad.clear()
+    setSelectedItemId(null)
     // 开始画墙就离开房间面板，否则属性面板会一直压着画布右边。
     setSelectedRoomHash(null)
     if (!d) {
@@ -1355,11 +1401,14 @@ export default function PlanPage({ user, onSignedOut }: Props) {
   }
 
   async function submitWall(d: Draft) {
+    if ([d.ax, d.ay, d.bx, d.by].some(v => !Number.isFinite(v) || v < 0 || v > 5000)) {
+      setError('墙体超出 0–50 米绘图范围，请向画布内移动后重试')
+      return
+    }
     const seq = ++writeSeq.current
     setSaving(true)
     try {
       const before = new Set(plan.walls.map((w) => w.id))
-      const snapshot = snapshotOf(plan)
       // 墙的身份是「端点对 + 弧度」：同端点的直墙与弧墙是两面墙，
       // 半圆阳台的弦墙（带门）和外面那段弧就靠这条共存。
       // 完全相同的墙由服务端按幂等处理，用 X-Wall-Existing 告诉我们。
@@ -1371,7 +1420,6 @@ export default function PlanPage({ user, onSignedOut }: Props) {
         ...(d.arcExtent ? { arcExtent: d.arcExtent } : {}),
       })
       if (seq === writeSeq.current) {
-        remember(snapshot)
         setPlan(next)
         if (existing) {
           const same = (x: number, y: number, px: number, py: number) => Math.abs(x - px) < 1 && Math.abs(y - py) < 1
@@ -1403,17 +1451,28 @@ export default function PlanPage({ user, onSignedOut }: Props) {
     }
   }
 
+  // 墙体的端点变化也会改变挂墙物品的坐标和朝向。
+  async function refreshMountedItems(seq: number) {
+    if (!items.some(item => item.wallId)) return
+    const next = await listItems()
+    if (seq === writeSeq.current) setItems(next)
+  }
+
   async function submitEdit(cur: Edit) {
     const seq = ++writeSeq.current
     setSaving(true)
     try {
-      const snapshot = snapshotOf(plan)
       const next = await updateWall(cur.wallId, { ax: cur.ax, ay: cur.ay, bx: cur.bx, by: cur.by })
       if (seq === writeSeq.current) {
-        remember(snapshot)
         setPlan(next)
         setSelectedId(cur.wallId)
+        const wall = next.walls.find(w => w.id === cur.wallId)
+        if (wall) {
+          setWallForm(newWallForm(wall))
+          setWorkSeg({ ax: wall.ax, ay: wall.ay, bx: wall.bx, by: wall.by })
+        }
         setError(null)
+        await refreshMountedItems(seq)
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : '保存失败')
@@ -1425,14 +1484,15 @@ export default function PlanPage({ user, onSignedOut }: Props) {
   /** 改一个字段：先更新草稿字符串，再用纯函数换算，最后回填没在编辑的派生字段。 */
   function updateWallField(field: keyof WallForm, raw: string) {
     setWallForm((f) => (f ? { ...f, [field]: raw } : f))
-    const n = Number.parseFloat(raw)
-    if (!Number.isFinite(n) || !workSeg) return
+    const n = Number(raw)
+    if (!raw.trim() || !Number.isFinite(n) || !workSeg) return
+    if (field === 'length' && (n <= 0 || n > 71)) return
     // 厚度与弧度不影响端点几何，只留在表单里等「应用」
     if (field === 'arc' || field === 'thickness') return
 
     let next = workSeg
     if (field === 'length') next = withLength(workSeg, n * 100)
-    else if (field === 'angle') next = withAngle(workSeg, n)
+    else if (field === 'angle') next = withAngle(workSeg, n % 360)
     else if (field === 'ax') next = withEndpoint(workSeg, 'a', n, workSeg.ay)
     else if (field === 'ay') next = withEndpoint(workSeg, 'a', workSeg.ax, n)
     else if (field === 'bx') next = withEndpoint(workSeg, 'b', n, workSeg.by)
@@ -1457,16 +1517,28 @@ export default function PlanPage({ user, onSignedOut }: Props) {
   /** 把面板上的数字写回库里。校验与拖动走同一条 PATCH，规则只有一份。 */
   async function applyWallForm() {
     if (!selected || !workSeg || !wallForm) return
-    if (wallLength(workSeg) < 1) {
+    if (Object.values(wallForm).some(v => !v.trim() || !Number.isFinite(Number(v)))) {
+      setError('请填写有效的墙体数值，不能留空')
+      return
+    }
+    if (Number(wallForm.length) < 0.01 || wallLength(workSeg) < 1) {
       setError('墙长不能小于 1 厘米')
       return
     }
-    const thickness = clamp(
-      Number.parseFloat(wallForm.thickness) || selected.thickness,
-      1,
-      100,
-    )
-    const arcExtent = Math.min(180, Math.max(-180, Number.parseFloat(wallForm.arc) || 0))
+    if (Number(wallForm.length) > 71 || Object.values(workSeg).some(v => !Number.isFinite(v) || tidy(v) < 0 || tidy(v) > 5000)) {
+      setError('墙体端点必须在 0–5000 厘米之间')
+      return
+    }
+    const thickness = Number(wallForm.thickness)
+    if (thickness < 1 || thickness > 100) {
+      setError('墙厚必须在 1–100 厘米之间')
+      return
+    }
+    const arcExtent = Number(wallForm.arc)
+    if (Math.abs(arcExtent) > 180) {
+      setError('弧度必须在 −180° 到 180° 之间')
+      return
+    }
     const seq = ++writeSeq.current
     setSaving(true)
     try {
@@ -1486,11 +1558,11 @@ export default function PlanPage({ user, onSignedOut }: Props) {
           setWallForm(newWallForm(w))
           setWorkSeg({ ax: w.ax, ay: w.ay, bx: w.bx, by: w.by })
         }
+        await refreshMountedItems(seq)
       }
     } catch (e) {
       const err = e as { status?: number; code?: string; message?: string }
-      if (err.status === 409) setError('这个位置已经有一面同样的墙了')
-      else if (err.status === 404) setError('这面墙已经被删除了')
+      if (err.status === 404) setError('这面墙已经被删除了')
       else setError(e instanceof Error ? e.message : '保存失败')
     } finally {
       setSaving(false)
@@ -1499,7 +1571,6 @@ export default function PlanPage({ user, onSignedOut }: Props) {
 
   async function executeRemoveWall(id: string) {
     const seq = ++writeSeq.current
-    const snapshot = snapshotOf(plan)
     setSaving(true)
     try {
       await deleteWall(id)
@@ -1520,8 +1591,8 @@ export default function PlanPage({ user, onSignedOut }: Props) {
       try {
         const next = await getPlan()
         if (seq === writeSeq.current) {
-          remember(snapshot)
           setPlan(next)
+          setItems((current) => current.filter(item => item.wallId !== id))
           setSelectedId(null)
           setError(null)
           toast.success('已删除墙体')
@@ -1577,6 +1648,14 @@ export default function PlanPage({ user, onSignedOut }: Props) {
     if (!selected) return
     const length = wallLength(selected)
     const width = kind === 'door' ? 90 : 150
+    if (Math.abs(selected.arcExtent) >= 0.5) {
+      setError('弧墙不支持门窗，请选择直墙')
+      return
+    }
+    if (length < width) {
+      setError(`这面墙太短，${kind === 'door' ? '门' : '窗'}需要至少 ${width} 厘米`)
+      return
+    }
     const offset = Math.max(0, Math.round(length / 2 - width / 2))
     setSaving(true)
     try {
@@ -1627,183 +1706,81 @@ export default function PlanPage({ user, onSignedOut }: Props) {
     return rm?.name ? h : undefined
   }
 
+  function movingPosition(item: Item, type: ItemType, e: Konva.KonvaEventObject<Event>) {
+    return placementAt(type, e.target.position(), viewport.scale, Boolean((e.evt as MouseEvent).altKey),
+      planRef.current, items, typeByKey, item)
+  }
+
   async function onItemDragEnd(item: Item, e: Konva.KonvaEventObject<Event>) {
+    setPreview(null)
     const node = e.target
-    // Stage 已经应用了视口变换，子节点的 x/y 就是世界坐标（厘米），不用再换算。
-    const x = Math.round(node.x())
-    const y = Math.round(node.y())
-    // 挂墙物品不报坐标：只报「挂到哪面墙、离起点多远」，位置与朝向交给后端按墙算。
-    // 松手在房间中央（离任何墙都超过 40px）就退回原位——窗帘不能浮在空中。
-    // 判据用类型的 mount，而不是 item.wallId：旧数据里可能有一件「类型要挂墙、
-    // 但 wall_id 是空」的窗帘，按 wallId 判断会把它当成自由物品放到地上。
-    const mustBeOnWall = Boolean(item.wallId) || typeByKey.get(item.typeKey)?.mount === 'wall'
-    if (mustBeOnWall) {
-      const anchor = nearestWallAnchor(planRef.current.walls, x, y, 40 / viewport.scale)
-      if (!anchor) {
-        node.position({ x: item.x, y: item.y })
-        setError('挂墙物品要贴着墙放：拖到某面墙的 40 像素以内')
-        return
-      }
-      const width = typeByKey.get(item.typeKey)?.defaultWidth ?? 60
-      const offset = clampWallOffset(anchor.offset, width, anchor.length)
-      const inferredRoom = inferNamedRoom(x, y)
-      setSaving(true)
-      try {
-        const saved = await updateItem(item.id, {
-          wallId: anchor.wallId,
-          wallOffset: offset,
-          ...(inferredRoom ? { roomHash: inferredRoom } : {}),
-        })
-        setItems((current) => current.map((row) => (row.id === item.id ? saved : row)))
-        setError(null)
-      } catch (err) {
-        setError(err instanceof Error ? err.message : '保存物品位置失败')
-        void load()
-      } finally {
-        setSaving(false)
-      }
+    const type = typeByKey.get(item.typeKey)
+    if (!type || saving || readIssue) {
+      node.position(item)
       return
     }
-    const forcePlace = Boolean((e.evt as MouseEvent | undefined)?.altKey)
-    const typ = typeByKey.get(item.typeKey)
-    let finalX = x
-    let finalY = y
-    let finalRot = item.rotation
-    if (!forcePlace && typ) {
-      const snapped = snapFloorItemToWall(
-        item.typeKey,
-        x,
-        y,
-        typ.defaultDepth,
-        item.rotation,
-        planRef.current.walls,
-      )
-      if (snapped.snapped) {
-        finalX = Math.round(snapped.x)
-        finalY = Math.round(snapped.y)
-        finalRot = snapped.rotation
-        node.position({ x: finalX, y: finalY })
-      }
-      const check = checkItemPlacementCollision(
-        { id: item.id, typeKey: item.typeKey, x: finalX, y: finalY, rotation: finalRot },
-        items,
-        planRef.current.walls,
-        planRef.current.openings,
-        typeByKey,
-      )
-      if (!check.ok) {
-        node.position({ x: item.x, y: item.y })
-        toast.warning(`${check.reason}（按住 Alt 可强制放置）`)
-        return
-      }
+    const { x, y, rotation, wallId, wallOffset, blocked } = movingPosition(item, type, e)
+    if (blocked) {
+      node.position(item)
+      toast.warning(blocked)
+      return
     }
-    const inferredRoom = inferNamedRoom(finalX, finalY)
-    setItems((current) =>
-      current.map((row) =>
-        row.id === item.id
-          ? { ...row, x: finalX, y: finalY, rotation: finalRot, ...(inferredRoom ? { roomHash: inferredRoom } : {}) }
-          : row,
-      ),
-    )
+    node.position({ x, y })
+    if (x === item.x && y === item.y && rotation === item.rotation && wallId === item.wallId) return
+    const roomHash = inferNamedRoom(x, y)
+    setSaving(true)
     try {
       await updateItemFields(item.id, {
-        x: finalX,
-        y: finalY,
-        rotation: finalRot,
-        ...(inferredRoom ? { roomHash: inferredRoom } : {}),
+        ...(wallId ? { wallId, wallOffset } : { x, y, rotation }),
+        ...(roomHash ? { roomHash } : {}),
       })
     } catch (err) {
+      node.position(item)
       setError(err instanceof Error ? err.message : '保存物品位置失败')
-      void load()
+    } finally {
+      setSaving(false)
     }
   }
 
-  async function onDropType(e: ReactDragEvent<HTMLElement>) {
-    e.preventDefault()
-    const typeKey = e.dataTransfer.getData('application/x-smart-home-type')
-    if (!typeKey) return
-    const typ = typeByKey.get(typeKey)
-    if (!typ) return
-    const host = hostRef.current
-    if (!host) return
-    const rect = host.getBoundingClientRect()
-    // 落点是屏幕坐标，必须先过视口变换，否则缩放/平移之后物品会落在别处。
-    const world = toWorld({ x: e.clientX - rect.left, y: e.clientY - rect.top })
-    const x = Math.max(0, Math.min(5000, Math.round(world.x)))
-    const y = Math.max(0, Math.min(5000, Math.round(world.y)))
-    // 挂墙物品：落点必须在墙边 40 像素内，否则拒绝——窗帘凭空立在地板中间没有意义。
-    if (typ.mount === 'wall') {
-      const anchor = nearestWallAnchor(planRef.current.walls, world.x, world.y, 40 / viewport.scale)
-      if (!anchor) {
-        setError(`「${typ.name}」要挂在墙上：把落点放到某面墙的 40 像素以内`)
-        return
-      }
-      const offset = clampWallOffset(anchor.offset, typ.defaultWidth, anchor.length)
-      const inferredRoom = inferNamedRoom(world.x, world.y)
-      try {
-        const created = await createItem({
-          typeKey,
-          name: typ.name,
-          roomHash: inferredRoom,
-          x: anchor.x,
-          y: anchor.y,
-          rotation: anchor.rotation,
-          wallId: anchor.wallId,
-          wallOffset: offset,
-        })
-        setItems((current) => [...current, created])
-        setSelectedItemId(created.id)
-        setSelectedId(null)
-        setSelectedRoomHash(null)
-        if (isMijiaType(typ)) setBindingItem(created)
-        else if (isHomekitType(typ)) setHomekitBindingItem(created)
-        setError(null)
-      } catch (err) {
-        setError(err instanceof Error ? err.message : '布放失败')
-      }
+  const [preview, setPreview] = useState<DragPreview | null>(null)
+  const clearPreview = useCallback(() => setPreview(null), [])
+
+  function dropPosition(type: ItemType, pointer: PointerEvent) {
+    const stage = stageRef.current?.container()
+    const { clientX, clientY, altKey } = pointer
+    // 捕获期间事件目标始终是素材按钮，需单独判断指针是否真正落在画布上。
+    if (!stage || !stage.contains(document.elementFromPoint(clientX, clientY))) return null
+    const rect = stage.getBoundingClientRect()
+    const world = toWorld({ x: clientX - rect.left, y: clientY - rect.top })
+    return placementAt(type, world, viewport.scale, altKey, planRef.current, items, typeByKey)
+  }
+
+  async function onDropType(typ: ItemType, pointer: PointerEvent) {
+    if (saving || loading || readIssue) return
+    const placement = dropPosition(typ, pointer)
+    if (!placement) return
+    const { x, y, rotation, wallId, wallOffset, blocked } = placement
+    if (blocked) {
+      toast.warning('无法放置：' + blocked)
       return
     }
+    setSaving(true)
     try {
-      const forcePlace = e.altKey
-      let finalX = x
-      let finalY = y
-      let finalRot = 0
-      if (!forcePlace) {
-        const snapped = snapFloorItemToWall(typeKey, x, y, typ.defaultDepth, 0, planRef.current.walls)
-        if (snapped.snapped) {
-          finalX = Math.round(snapped.x)
-          finalY = Math.round(snapped.y)
-          finalRot = snapped.rotation
-        }
-        const check = checkItemPlacementCollision(
-          { typeKey, x: finalX, y: finalY, rotation: finalRot },
-          items,
-          planRef.current.walls,
-          planRef.current.openings,
-          typeByKey,
-        )
-        if (!check.ok) {
-          toast.warning(`无法放置：${check.reason}（按住 Alt 可强制放置）`)
-          return
-        }
-      }
-      const inferredRoom = inferNamedRoom(finalX, finalY)
       const created = await createItem({
-        typeKey,
-        name: typ.name,
-        roomHash: inferredRoom,
-        x: finalX,
-        y: finalY,
-        rotation: finalRot,
+        typeKey: typ.key, name: typ.name, x, y, rotation, wallId, wallOffset,
+        roomHash: inferNamedRoom(x, y),
       })
       setItems((current) => [...current, created])
       setSelectedItemId(created.id)
       setSelectedId(null)
+      setSelectedRoomHash(null)
       if (isMijiaType(typ)) setBindingItem(created)
       else if (isHomekitType(typ)) setHomekitBindingItem(created)
       setError(null)
     } catch (err) {
       setError(err instanceof Error ? err.message : '布放失败')
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -1819,6 +1796,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
   // 工作区快捷键：[ 折叠左栏、] 折叠右栏、? 打开快捷键速查
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || document.querySelector('[role="alertdialog"], [role="dialog"]')) return
       const target = e.target as HTMLElement | null
       if (
         target &&
@@ -2014,8 +1992,14 @@ export default function PlanPage({ user, onSignedOut }: Props) {
         deviceCount={deviceCount}
         leftOpen={leftOpen}
         rightOpen={rightOpen}
-        onToggleLeft={() => setLeftOpen((v) => !v)}
-        onToggleRight={() => setRightOpen((v) => !v)}
+        onToggleLeft={() => {
+          if (window.innerWidth < 1280) setRightOpen(false)
+          setLeftOpen(v => !v)
+        }}
+        onToggleRight={() => {
+          if (window.innerWidth < 1280) setLeftOpen(false)
+          setRightOpen(v => !v)
+        }}
         onOpenTypes={() => setShowTypes(true)}
         onOpenLogs={() => setShowLogs(true)}
         onOpenImportExport={() => setShowImportExport(true)}
@@ -2023,13 +2007,45 @@ export default function PlanPage({ user, onSignedOut }: Props) {
         onLogout={() => void onLogout()}
       />
 
-      {error && (
+      <AlertDialog open={cad.confirmDelete} onOpenChange={cad.setConfirmDelete}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>删除选中的 {cad.count} 个对象？</AlertDialogTitle>
+            <AlertDialogDescription>选中的墙及其门窗、挂墙物品将一并删除。可以使用撤销恢复整组选区。</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void cad.apply('delete', { x: 0, y: 0 })}>确认删除选区</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={resetOpen} onOpenChange={setResetOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>恢复到打开本页时的户型？</AlertDialogTitle>
+            <AlertDialogDescription>
+              恢复墙体、门窗、房间、底图及物品布置。不会向设备下发指令。重置后可撤销这次操作。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction onClick={() => void restore('reset')}>确认重置</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {(readIssue || error || textureError) && (
         <div
           className="flex items-center justify-between gap-2 border-b border-status-danger/25 bg-status-danger-soft px-4 py-1.5 text-xs text-status-danger"
           role="alert"
         >
-          <span>{error}</span>
-          <button type="button" onClick={() => setError(null)} className="cursor-pointer underline">
+          <span className="flex-1">{readIssue || error || '部分贴图未加载，已用基础色显示。'}</span>
+          <button type="button" className="cursor-pointer underline" disabled={saving} onClick={() => {
+            setImageRetry((v) => v + 1)
+            void load()
+          }}>重新读取</button>
+          <button type="button" hidden={!!readIssue || textureError} onClick={() => setError(null)} className="cursor-pointer underline">
             忽略
           </button>
         </div>
@@ -2056,7 +2072,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         {leftOpen ? (
-          <aside className="absolute inset-y-0 left-0 z-20 w-60 shrink-0 border-r border-border-default bg-bg-surface shadow-[var(--shadow-lg)] xl:static xl:shadow-none">
+          <aside className="absolute inset-y-0 left-0 z-30 w-60 shrink-0 border-r border-border-default bg-bg-surface shadow-[var(--shadow-lg)] xl:static xl:shadow-none">
             {effectiveMode === 'control' ? (
               <RoomDeviceList
                 items={items}
@@ -2066,6 +2082,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
                 isAdmin={user.role === 'admin'}
                 selectedItemId={selectedItemId}
                 onSelectItem={(id) => {
+                  cad.clear()
                   setSelectedItemId(id)
                   setSelectedId(null)
                   setSelectedRoomHash(null)
@@ -2074,6 +2091,14 @@ export default function PlanPage({ user, onSignedOut }: Props) {
               />
             ) : (
               <ItemSidebar
+                theme={canvasTheme}
+                onPreview={(type, pointer) => {
+                  const position = dropPosition(type, pointer)
+                  setPreview(position)
+                  return position !== null
+                }}
+                onCancelDrag={clearPreview}
+                onDropType={onDropType}
                 types={types}
                 items={items}
                 rooms={plan.rooms}
@@ -2081,6 +2106,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
                 selectedItemId={selectedItemId}
                 onFiltersChange={(patch) => setFilters((current) => ({ ...current, ...patch }))}
                 onSelectItem={(id) => {
+                  cad.clear()
                   setSelectedItemId(id)
                   setSelectedId(null)
                   setSelectedRoomHash(null)
@@ -2093,15 +2119,6 @@ export default function PlanPage({ user, onSignedOut }: Props) {
         <main
           ref={hostRef}
           className={`relative min-w-0 flex-1 overflow-hidden ${wallpaperUrl ? 'bg-transparent' : 'bg-bg-canvas'}`}
-          onDragOver={(e) => {
-            if (effectiveMode !== 'edit') return
-            e.preventDefault()
-            e.dataTransfer.dropEffect = 'copy'
-          }}
-          onDrop={(e) => {
-            if (effectiveMode !== 'edit') return
-            void onDropType(e)
-          }}
         >
         {effectiveMode === 'edit' && selectedRoom && (
           <RoomPanel
@@ -2113,7 +2130,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
         )}
         {effectiveMode === 'edit' && selected && wallForm && (
           <div
-            className="absolute right-3 top-3 z-10 w-56 rounded p-3 text-xs"
+            className="absolute right-3 top-14 z-10 max-h-[calc(100%-170px)] w-56 overflow-y-auto rounded p-3 text-xs"
             style={{
               background: 'var(--color-surface)',
               border: '1px solid var(--color-border)',
@@ -2220,14 +2237,15 @@ export default function PlanPage({ user, onSignedOut }: Props) {
           </div>
         )}
         {/* 提示放左上角：仅在 2D 视图显示，避免与 3D 顶部视角控制浮条重叠 */}
-        {viewMode === '2d' ? (
+        {viewMode === '2d' && effectiveMode === 'edit' && !showUnderlay && (
+          <PlanToolBar cad={cad} width={size.width} busy={editBusy} />
+        )}
+        {viewMode === '2d' && effectiveMode === 'control' ? (
           <div
             className="surface-glass pointer-events-none absolute left-3 top-2.5 rounded-full border px-3 py-1 text-[11px] text-text-muted transition-opacity duration-300"
             style={{ opacity: hintDimmed ? 0.35 : 0.92 }}
           >
-            {effectiveMode === 'edit'
-              ? `${arcModifier} 拖出弧 · 拖拽画墙 · Delete 删墙 · 空格平移 · 滚轮缩放 · ? 快捷键`
-              : '点击设备操控 · 空格/中键平移 · 滚轮缩放 · 按 ? 查看快捷键'}
+            点击设备操控 · 空格/中键平移 · 滚轮缩放 · 按 ? 查看快捷键
           </div>
         ) : null}
         {effectiveMode === 'edit' && showUnderlay ? (
@@ -2301,10 +2319,10 @@ export default function PlanPage({ user, onSignedOut }: Props) {
                 : 'crosshair',
           }}
         >
-          <Layer>{gridLines}</Layer>
-
-          {/* 房间画在墙下面：支持 CC0 无缝贴图或简洁蓝图填充，墙压在上面边界才清楚 */}
           <Layer listening={false}>
+            {gridLines}
+
+            {/* 房间画在墙下面：支持 CC0 无缝贴图或简洁蓝图填充，墙压在上面边界才清楚 */}
             {plan.rooms.map((room) => {
               const texSpec = resolveRoomTextureSpec(room.kind)
               return (
@@ -2318,11 +2336,9 @@ export default function PlanPage({ user, onSignedOut }: Props) {
                 />
               )
             })}
-          </Layer>
 
-          {/* 房间填充在底图下面、底图在墙下面：底图不压色，墙压在最上面才看得清边界 */}
-          {underlayTransform && underlayImage && plan.underlay?.visible ? (
-            <Layer listening={false}>
+            {/* 房间填充在底图下面、底图在墙下面：底图不压色，墙压在最上面才看得清边界 */}
+            {underlayTransform && underlayImage && plan.underlay?.visible ? (
               <KonvaImage
                 image={underlayImage}
                 x={imageCenter(underlayTransform).x}
@@ -2334,11 +2350,11 @@ export default function PlanPage({ user, onSignedOut }: Props) {
                 rotation={plan.underlay.rotationDeg}
                 opacity={plan.underlay.opacity}
               />
-            </Layer>
-          ) : null}
+            ) : null}
+          </Layer>
 
           {showDims ? (
-            <Layer>
+            <Layer listening={!cad.tool}>
               {dimRuns.map((run) => (
                 <RunDimension
                   key={`dim-${run.wallIds.join('-')}`}
@@ -2396,13 +2412,13 @@ export default function PlanPage({ user, onSignedOut }: Props) {
             </Layer>
           ) : null}
 
-          <Layer>
+          <Layer listening={!cad.tool}>
             {renderWalls.map((w) => (
               <WallLine
                 key={`line-${w.id}`}
                 wall={w}
                 quad={wallQuads.get(w.id)}
-                selected={w.id === selectedId}
+                selected={cad.selected.wallIds.includes(w.id)}
                 hovered={w.id === hoverId}
                 scale={viewport.scale}
                 theme={canvasTheme}
@@ -2414,7 +2430,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
               <WallLabel
                 key={`label-${w.id}`}
                 wall={w}
-                selected={w.id === selectedId}
+                selected={cad.selected.wallIds.includes(w.id)}
                 hovered={w.id === hoverId}
                 scale={viewport.scale}
                 labelSize={labelSize}
@@ -2512,35 +2528,46 @@ export default function PlanPage({ user, onSignedOut }: Props) {
                 />
               </>
             )}
-          </Layer>
 
-          {/* 门窗画在墙上方：白色块盖住墙线，看起来才像"洞"。
-              位置由「墙 + 沿墙偏移」算出来，和物品的挂墙逻辑共用 clampWallOffset。 */}
-          <Layer listening={!bend}>
-            {plan.openings.map((opening) => {
-              const wall = wallsById.get(opening.wallId)
-              if (!wall) return null
-              return (
-                <OpeningShape
-                  key={opening.id}
-                  opening={opening}
-                  wall={wall}
-                  scale={viewport.scale}
-                  swing={swingSide(opening, wall, (x, y) => roomAt(x, y) !== null)}
-                  theme={canvasTheme}
-                  onPick={() => {
-                    setSelectedId(wall.id)
-                    setSelectedItemId(null)
-                    setSelectedRoomHash(null)
-                  }}
-                />
-              )
-            })}
+            {/* 门窗画在墙上方：白色块盖住墙线，看起来才像"洞"。
+                位置由「墙 + 沿墙偏移」算出来，和物品的挂墙逻辑共用 clampWallOffset。 */}
+            <Group listening={!bend}>
+              {plan.openings.map((opening) => {
+                const wall = wallsById.get(opening.wallId)
+                if (!wall) return null
+                return (
+                  <OpeningShape
+                    key={opening.id}
+                    opening={opening}
+                    wall={wall}
+                    scale={viewport.scale}
+                    swing={swingSide(opening, wall, (x, y) => roomAt(x, y) !== null)}
+                    theme={canvasTheme}
+                    onPick={() => {
+                      setSelectedId(wall.id)
+                      setSelectedItemId(null)
+                      setSelectedRoomHash(null)
+                    }}
+                  />
+                )
+              })}
+            </Group>
+
+            {/* 房间标注位于物品下方，防止面积文字盖住设备操作目标 */}
+            {plan.rooms.map((room) => (
+              <RoomLabel
+                key={`room-label-${room.hash}`}
+                obstacles={labelObstacles}
+                room={room}
+                scale={viewport.scale}
+                selected={room.hash === selectedRoomHash}
+              />
+            ))}
           </Layer>
 
           {/* 物品层在墙之上：家具要压在墙线上，但顺序反过来就点不到被盖住的墙了。
               选中用几何命中（wallAt/handleAt），不依赖 Konva 的 hit graph。 */}
-          <Layer listening={!bend}>
+          <Layer listening={!bend && !cad.tool && !spaceDown && !calibrating}>
             {renderedItems.map((item) => {
               const typ = typeByKey.get(item.typeKey)
               const vals =
@@ -2549,7 +2576,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
                   : {}
               const isOn = vals.power === true || vals.on === true
               const opacity =
-                item.id === selectedItemId
+                item.id === selectedItemId || (effectiveMode === 'edit' && item.kind === 'furniture')
                   ? 1
                   : overlapsAny(item, items, typeByKey)
                     ? item.id === topNonSelectedId
@@ -2561,35 +2588,29 @@ export default function PlanPage({ user, onSignedOut }: Props) {
                   key={item.id}
                   item={item}
                   type={typ}
-                  selected={item.id === selectedItemId}
-                  draggable={effectiveMode === 'edit'}
+                  selected={cad.selected.itemIds.includes(item.id)}
+                  draggable={effectiveMode === 'edit' && !editBusy}
                   isOn={isOn}
                   liveValues={vals}
                   theme={canvasTheme}
                   scale={viewport.scale}
                   summary={summaryOf(item)}
                   opacity={opacity}
-                  onSelect={() => {
+                  onSelect={(shift) => {
+                    if (shift && effectiveMode === 'edit') { cad.toggle(item.id, true); return }
+                    cad.clear()
                     setSelectedItemId(item.id)
                     setSelectedId(null)
                     setSelectedRoomHash(null)
+                  }}
+                  moving={preview?.moving?.id === item.id}
+                  onDragMove={e => {
+                    if (typ) setPreview({ ...movingPosition(item, typ, e), moving: item })
                   }}
                   onDragEnd={(e) => void onItemDragEnd(item, e)}
                 />
               )
             })}
-          </Layer>
-
-          {/* 房间名/面积/开间进深压在最上面：它们是读图的入口，不能被家具标签盖住 */}
-          <Layer listening={false}>
-            {plan.rooms.map((room) => (
-              <RoomLabel
-                key={`room-label-${room.hash}`}
-                room={room}
-                scale={viewport.scale}
-                selected={room.hash === selectedRoomHash}
-              />
-            ))}
           </Layer>
 
           <Layer listening={false}>
@@ -2614,10 +2635,28 @@ export default function PlanPage({ user, onSignedOut }: Props) {
               />
             )}
           </Layer>
+          {(cad.tool || cad.flashing) && <Layer listening={false}>
+            {cad.tool && <SelectionOverlay cad={cad} scale={viewport.scale} types={typeByKey} theme={canvasTheme} />}
+            {cad.flashing && <WallBeacon walls={plan.walls} open={cad.problems} scale={viewport.scale} />}
+          </Layer>}
         </Stage>
         )}
 
-        {!loading && viewMode === '2d' && (arcMode || arcKeyHeld || bend) && (
+        {cad.flashing && effectiveMode === 'edit' && viewMode === '2d' && (
+          <WallMarkers walls={plan.walls} open={cad.problems} viewport={viewport} size={size}
+            onPick={id => {
+              cad.clear()
+              setSelectedItemId(null)
+              setSelectedRoomHash(null)
+              setSelectedId(id)
+            }} />
+        )}
+
+        {preview && effectiveMode === 'edit' && (
+          <PlacementPreview placement={preview} theme={canvasTheme} viewport={viewport} size={size} />
+        )}
+
+        {!loading && !cad.tool && viewMode === '2d' && (arcMode || arcKeyHeld || bend) && (
           <div
             className="pointer-events-none absolute left-1/2 top-24 -translate-x-1/2 rounded px-3 py-1.5 text-xs"
             style={{ color: '#1f4fa8', background: 'rgba(255,255,255,0.92)', border: '1px solid #cfd8ea', borderRadius: 8 }}
@@ -2630,13 +2669,12 @@ export default function PlanPage({ user, onSignedOut }: Props) {
           </div>
         )}
 
-        {!loading && hint && (
-          <div
-            className="pointer-events-none absolute left-4 top-11 px-3 py-1 text-xs"
-            style={{ color: '#b06a00', background: 'rgba(255,255,255,0.82)', borderRadius: 6 }}
-          >
-            {hint}
-          </div>
+        {!loading && hint && viewMode === '2d' && !cad.tool && !showUnderlay && (
+          <button type="button" disabled={!cad.problems.size} onClick={locateOpenWalls}
+            aria-pressed={cad.flashing} title={cad.problems.size ? '点击闪烁标红未围合墙，红圈提示断点' : undefined}
+            className="absolute left-3 top-[52px] max-w-[calc(100%-24px)] rounded-lg border border-amber-300 bg-amber-50/95 px-2.5 py-1.5 text-left text-xs text-amber-900 shadow-sm enabled:cursor-pointer enabled:hover:bg-amber-100 aria-pressed:border-red-400 aria-pressed:text-red-700">
+            {hint}{cad.problems.size > 0 && <span className="ml-2 font-medium underline underline-offset-2">{cad.flashing ? '停止闪烁' : '定位'}</span>}
+          </button>
         )}
 
         {saving && (
@@ -2655,9 +2693,11 @@ export default function PlanPage({ user, onSignedOut }: Props) {
           showDims={showDims}
           arcMode={arcMode}
           showUnderlay={showUnderlay}
-          canUndo={history.past.length > 0}
-          canRedo={history.future.length > 0}
-          saving={saving}
+          undoCount={history.undo}
+          canRedo={history.redo > 0}
+          canReset={history.dirty}
+          onReset={() => setResetOpen(true)}
+          saving={saving || underlayBusy || loading || Boolean(readIssue)}
           onViewModeChange={(next) => {
             if (next === '3d' && effectiveMode === 'edit') {
               setWorkspaceMode('control')
@@ -2674,10 +2714,10 @@ export default function PlanPage({ user, onSignedOut }: Props) {
           onFit={fitToContent}
           onToggleGrid={() => setGridSnap((v) => !v)}
           onToggleDims={() => setShowDims((v) => !v)}
-          onToggleArc={() => setArcMode((v) => !v)}
-          onToggleUnderlay={() => setShowUnderlay((v) => !v)}
-          onUndo={() => void undo()}
-          onRedo={() => void redo()}
+          onToggleArc={() => { cad.clear(); setArcMode((v) => !v) }}
+          onToggleUnderlay={() => { cad.clear(); setShowUnderlay((v) => !v) }}
+          onUndo={() => void restore('undo')}
+          onRedo={() => void restore('redo')}
           onExportPng={() => {
             const stage = stageRef.current
             if (!stage) return
@@ -2692,7 +2732,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
         </main>
 
         {rightOpen ? (
-          <aside className="absolute inset-y-0 right-0 z-20 flex w-80 shrink-0 flex-col border-l border-border-default bg-bg-surface shadow-[var(--shadow-lg)] xl:static xl:shadow-none">
+          <aside className="absolute inset-y-0 right-0 z-30 flex w-80 shrink-0 flex-col border-l border-border-default bg-bg-surface shadow-[var(--shadow-lg)] xl:static xl:shadow-none">
             <Tabs
               value={rightTab}
               onValueChange={(v) => setRightTab(v as 'modes' | 'device')}
@@ -2992,29 +3032,14 @@ function RoomShape({
   )
 }
 
-/**
- * 房间标签：名字 + 面积 + 开间×进深。
- *
- * 单独画在最上层、垫一块半透明白板——否则"客厅 23.1 ㎡"正好被沙发、茶几
- * 的标签压住，压在房间里最该读的位置。
- */
-/** 从给的点出发，保证落在多边形内部：不在就朝各顶点方向逐步试，全失败退回包围盒中心。 */
-function insideAnchor(ring: Pt[], from: Pt): Pt {
-  if (pointInPolygon(from, ring)) return from
-  for (const step of [0.5, 0.35, 0.2]) {
-    for (const v of ring) {
-      const p = { x: from.x + (v.x - from.x) * step, y: from.y + (v.y - from.y) * step }
-      if (pointInPolygon(p, ring)) return p
-    }
-  }
-  return from
-}
-
+// 标签先尝试原位置，放不下时沿房间内侧寻找不压住物品的空位。
 function RoomLabel({
+  obstacles,
   room,
   scale,
   selected,
 }: {
+  obstacles: OBB2D[]
   room: Room
   scale: number
   selected: boolean
@@ -3037,23 +3062,27 @@ function RoomLabel({
   // 字号以**世界单位**为主（34cm，跟打印图纸一个量级），再夹到 7–15px 的屏幕区间：
   // 太小读不了，太大又会溢出到隔壁房间。
   const size = Math.min(Math.max(34, 7 / scale), 15 / scale)
-  // 房间轮廓是**墙中线**：只按字号留 pad，文字会压在墙上（20cm 外墙放大后很明显）。
-  // 再让开半墙厚 + 一点余量，标签就落在房间内侧了。
-  const pad = size * 1.1 + 12
-  // 三角形/L 形的包围盒左上角常常落在房间外面（在凹口或房间之外），
-  // 直接摆上去文字会浮在空白处。此时退回形心，形心也不在里面就沿对角线找第一个落点。
-  const corner = { x: minX + pad, y: minY + pad }
-  // 没名字的房间（还没起名）直接把面积摆在形心上：细长条摆包围盒角落会贴到弧墙上。
-  const anchor = room.name
-    ? pointInPolygon(corner, room.ring)
-      ? corner
-      : insideAnchor(room.ring, polygonCentroid(room.ring))
-    : insideAnchor(room.ring, polygonCentroid(room.ring))
-  // 房间标签只写名字 + 面积。宽×深一律不标：矩形房间的外接矩形恰好等于房间本身，
-  // 异形的却会写出一个图上看不出来的矩形；房间尺寸本来就该由墙上的尺寸链回答。
-  const lines: string[] = [room.name ? room.name : `${room.areaM2.toFixed(1)} ㎡`]
-  // 面积是「这块多大」的唯一线索，细长房间也要给；只是屏幕上放不下两行时先让位给名字。
-  if (room.name) lines.push(`${room.areaM2.toFixed(1)} ㎡`)
+  const area = `${room.areaM2.toFixed(1)} ㎡`
+  const center = polygonCentroid(room.ring)
+  const lines = room.name ? [room.name, area] : [area]
+  const width = Math.max(3.6, room.name?.length ?? 0) * size
+  const height = size * 1.25 * lines.length
+  const edge = 12 + size * 0.25
+  const x0 = minX + edge, x1 = maxX - edge - width
+  const y0 = minY + edge, y1 = maxY - edge - height
+  const mid = { x: center.x - width / 2, y: center.y - height / 2 }
+  const candidates = [
+    { x: x0, y: y0 }, { x: x1, y: y0 }, { x: x0, y: y1 }, { x: x1, y: y1 },
+    { x: mid.x, y: y0 }, { x: mid.x, y: y1 }, { x: x0, y: mid.y }, { x: x1, y: mid.y },
+  ]
+  if (room.name) candidates.push(mid)
+  else candidates.unshift(mid)
+  const anchor = candidates.find(({ x, y }) => {
+    const box = makeOBB2D(x + width / 2, y + height / 2, width, height, 0)
+    return [x, x + width].every(px => [y, y + height].every(py => pointInPolygon({ x: px, y: py }, room.ring)))
+      && !obstacles.some(other => obbsIntersect(box, other, -2))
+  })
+  if (!anchor) return null
   return (
     <Text
       x={anchor.x}
@@ -3567,6 +3596,8 @@ function ItemShape({
   summary,
   opacity,
   onSelect,
+  moving,
+  onDragMove,
   onDragEnd,
 }: {
   item: Item
@@ -3579,30 +3610,30 @@ function ItemShape({
   scale: number
   summary: string
   opacity: number
-  onSelect: () => void
+  onSelect: (shift?: boolean) => void
+  moving: boolean
+  onDragMove: (e: Konva.KonvaEventObject<Event>) => void
   onDragEnd: (e: Konva.KonvaEventObject<Event>) => void
 }) {
   const width = type?.defaultWidth ?? 60
   const depth = type?.defaultDepth ?? 60
-  // 标签是 Group 的兄弟节点（文字不能跟着物品转，否则 180° 的窗帘会倒过来），
-  // 所以拖动时它不会自己走：用同一个 Konva 节点的位置手推一下。
-  const labelRef = useRef<Konva.Text | null>(null)
   const groupRef = useRef<Konva.Group | null>(null)
   // 家具名只在悬停/选中时出现：常显的话，一屋子标签会把房间名和尺寸压得没法读。
   const [hovered, setHovered] = useState(false)
 
   // 重叠轮换/选中切换时做一次短渐变，避免层级一跳一跳地闪。
   useEffect(() => {
+    if (moving) return
     groupRef.current?.to({ opacity, duration: 0.35 })
-  }, [opacity])
-  function syncLabel(node: Konva.Node) {
-    const p = node.position()
-    labelRef.current?.position({ x: p.x - width / 2, y: p.y - 7 / scale })
-  }
+  }, [opacity, moving])
+  const labelWidth = Math.max(width, 156 / scale)
+  const labelY = Math.abs(Math.cos(item.rotation * Math.PI / 180)) * depth / 2
+    + Math.abs(Math.sin(item.rotation * Math.PI / 180)) * width / 2 + 16 / scale
   return (
     <>
       <Group
         ref={groupRef}
+        visible={!moving}
         x={item.x}
         y={item.y}
         offsetX={width / 2}
@@ -3615,22 +3646,22 @@ function ItemShape({
         }}
         onClick={(e) => {
           e.cancelBubble = true
-          onSelect()
+          onSelect(e.evt.shiftKey)
         }}
         onTap={(e) => {
           e.cancelBubble = true
           onSelect()
         }}
-        onDragStart={onSelect}
+        onDragStart={() => onSelect()}
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
-        onDragMove={(e) => syncLabel(e.target)}
-        onDragEnd={(e) => {
-          onDragEnd(e)
-          // 被拒绝的挂墙物品会在这里把节点挪回原位，标签也要跟着回。
-          syncLabel(e.target)
-        }}
+        onDragMove={onDragMove}
+        onDragEnd={onDragEnd}
       >
+        {item.kind === 'furniture' && (
+          <Rect width={width} height={depth} cornerRadius={5} fill="#f1ede7" listening={false}
+            shadowColor="#172033" shadowBlur={6 / scale} shadowOffsetY={2 / scale} shadowOpacity={0.28} />
+        )}
         <ItemArtwork2D
           typeKey={item.typeKey}
           kind={item.kind}
@@ -3643,14 +3674,13 @@ function ItemShape({
           theme={theme}
         />
       </Group>
-      {selected || hovered || (summary && scale >= 0.35) ? (
+      {!moving && (selected || hovered || (!draggable && summary && scale >= 0.35)) ? (
         <Text
-          ref={labelRef}
-          x={item.x - width / 2}
-          y={item.y - 7 / scale}
-          width={width}
+          x={item.x - labelWidth / 2}
+          y={item.y - labelY}
+          width={labelWidth}
           align="center"
-          text={summary ? `${item.name} · ${summary}` : item.name}
+          text={draggable ? `${item.name} · ${width}×${depth} cm` : summary ? `${item.name} · ${summary}` : item.name}
           fontSize={11 / scale}
           fill={theme.label}
           opacity={opacity}
@@ -3707,7 +3737,7 @@ function RoomPanel({
 
   return (
     <div
-      className="absolute right-3 top-3 z-10 w-56 rounded p-3 text-xs"
+      className="absolute right-3 top-14 z-10 max-h-[calc(100%-170px)] w-56 overflow-y-auto rounded p-3 text-xs"
       style={{
         background: 'var(--color-surface)',
         border: '1px solid var(--color-border)',
@@ -3738,6 +3768,7 @@ function RoomPanel({
       <label className="mb-2 flex flex-col gap-0.5">
         <span style={{ color: 'var(--color-muted)' }}>用途</span>
         <select
+          aria-label="用途"
           value={kind}
           onChange={(e) => setKind(e.target.value as RoomKind)}
           className="w-full rounded px-1 py-0.5 text-xs"
@@ -3770,6 +3801,49 @@ function RoomPanel({
         >
           清除名字
         </button>
+      </div>
+    </div>
+  )
+}
+
+/** 拖动时只给图案本身加透明度，不遮挡轮廓外的墙、门窗和设备。 */
+function PlacementPreview({ placement, theme, viewport, size }: {
+  placement: DragPreview
+  theme: CanvasTheme
+  viewport: Viewport
+  size: { width: number; height: number }
+}) {
+  const { type, x, y, rotation, blocked, snapped, moving } = placement
+  const { defaultWidth: w, defaultDepth: d } = type
+  const width = w * viewport.scale
+  const height = d * viewport.scale
+  const centerX = viewport.x + x * viewport.scale
+  const centerY = viewport.y + y * viewport.scale
+  const angle = rotation * Math.PI / 180
+  const offset = (Math.abs(width * Math.cos(angle)) + Math.abs(height * Math.sin(angle))) / 2 + 10
+  const name = moving?.name ?? type.name
+  const flip = centerX + offset + (blocked ? 160 : name.length * 14 + 14) > size.width && centerX > size.width / 2
+  const gap = clamp((flip ? size.width - centerX : centerX) + offset, 6, size.width - (blocked ? 130 : 64))
+  const color = blocked ? '#ba2434' : '#04765c'
+  return (
+    <div className="pointer-events-none absolute inset-0 z-30" role="status">
+      <div className="absolute" style={{
+        left: centerX - width / 2, top: centerY - height / 2, width, height,
+        transform: `rotate(${rotation}deg)`, opacity: blocked ? 0.48 : 0.7,
+        filter: `drop-shadow(0 1px 2px ${color}88)`,
+      }}>
+        <ItemGraphic type={type} theme={theme} />
+      </div>
+      <div className="absolute -translate-y-1/2 text-[13px] font-semibold leading-tight" style={{
+        [flip ? 'right' : 'left']: gap, top: clamp(centerY, 36, size.height - 36),
+        textAlign: flip ? 'right' : 'left', maxWidth: Math.min(212, size.width - gap - 6),
+        color, WebkitTextStroke: '3px white', paintOrder: 'stroke fill',
+      }}>
+        <div className="break-words">{name}</div>
+        <span className="sr-only">{w} × {d} cm</span>
+        <span className={blocked || snapped ? 'block text-[11px]' : 'sr-only'}>
+          {blocked ?? (snapped ? '已吸附墙面' : '松开放置')}
+        </span>
       </div>
     </div>
   )

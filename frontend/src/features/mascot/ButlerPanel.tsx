@@ -10,10 +10,14 @@ import {
   PlugZap,
   RotateCcw,
   Send,
+  Settings2,
   Sparkles,
   Trash2,
   X,
 } from 'lucide-react'
+import { PopoverContent } from '../../components/ui/popover.tsx'
+import type { mascotLayout } from './layout.ts'
+import ModelSettings from './ModelSettings.tsx'
 import { toast } from 'sonner'
 import {
   dismissButlerSuggestion,
@@ -67,7 +71,9 @@ type ChatMessage = {
 }
 
 type Props = {
+  layout: ReturnType<typeof mascotLayout>['panel']
   live2d?: boolean
+  modelName?: string
   open: boolean
   userId?: string
   onClose: () => void
@@ -90,7 +96,9 @@ function loadMessages(scope: string): ChatMessage[] {
 }
 
 export default function ButlerPanel({
+  layout,
   live2d = false,
+  modelName: characterName,
   open,
   userId,
   onClose,
@@ -100,6 +108,7 @@ export default function ButlerPanel({
   onClearPack,
 }: Props) {
   const storageScope = userId && userId.trim() ? userId.trim() : 'anon'
+  const [settings, setSettings] = useState(false)
   const [tab, setTab] = useState<'chat' | 'habits'>('chat')
   const [messages, setMessages] = useState<ChatMessage[]>(() => loadMessages(storageScope))
   const [conversationId, setConversationId] = useState(() => getConversationId(storageScope))
@@ -109,6 +118,8 @@ export default function ButlerPanel({
   useEffect(() => {
     if (prevScopeRef.current === storageScope) return
     prevScopeRef.current = storageScope
+    setSettings(false)
+    setProbe(null)
     setMessages(loadMessages(storageScope))
     setConversationId(getConversationId(storageScope))
     setAllowExternalLLM(loadConsent(storageScope))
@@ -125,7 +136,9 @@ export default function ButlerPanel({
   const [habitReport, setHabitReport] = useState<ButlerHabitReport | null>(null)
   const [loadingHabits, setLoadingHabits] = useState(false)
 
+  const inputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
+  const [importing, setImporting] = useState(false)
   const folderInputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
@@ -171,10 +184,28 @@ export default function ButlerPanel({
   }, [])
 
   useEffect(() => {
-    if (!open) return
-    if (!probe) void runProbe(true)
+    if (!open) {
+      setSettings(false)
+      setTab('chat')
+      return
+    }
     if (tab === 'habits') void loadHabits()
-  }, [open, tab, probe, runProbe, loadHabits])
+  }, [open, tab, loadHabits])
+
+  useEffect(() => {
+    if (open && !localOnly && !probe) void runProbe(true)
+  }, [open, localOnly, probe, runProbe])
+
+  const modelName = probe?.model === 'deepseek-flash' ? 'DeepSeek V4.1 Flash' : probe?.model
+  const modelStatus = localOnly
+    ? '仅本地解析'
+    : probing
+      ? '正在检测模型…'
+      : probe?.ok
+        ? `${modelName} · ${probe.milliseconds}ms`
+        : probe?.configured === false
+          ? '未配置密钥 · 本地解析'
+          : '本地解析 · 请测速检查连接'
 
   const sendUtterance = async (rawText: string, clarifyItemId?: string) => {
     const text = rawText.trim()
@@ -300,11 +331,21 @@ export default function ButlerPanel({
   if (!open) return null
 
   return (
-    <div
-      className="pointer-events-auto flex w-[360px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-xl border border-border-default bg-bg-surface/95 shadow-2xl"
+    <PopoverContent
+      aria-label="智能管家对话"
+      side={layout.side}
+      sideOffset={layout.sideOffset}
+      collisionPadding={layout.collisionPadding}
+      updatePositionStrategy="always"
+      onOpenAutoFocus={e => {
+        e.preventDefault()
+        inputRef.current?.focus({ preventScroll: true })
+      }}
+      className="pointer-events-auto flex flex-col overflow-hidden rounded-xl border border-border-default bg-bg-surface/95 p-0 shadow-2xl"
       style={{
         backdropFilter: 'blur(var(--glass-blur, 14px))',
-        height: 'min(520px, calc(100dvh - 130px))',
+        width: layout.width,
+        height: layout.height,
       }}
     >
       {/* 头部 */}
@@ -315,7 +356,7 @@ export default function ButlerPanel({
           </div>
           <div className="min-w-0">
             <div className="truncate text-xs font-semibold text-text-primary">
-              {live2d ? '智能管家 · 夜乃樱' : pack?.name ?? '智能管家 · 小樱'}
+              {live2d ? '智能管家 · ' + (characterName ?? '夜乃樱') : pack?.name ?? '智能管家 · 小樱'}
             </div>
             <div className="flex items-center gap-1.5 text-[10px] text-text-muted">
               <span
@@ -327,18 +368,23 @@ export default function ButlerPanel({
                       : 'bg-slate-400'
                 }`}
               />
-              <span className="truncate">
-                {localOnly
-                  ? '本地降级模式'
-                  : probe?.ok
-                    ? `${probe.model} · ${probe.milliseconds}ms`
-                    : '本地关键词降级'}
+              <span className="truncate" title={localOnly ? modelStatus : probe?.detail ?? modelStatus}>
+                {modelStatus}
               </span>
             </div>
           </div>
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setSettings((v) => !v)}
+            aria-pressed={settings}
+            title="模型设置"
+            className="flex h-7 items-center gap-1 rounded-md border border-border-default px-2 text-[11px] hover:bg-bg-subtle aria-pressed:text-accent"
+          >
+            <Settings2 className="h-3.5 w-3.5" />模型
+          </button>
           <button
             type="button"
             onClick={() => void runProbe(false)}
@@ -352,11 +398,13 @@ export default function ButlerPanel({
 
           <button
             type="button"
+            disabled={importing}
             onClick={() => folderInputRef.current?.click()}
-            title="导入本地 sakura/ 立绘文件夹（仅存于本机 IndexedDB）"
-            className="flex h-7 w-7 items-center justify-center rounded-md border border-border-default bg-bg-app text-text-secondary hover:bg-bg-subtle"
+            title="导入 Live2D Cubism 模型文件夹（含 .model3.json）或立绘包" aria-label="导入角色文件夹"
+            className="flex h-7 items-center gap-1 rounded-md border border-border-default bg-bg-app px-1.5 text-[11px] text-text-secondary hover:bg-bg-subtle"
           >
-            <FolderUp className="h-3.5 w-3.5" />
+            {importing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FolderUp className="h-3.5 w-3.5" />}
+            {importing ? '导入中' : 'Live2D'}
           </button>
           <input
             ref={folderInputRef}
@@ -368,19 +416,24 @@ export default function ButlerPanel({
             onChange={async (e) => {
               const files = e.target.files
               if (!files || files.length === 0) return
+              setImporting(true)
               try {
                 await onImportFolder(files)
               } finally {
+                setImporting(false)
                 e.target.value = ''
               }
             }}
           />
 
-          {pack?.source === 'indexeddb' ? (
+          {(live2d ? characterName : pack?.source === 'indexeddb') ? (
             <button
               type="button"
-              onClick={() => void onClearPack()}
-              title="还原默认原创立绘"
+              disabled={importing}
+              onClick={() => {
+                if (window.confirm('清除当前导入的角色并恢复默认形象？')) void onClearPack()
+              }}
+              title={live2d ? "清除缓存并恢复默认 Live2D" : "还原默认原创立绘"}
               className="flex h-7 w-7 items-center justify-center rounded-md border border-border-default bg-bg-app text-text-secondary hover:bg-bg-subtle"
             >
               <RotateCcw className="h-3.5 w-3.5" />
@@ -390,7 +443,7 @@ export default function ButlerPanel({
           <button
             type="button"
             onClick={onClose}
-            aria-label="收起智能管家"
+            aria-label="关闭管家对话框"
             className="flex h-7 w-7 items-center justify-center rounded-md text-text-muted hover:bg-bg-subtle hover:text-text-primary"
           >
             <X className="h-4 w-4" />
@@ -398,6 +451,9 @@ export default function ButlerPanel({
         </div>
       </div>
 
+      {settings ? (
+        <ModelSettings key={storageScope} onBack={() => setSettings(false)} onChange={() => setProbe(null)} />
+      ) : <>
       {/* 标签栏 + 解析模式切换 */}
       <div className="flex items-center justify-between border-b border-border-default bg-bg-subtle/50 px-3 py-1.5 text-xs">
         <div className="flex items-center gap-1">
@@ -484,7 +540,7 @@ export default function ButlerPanel({
               }}
             />
             <span>
-              允许外部 LLM：发送本句和本会话最近 4 条输入；不会发送房间、设备、状态或操作记录。会话闲置 30 分钟后清除。未勾选时仅使用本地解析。
+              允许外部模型（默认 DeepSeek V4.1 Flash）解析本句及最近 4 条会话输入。不会附带户型、设备清单或操作记录。会话闲置 30 分钟后清除。未勾选时仅使用本地解析。
             </span>
           </label>
         </div>
@@ -504,7 +560,7 @@ export default function ButlerPanel({
                   所有指令均先解析并经本地白名单校验，需你点击「确认执行」后才下发设备。
                 </p>
                 <div className="flex flex-wrap gap-1.5">
-                  {['把客厅空调调到 26 度', '打开客厅主灯', '把所有灯关掉'].map((sample) => (
+                  {['把书房台灯亮度调到 70%', '客厅电视音量调到 32%', '把客厅空调调到 26 度', '打开客厅主灯'].map((sample) => (
                     <button
                       key={sample}
                       type="button"
@@ -593,7 +649,7 @@ export default function ButlerPanel({
                             {pr.actions.map((a, idx) => (
                               <li
                                 key={`${a.itemId}-${a.capabilityKey}-${idx}`}
-                                className="flex items-center justify-between gap-2 text-[11px]"
+                                className="flex flex-wrap items-center justify-between gap-2 text-[11px]"
                               >
                                 <span className="truncate font-medium text-text-primary">
                                   {a.roomName ? `${a.roomName} · ` : ''}
@@ -602,6 +658,23 @@ export default function ButlerPanel({
                                 <span className="shrink-0 rounded bg-accent/10 px-1.5 py-0.5 text-accent">
                                   {a.capabilityName} → {a.displayValue}
                                 </span>
+                                {typeof a.value === 'number' && a.min != null && a.max != null && !msg.executed && !msg.cancelled && (
+                                  <input type="range" className="w-full accent-accent"
+                                    aria-label={a.itemName + a.capabilityName}
+                                    min={a.min} max={a.max} step={a.step ?? 1} value={a.value}
+                                    disabled={executingId === msg.id}
+                                    onChange={(e) => {
+                                      const value = e.currentTarget.valueAsNumber
+                                      setMessages((prev) => prev.map((m) => {
+                                        if (m.id !== msg.id || !m.parseResult) return m
+                                        const actions = m.parseResult.actions.map((action, i) => i === idx
+                                          ? { ...action, value, displayValue: String(value) + (action.unit ?? '') }
+                                          : action)
+                                        return { ...m, text: '已调整目标值，请确认后执行。', parseResult: { ...m.parseResult, actions } }
+                                      }))
+                                    }}
+                                  />
+                                )}
                               </li>
                             ))}
                           </ul>
@@ -659,6 +732,7 @@ export default function ButlerPanel({
             className="flex items-center gap-1.5 border-t border-border-default bg-bg-surface p-2"
           >
             <input
+              ref={inputRef}
               value={input}
               onChange={(e) => setInput(e.target.value)}
               placeholder="说一句话控制设备（如：把客厅空调调到26度）"
@@ -734,6 +808,7 @@ export default function ButlerPanel({
           )}
         </div>
       )}
-    </div>
+      </>}
+    </PopoverContent>
   )
 }

@@ -1,4 +1,6 @@
 import { Component, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Color } from 'three'
+import { daylightAt, roomLight, type LightMode } from './lighting.ts'
 import { Canvas, useThree } from '@react-three/fiber'
 import { ContactShadows, OrbitControls } from '@react-three/drei'
 import { Box, Eye, Layers, Moon, Sun, Tag } from 'lucide-react'
@@ -124,7 +126,9 @@ export default function Canvas3D({
   onFallbackTo2D,
 }: Props) {
   const [wallMode, setWallMode] = useState<WallViewMode>('smart')
-  const [nightMode, setNightMode] = useState(false)
+  const [lightMode, setLightMode] = useState<LightMode>('auto')
+  const daylight = daylightAt(new Date(nowMs), lightMode)
+  const nightMode = daylight < 0.5
   const [showAllLabels, setShowAllLabels] = useState(false)
   const [preset, setPreset] = useState<CameraPreset>('isometric')
   const [presetTick, setPresetTick] = useState(0)
@@ -154,20 +158,19 @@ export default function Canvas3D({
 
   const wallHeightM = wallMode === 'cutaway' ? WALL_HEIGHT_CUTAWAY_M : WALL_HEIGHT_FULL_M
   const isDarkTheme = theme === 'ark-hud'
-  const effectiveNight = nightMode || isDarkTheme
-
-  // 三套皮肤联动背景与光照氛围
-  const bgColor = nightMode
-    ? '#0b1120'
-    : theme === 'ark-hud'
-      ? '#0f172a'
-      : theme === 'sakura-glass'
-        ? '#fdf2f8'
-        : '#eef2f6'
-
-  const ambientIntensity = nightMode ? 0.18 : theme === 'ark-hud' ? 0.32 : 0.72
-  const sunIntensity = nightMode ? 0.25 : theme === 'ark-hud' ? 0.5 : 1.15
-  const sunColor = nightMode ? '#93c5fd' : theme === 'sakura-glass' ? '#ffe4e6' : '#fffbeb'
+  const dayBackground = isDarkTheme ? '#334155' : theme === 'sakura-glass' ? '#fdf2f8' : '#eef2f6'
+  const blend = (night: string, day: string) => new Color(night).lerp(new Color(day), daylight)
+  const bgColor = blend('#0b1120', dayBackground)
+  const ambientIntensity = 0.1 + daylight * 0.62
+  const sunIntensity = 0.08 + daylight * 1.07
+  const sunColor = blend('#93c5fd', theme === 'sakura-glass' ? '#ffe4e6' : '#fffbeb')
+  const devices = items.map((item) => {
+    const typ = typeByKey.get(item.typeKey)
+    const ready = item.kind !== 'device' || deviceReady(item, typ)
+    const vals = item.kind === 'device' && ready ? liveValuesFor(liveStates, item.id, typ, nowMs) : {}
+    return { item, typ, ready, vals, isOn: vals.power === true || vals.on === true }
+  })
+  const reflected = roomLight(plan.rooms, devices, daylight)
 
   return (
     <SceneErrorBoundary onFallback={onFallbackTo2D}>
@@ -228,17 +231,27 @@ export default function Canvas3D({
             ))}
           </div>
 
-          <button
-            type="button"
-            onClick={() => setNightMode((v) => !v)}
-            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
-              nightMode ? 'bg-indigo-600 text-white' : 'text-text-secondary hover:bg-bg-subtle'
-            }`}
-            title="切换日间/夜景环境光（夜景模式下开灯效果更直观）"
-          >
-            {nightMode ? <Moon className="h-3 w-3" /> : <Sun className="h-3 w-3" />}
-            <span>{nightMode ? '夜景灯光' : '日间光照'}</span>
-          </button>
+          <div className="inline-flex items-center rounded-md bg-bg-subtle p-0.5 text-[11px]">
+            <button
+              type="button"
+              aria-pressed={lightMode === 'auto'}
+              onClick={() => setLightMode('auto')}
+              className="rounded px-2 py-0.5 aria-pressed:bg-accent aria-pressed:text-white"
+              title="跟随本地时间，晨昏自动调光"
+            >
+              自动光照
+            </button>
+            <button
+              type="button"
+              onClick={() => setLightMode(nightMode ? 'day' : 'night')}
+              className="inline-flex items-center gap-1 rounded px-2 py-0.5 aria-pressed:bg-indigo-600 aria-pressed:text-white"
+              aria-pressed={lightMode !== 'auto'}
+              title="仅切换 3D 预览，点击自动光照恢复跟随时间"
+            >
+              {nightMode ? <Sun size={12} /> : <Moon size={12} />}
+              {nightMode ? '测试白天' : '测试夜晚'}
+            </button>
+          </div>
 
           <button
             type="button"
@@ -262,9 +275,9 @@ export default function Canvas3D({
           <ambientLight intensity={ambientIntensity} />
           <hemisphereLight
             args={[
-              effectiveNight ? '#1e293b' : '#ffffff',
-              effectiveNight ? '#0f172a' : '#d6d3d1',
-              effectiveNight ? 0.25 : 0.45,
+              blend('#1e293b', '#ffffff'),
+              blend('#0f172a', '#d6d3d1'),
+              0.2 + daylight * 0.25,
             ]}
           />
           <directionalLight
@@ -282,7 +295,7 @@ export default function Canvas3D({
           {/* 地面柔影与底座 */}
           <ContactShadows
             position={[bounds.centerX, 0.001, bounds.centerZ]}
-            opacity={effectiveNight ? 0.25 : 0.35}
+            opacity={0.25 + daylight * 0.1}
             scale={Math.max(16, bounds.span * 1.8)}
             blur={2.2}
             far={4}
@@ -295,13 +308,10 @@ export default function Canvas3D({
             showRoomLabels={showAllLabels}
             nightMode={nightMode}
             isDarkTheme={isDarkTheme}
+            reflected={reflected}
           />
 
-          {items.map((item) => {
-            const typ = typeByKey.get(item.typeKey)
-            const ready = item.kind !== 'device' || deviceReady(item, typ)
-            const vals = item.kind === 'device' && ready ? liveValuesFor(liveStates, item.id, typ, nowMs) : {}
-            const isOn = ready && (vals.power === true || vals.on === true)
+          {devices.map(({ item, typ, ready, vals, isOn }) => {
             const summary = item.kind === 'device' ? (ready ? stateSummary(typ, vals) : '未接入') : ''
             const tabletopElevM = resolveTabletopElevationM(item, items, typeByKey)
             return (
@@ -319,7 +329,7 @@ export default function Canvas3D({
                 summary={summary}
                 selected={item.id === selectedItemId}
                 showAllLabels={showAllLabels}
-                nightMode={effectiveNight}
+                nightMode={nightMode}
                 onSelect={() => onSelectItem(item.id)}
               />
             )

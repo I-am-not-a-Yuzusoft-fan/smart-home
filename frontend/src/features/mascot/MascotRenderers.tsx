@@ -4,7 +4,10 @@ import type { MascotRendererKind } from '../../lib/themeStore.ts'
 import type { MascotMood } from './director.ts'
 import type { LoadedSakuraPack } from './sakuraImport.ts'
 
+import type { CubismPack } from './cubismPack.ts'
+
 type RendererProps = {
+  cubism?: CubismPack
   mood: MascotMood
   speaking: boolean
   nodTick: number
@@ -190,21 +193,22 @@ function Live2DRenderer(props: RendererProps) {
   const [ready, setReady] = useState(false)
   useEffect(() => { pose.current = props }, [props])
   useEffect(() => {
+    setReady(false)
     const controller = new AbortController()
     const { signal } = controller
     const fail = (error: unknown) => {
       if (signal.aborted) return
       controller.abort()
       setReady(false)
-      console.warn('夜乃樱加载失败，已切换为立绘', error)
+      console.warn('Live2D 加载失败，已切换为立绘', error)
     }
     void import('./yoruno.ts').then(async ({ mountYoruno }) => {
       if (signal.aborted) return
-      await mountYoruno(canvas.current!, () => pose.current, signal, fail)
+      await mountYoruno(canvas.current!, () => pose.current, signal, fail, props.cubism)
       if (!signal.aborted) setReady(true)
     }).catch(fail)
     return () => controller.abort()
-  }, [])
+  }, [props.cubism])
   return (
     <div className="relative h-full w-full">
       {!ready && <SpriteRenderer {...props} />}
@@ -222,7 +226,7 @@ export function MascotRenderer(props: RendererProps) {
     case 'spine':
       return <SpineRenderer {...props} />
     case 'live2d':
-      return <Live2DRenderer {...props} />
+      return <Live2DRenderer key={props.cubism?.id ?? 'builtin'} {...props} />
     case 'sprite':
     default:
       return <SpriteRenderer mood={props.mood} speaking={props.speaking} nodTick={props.nodTick} pack={props.pack} />

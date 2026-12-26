@@ -43,6 +43,7 @@ var ErrAccountNotFound = errors.New("账号不存在")
 
 // Server 实现契约里的全部 handler。
 type Server struct {
+	edits editSessions
 	gen.Unimplemented
 
 	accounts       AccountStore
@@ -53,6 +54,7 @@ type Server struct {
 	modes          *control.ModeRunner
 	simEnv         *control.SimEnvStore
 	butler         ButlerStore
+	models         modelSettings
 	llm            *policy.LLMClient
 	butlerSessions *butlerSessionStore
 	mijiaQR        *mijialan.QRSessionManager
@@ -73,6 +75,7 @@ func New(accounts AccountStore, plan PlanStore, itemTypes ItemTypeStore, items I
 		itemTypes:      itemTypes,
 		items:          items,
 		commands:       commands,
+		models:         modelSettings{dir: ".cache/butler-models"},
 		butlerSessions: newButlerSessionStore(),
 		session:        session,
 		secure:         secure,

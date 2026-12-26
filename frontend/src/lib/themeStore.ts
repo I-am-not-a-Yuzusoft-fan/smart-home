@@ -28,7 +28,7 @@ function openAssetDB(): Promise<IDBDatabase> {
   })
 }
 
-export async function saveAssetBlob(key: string, blob: Blob): Promise<void> {
+export async function saveAssetBlob<T = Blob>(key: string, blob: T): Promise<void> {
   const db = await openAssetDB()
   try {
     await new Promise<void>((resolve, reject) => {
@@ -42,13 +42,13 @@ export async function saveAssetBlob(key: string, blob: Blob): Promise<void> {
   }
 }
 
-export async function loadAssetBlob(key: string): Promise<Blob | null> {
+export async function loadAssetBlob<T = Blob>(key: string): Promise<T | null> {
   const db = await openAssetDB()
   try {
     return await new Promise((resolve, reject) => {
       const tx = db.transaction(IDB_STORE, 'readonly')
       const req = tx.objectStore(IDB_STORE).get(key)
-      req.onsuccess = () => resolve((req.result as Blob | undefined) ?? null)
+      req.onsuccess = () => resolve((req.result as T | undefined) ?? null)
       req.onerror = () => reject(req.error)
     })
   } finally {

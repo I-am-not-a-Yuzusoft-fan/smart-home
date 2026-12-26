@@ -113,3 +113,29 @@ func TestDesktopRequest(t *testing.T) {
 		}
 	}
 }
+
+func TestButlerNumericControls(t *testing.T) {
+	devices := append(sampleDevices(), DeviceSnapshot{ID: "tv", Name: "客厅电视", RoomName: "客厅", Capabilities: []CapabilitySpec{
+		{Key: "volume", Name: "音量", Writable: true, Type: "number", Min: floatPtr(0), Max: floatPtr(100), Step: floatPtr(2), Unit: "%"},
+	}})
+	for _, tc := range []struct {
+		text, key string
+		value     float64
+	}{
+		{"把客厅电视音量调到32%", "volume", 32},
+		{"电视静音", "volume", 0},
+		{"把客厅主灯调到70%", "brightness", 70},
+	} {
+		intent, ok := KeywordParse(tc.text)
+		result := ResolveIntent(intent, "keyword-fallback", devices, SessionContext{})
+		if !ok || result.Status != "confirm" || len(result.Actions) != 1 || result.Actions[0].CapabilityKey != tc.key || result.Actions[0].Value != tc.value || result.Actions[0].Max == nil {
+			t.Errorf("%s: %+v", tc.text, result)
+		}
+	}
+	for _, text := range []string{"客厅电视音量调到120%", "客厅电视亮度调到50%"} {
+		intent, _ := KeywordParse(text)
+		if res := ResolveIntent(intent, "keyword-fallback", devices, SessionContext{}); res.Status != "rejected" || len(res.Actions) != 0 {
+			t.Errorf("must reject: %s", text)
+		}
+	}
+}

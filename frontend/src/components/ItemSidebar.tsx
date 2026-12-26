@@ -1,9 +1,11 @@
 import { GripVertical, Search } from 'lucide-react'
-import { useMemo } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Item, ItemKind, ItemType, Room } from '../api/client.ts'
 import { liveValuesFor, stateSummary } from '../features/control/live.ts'
 import { useNow } from '../features/control/useNow.ts'
 import { deviceReady } from '../features/device/binding.ts'
+import { ItemGraphic } from '../features/plan/itemArtwork2d.tsx'
+import type { CanvasTheme } from '../lib/useCanvasTheme.ts'
 import { ItemIcon } from '../lib/icons.tsx'
 import { cn } from '../lib/utils.ts'
 import { useLiveStore } from '../store/liveState.ts'
@@ -17,20 +19,25 @@ export type ItemFilters = {
 }
 
 type Props = {
+  theme: CanvasTheme
   types: ItemType[]
   items: Item[]
   rooms: Room[]
   filters: ItemFilters
   selectedItemId: string | null
   onFiltersChange: (patch: Partial<ItemFilters>) => void
+  onPreview: (type: ItemType, pointer: PointerEvent) => boolean
+  onDropType: (type: ItemType, pointer: PointerEvent) => void
+  onCancelDrag: () => void
   onSelectItem: (id: string) => void
 }
 
 /**
  * 「户型编辑」模式下的左侧素材库 + 已放物品筛选。
- * 家具库负责 HTML5 拖拽源，真正的落点在 PlanPage 的画布上。
+ * 直接捕获指针，避免系统拖放在鼠标旁额外绘制按钮的矩形快照。
  */
 export default function ItemSidebar({
+  theme,
   types,
   items,
   rooms,
@@ -38,7 +45,40 @@ export default function ItemSidebar({
   selectedItemId,
   onFiltersChange,
   onSelectItem,
+  onPreview,
+  onDropType,
+  onCancelDrag,
 }: Props) {
+  const drag = useRef<{ pointerId: number; button: HTMLButtonElement } | null>(null)
+  const [grab, setGrab] = useState<{ type: ItemType; x: number; y: number } | null>(null)
+
+  const cancelDrag = useCallback(() => {
+    const current = drag.current
+    if (!current) return
+    drag.current = null
+    if (current.button.hasPointerCapture(current.pointerId)) {
+      current.button.releasePointerCapture(current.pointerId)
+    }
+    setGrab(null)
+    onCancelDrag()
+  }, [onCancelDrag])
+
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (drag.current && e.key === 'Escape') {
+        e.preventDefault()
+        cancelDrag()
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    window.addEventListener('blur', cancelDrag)
+    return () => {
+      window.removeEventListener('keydown', onKey, true)
+      window.removeEventListener('blur', cancelDrag)
+      cancelDrag()
+    }
+  }, [cancelDrag])
+
   const namedRooms = useMemo(() => rooms.filter((room) => room.name), [rooms])
   const liveStates = useLiveStore((store) => store.states)
   const nowMs = useNow()
@@ -61,6 +101,13 @@ export default function ItemSidebar({
 
   return (
     <div className="flex h-full flex-col overflow-y-auto p-3">
+      {grab && (
+        <div aria-hidden="true" className="pointer-events-none fixed z-50 flex items-center gap-2 text-xs font-semibold text-text-primary"
+          style={{ left: grab.x - 19, top: grab.y - 15, textShadow: '0 0 3px var(--color-bg-surface)' }}>
+          <span className="h-[30px] w-[38px] opacity-75"><ItemGraphic type={grab.type} theme={theme} /></span>
+          {grab.type.name}
+        </div>
+      )}
       <section className="space-y-2">
         <div className="flex items-center justify-between">
           <h2 className="text-xs font-semibold tracking-wide text-text-secondary">素材库（拖入画布）</h2>
@@ -71,16 +118,31 @@ export default function ItemSidebar({
             <button
               key={typ.key}
               type="button"
-              draggable
-              onDragStart={(e) => {
-                e.dataTransfer.setData('application/x-smart-home-type', typ.key)
-                e.dataTransfer.effectAllowed = 'copy'
+              data-material={typ.key}
+              draggable={false}
+              onPointerDown={e => {
+                if (e.button !== 0 || !e.isPrimary || drag.current) return
+                e.preventDefault()
+                e.currentTarget.setPointerCapture(e.pointerId)
+                drag.current = { pointerId: e.pointerId, button: e.currentTarget }
               }}
-              className="group flex cursor-grab items-center gap-2 rounded-[var(--radius-sm)] border border-border-default bg-bg-surface px-2.5 py-2 text-left transition-colors hover:border-accent-border hover:bg-accent-soft/40 active:cursor-grabbing"
+              onPointerMove={e => {
+                if (drag.current?.pointerId !== e.pointerId) return
+                const overPlan = onPreview(typ, e.nativeEvent)
+                setGrab(overPlan ? null : { type: typ, x: e.clientX, y: e.clientY })
+              }}
+              onPointerUp={e => {
+                if (drag.current?.pointerId !== e.pointerId) return
+                cancelDrag()
+                onDropType(typ, e.nativeEvent)
+              }}
+              onPointerCancel={e => { if (drag.current?.pointerId === e.pointerId) cancelDrag() }}
+              onLostPointerCapture={e => { if (drag.current?.pointerId === e.pointerId) cancelDrag() }}
+              className="group flex cursor-grab touch-pan-y select-none items-center gap-3 px-2.5 py-2 text-left hover:text-accent active:cursor-grabbing"
               title={`拖拽放置「${typ.name}」`}
             >
-              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-bg-subtle text-text-secondary group-hover:bg-accent-soft group-hover:text-accent">
-                <ItemIcon iconName={typ.icons} typeKey={typ.key} kind={typ.kind} className="h-3.5 w-3.5" />
+              <span className="pointer-events-none h-8 w-10 shrink-0">
+                <ItemGraphic type={typ} theme={theme} />
               </span>
               <div className="min-w-0 flex-1">
                 <span className="block truncate text-xs font-medium text-text-primary">{typ.name}</span>

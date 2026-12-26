@@ -1,9 +1,7 @@
 import type { MascotMood } from './director.ts'
 
-// A short grace period keeps quick theme switches cheap without permanently
-// retaining 74 decoded images when the mascot is disabled.
-let users = 0
-let eviction: number | undefined
+import { loadBuiltin, readFolder, saveCubism, type CubismPack } from './cubismPack.ts'
+
 let core: Promise<void> | undefined
 function loadCore() {
   return core ??= new Promise<void>((resolve, reject) => {
@@ -37,26 +35,66 @@ const expressions: Record<MascotMood, string> = {
   中性: '中性', 不满: '难过', 害羞: '开心', 请求: '害羞', 困惑: '困惑', 惊讶: '惊讶',
 }
 
-export async function mountYoruno(canvas: HTMLCanvasElement, pose: () => Pose, signal: AbortSignal, fail: (e: unknown) => void) {
+// 同一份模型短时间重挂载时复用已解码的 Pixi 纹理。换包时各自释放资源。
+const resources = new WeakMap<CubismPack, { urls: Map<string, string>; users: number; timer?: number }>()
+
+async function openModel(pack?: CubismPack) {
   await loadCore()
-  const [{ Renderer, utils }, { Live2DModel, Cubism4InternalModel }] = await Promise.all([
+  const [{ utils }, { Live2DModel, Cubism4ModelSettings }] = await Promise.all([
     import('pixi.js'), import('pixi-live2d-display/cubism4'),
   ])
-  if (signal.aborted) return
-  clearTimeout(eviction)
-  users++
+  const source = pack ?? await loadBuiltin(Cubism4ModelSettings)
+  const settings = new Cubism4ModelSettings(structuredClone(source.manifest))
+  let entry = resources.get(source)
+  if (!entry) {
+    entry = { urls: new Map(), users: 0 }
+    for (const [path, file] of source.files) entry.urls.set(path, URL.createObjectURL(file))
+    resources.set(source, entry)
+  }
+  const cache = entry
+  clearTimeout(cache.timer)
+  cache.users++
+  settings.resolveURL = path => {
+    const url = cache.urls.get(path)
+    if (!url) throw new Error('未找到模型资源：' + path)
+    return url
+  }
   const release = () => {
-    if (--users) return
-    eviction = window.setTimeout(() => {
-      for (const [url, texture] of Object.entries(utils.TextureCache)) {
-        if (url.startsWith('/yoruno/') || url.startsWith(location.origin + '/yoruno/')) {
-          texture.destroy(true)
-        }
+    if (--cache.users) return
+    cache.timer = window.setTimeout(() => {
+      for (const url of cache.urls.values()) {
+        utils.TextureCache[url]?.destroy(true)
+        URL.revokeObjectURL(url)
       }
+      resources.delete(source)
     }, 30000)
   }
-  const model = await Live2DModel.from('/yoruno/model.model3.json', { autoUpdate: false, autoInteract: false })
-    .catch(error => { release(); throw error })
+  try {
+    const model = await Live2DModel.from(settings, { autoUpdate: false, autoInteract: false })
+    return { model, release, settings }
+  } catch (error) {
+    release()
+    throw error
+  }
+}
+
+export async function importCubism(files: File[]) {
+  await loadCore()
+  const { Cubism4ModelSettings } = await import('pixi-live2d-display/cubism4')
+  const pack = await readFolder(files, Cubism4ModelSettings)
+  // 验证 moc3 与纹理能实际解码，成功后才替换上次可用的缓存。
+  const { model, release } = await openModel(pack)
+  model.destroy()
+  release()
+  await saveCubism(pack)
+  return pack
+}
+
+export async function mountYoruno(canvas: HTMLCanvasElement, pose: () => Pose, signal: AbortSignal, fail: (e: unknown) => void, pack?: CubismPack) {
+  const { Renderer } = await import('pixi.js')
+  if (signal.aborted) return
+  const { model, release, settings } = await openModel(pack)
+  const { Cubism4InternalModel } = await import('pixi-live2d-display/cubism4')
   if (signal.aborted) release()
   else signal.addEventListener('abort', release, { once: true })
   // Pixi caches textures across mounts. Release this renderer's GPU resources on teardown.
@@ -96,10 +134,10 @@ export async function mountYoruno(canvas: HTMLCanvasElement, pose: () => Pose, s
         nodStart = now
       }
       const expression = expressions[state.mood]
-      if (previous !== expression) {
+      if (previous !== expression && settings.expressions?.some(e => e.Name === expression)) {
         previous = expression
         void model.expression(expression).catch((err) => {
-          console.debug('夜乃樱表情切换跳过', expression, err)
+          console.debug('Live2D 表情切换跳过', expression, err)
         })
       }
       if (moved && !reduced.matches) activeUntil = now + 600

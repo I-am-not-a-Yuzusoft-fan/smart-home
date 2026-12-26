@@ -131,6 +131,22 @@ func (s *Items) CreateItem(ctx context.Context, in ItemCreate) (Item, error) {
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	q := s.q.WithTx(tx)
+	id, err := InsertItem(ctx, q, in)
+	if err != nil {
+		return Item{}, err
+	}
+	row, err := q.GetItem(ctx, id)
+	if err != nil {
+		return Item{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Item{}, err
+	}
+	return itemFromRow(row.ID, row.TypeKey, row.Kind, row.Name, row.RoomHash, row.RoomName, row.X, row.Y, row.Rotation, row.Status, row.Attrs, row.WallID, row.WallOffset)
+}
+
+// InsertItem 在调用方事务内创建物品和初始状态，供单件创建及批量复制共用。
+func InsertItem(ctx context.Context, q *storegen.Queries, in ItemCreate) (pgtype.UUID, error) {
 	rawAttrs := in.Attrs
 	if len(rawAttrs) == 0 {
 		rawAttrs = json.RawMessage(`{}`)
@@ -148,7 +164,7 @@ func (s *Items) CreateItem(ctx context.Context, in ItemCreate) (Item, error) {
 		WallOffset: floatPtrValue(in.WallOffset),
 	})
 	if err != nil {
-		return Item{}, err
+		return pgtype.UUID{}, err
 	}
 	now := pgtype.Timestamptz{Time: time.Now(), Valid: true}
 	for _, state := range in.States {
@@ -159,17 +175,10 @@ func (s *Items) CreateItem(ctx context.Context, in ItemCreate) (Item, error) {
 			Source:        "device",
 			UpdatedAt:     now,
 		}); err != nil {
-			return Item{}, err
+			return pgtype.UUID{}, err
 		}
 	}
-	row, err := q.GetItem(ctx, id)
-	if err != nil {
-		return Item{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return Item{}, err
-	}
-	return itemFromRow(row.ID, row.TypeKey, row.Kind, row.Name, row.RoomHash, row.RoomName, row.X, row.Y, row.Rotation, row.Status, row.Attrs, row.WallID, row.WallOffset)
+	return id, nil
 }
 
 func (s *Items) UpdateItem(ctx context.Context, in ItemUpdate) (Item, error) {

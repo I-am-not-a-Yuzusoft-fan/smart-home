@@ -345,6 +345,9 @@ export default function TypeManager({ onClose }: Props) {
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ background: 'rgba(20,20,32,0.45)' }}>
       <section
+        role="dialog"
+        aria-modal="true"
+        aria-label="类型管理"
         className="flex h-[86vh] w-full max-w-6xl flex-col overflow-hidden"
         style={{ background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderRadius: 'var(--radius-md)' }}
       >
