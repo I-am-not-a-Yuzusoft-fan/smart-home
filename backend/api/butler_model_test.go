@@ -1,0 +1,70 @@
+package api
+
+import (
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestPersonalButlerModel(t *testing.T) {
+	dir := t.TempDir()
+	srv, _, _, cookie, _ := newButlerTestServer(t)
+	srv.models.dir = dir
+	router := srv.Router()
+	request := func(method, body string, want int) string {
+		t.Helper()
+		r := httptest.NewRequest(method, "/api/butler/model", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-Requested-With", "fetch")
+		r.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, r)
+		if rec.Code != want || strings.Contains(rec.Body.String(), "test-secret-key") {
+			t.Fatalf("%s: unexpected status %d or key leaked", method, rec.Code)
+		}
+		return rec.Body.String()
+	}
+	request("PUT", `{"model":"deepseek-flash"}`, 400)
+	request("PUT", `{"model":"bad","apiKey":"test-secret-key"}`, 400)
+	request("PUT", `{"model":"deepseek-flash","apiKey":"test-secret-key"}`, 200)
+	files, _ := os.ReadDir(dir)
+	if len(files) != 1 {
+		t.Fatal("expected one personal file")
+	}
+	path := filepath.Join(dir, files[0].Name())
+	data, err := os.ReadFile(path)
+	if err != nil || (runtime.GOOS == "windows" && strings.Contains(string(data), "test-secret-key")) {
+		t.Fatal("credential storage failed")
+	}
+	originalRouter, originalCookie := router, cookie
+	other, _, _, otherCookie, _ := newButlerTestServer(t)
+	other.models.dir = dir
+	router, cookie = other.Router(), otherCookie
+	if !strings.Contains(request("GET", "", 200), `"personal":false`) {
+		t.Fatal("another account saw personal settings")
+	}
+	request("PUT", `{"model":"deepseek-flash"}`, 400)
+	request("DELETE", "", 200)
+	router, cookie = originalRouter, originalCookie
+	reopened := modelSettings{dir: dir}
+	cfg, err := reopened.read(path)
+	if err != nil || cfg.APIKey != "test-secret-key" || cfg.Model != "deepseek-flash" {
+		t.Fatal("reload failed")
+	}
+	if !strings.Contains(request("GET", "", 200), `"personal":true`) {
+		t.Fatal("missing model")
+	}
+	request("PUT", `{"model":"deepseek-v4-pro"}`, 200)
+	cfg, err = reopened.read(path)
+	if err != nil || cfg.APIKey != "test-secret-key" || cfg.Model != "deepseek-v4-pro" {
+		t.Fatal("update failed")
+	}
+	if !strings.Contains(request("DELETE", "", 200), `"personal":false`) {
+		t.Fatal("failed to clear")
+	}
+	request("DELETE", "", 200)
+	request("PUT", `{"model":"deepseek-flash"}`, 400)
+}

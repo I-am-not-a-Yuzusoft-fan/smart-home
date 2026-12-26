@@ -1163,6 +1163,114 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /api/plan/selection:
+    post:
+      operationId: transformSelection
+      summary: 在一个事务中修改户型选区，保留门窗和挂墙关系
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version, action, wallIds, itemIds, x, y, degrees]
+              properties:
+                version: { type: integer, format: int64 }
+                action: { type: string, enum: [move, rotate, copy, delete] }
+                wallIds: { type: array, items: { type: string, format: uuid } }
+                itemIds: { type: array, items: { type: string, format: uuid } }
+                x: { type: number, format: double, description: 旋转中心或平移向量的 X 坐标（厘米） }
+                y: { type: number, format: double, description: 旋转中心或平移向量的 Y 坐标（厘米） }
+                degrees: { type: number, format: double, description: 顺时针角度 }
+      responses:
+        "200":
+          description: 编辑结果的选区，复制时返回新建对象
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanSelection"
+        "400":
+          description: 选区或目标位置无效
+        "403":
+          description: 需要管理员权限
+        "409":
+          description: 户型已更新或墙体重合
+
+  /api/plan/history:
+    post:
+      operationId: restorePlanHistory
+      summary: 按当前管理员页面的历史恢复户型
+      description: 首次 GET /api/plan 及编辑写入携带相同的 X-Plan-Page UUID。X-Plan-History 响应头包含 undo、redo 数量及 dirty 标志。最多保留 20 步，reset 目标独立保留。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action: { type: string, enum: [undo, redo, reset] }
+      responses:
+        "204":
+          description: 已恢复，重新读取户型及物品
+        "400":
+          description: 无效操作
+        "403":
+          description: 需要管理员权限
+        "409":
+          description: 历史失效或其他页面已修改户型
+
+  /api/butler/model:
+    get:
+      operationId: getButlerModel
+      summary: 查看本人模型设置，密钥不回传
+      responses:
+        "200":
+          description: 生效模型、是否已配置、是否使用个人设置
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ButlerModelStatus"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+    put:
+      operationId: saveButlerModel
+      summary: 保存个人 DeepSeek 配置，省略密钥时沿用个人密钥
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model]
+              additionalProperties: false
+              properties:
+                model: { type: string, enum: [deepseek-flash, deepseek-v4-pro] }
+                apiKey: { type: string, writeOnly: true, maxLength: 512 }
+      responses:
+        "200":
+          description: 已保存
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ButlerModelStatus"
+        "400":
+          description: 模型或密钥无效
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+    delete:
+      operationId: clearButlerModel
+      summary: 清除个人密钥及设置并恢复服务端默认配置
+      responses:
+        "200":
+          description: 默认配置状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ButlerModelStatus"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+
   /api/butler/probe:
     post:
       operationId: probeButler
@@ -1334,6 +1442,13 @@ components:
           schema:
             $ref: "#/components/schemas/Error"
   schemas:
+    ButlerModelStatus:
+      type: object
+      required: [model, configured, personal]
+      properties:
+        model: { type: string }
+        configured: { type: boolean }
+        personal: { type: boolean }
     StateHistory:
       type: object
       required: [id, itemId, capabilityKey, value, source, recordedAt]
@@ -1549,9 +1664,15 @@ components:
           type: number
           format: double
           description: 弧度（度），0 为直墙
+    PlanSelection:
+      type: object
+      required: [wallIds, itemIds]
+      properties:
+        wallIds: { type: array, items: { type: string, format: uuid } }
+        itemIds: { type: array, items: { type: string, format: uuid } }
     Plan:
       type: object
-      required: [corners, walls, openings, rooms, openWalls, staleRooms, version]
+      required: [corners, walls, openings, rooms, openWalls, openWallIds, staleRooms, version]
       properties:
         corners:
           type: array
@@ -1575,6 +1696,10 @@ components:
             墙没围成闭环时这里是空数组，`openWalls` 会给出提示依据。
           items:
             $ref: "#/components/schemas/Room"
+        openWallIds:
+          type: array
+          description: 未参与任何闭合区域的原墙 ID，弧墙不重复计数
+          items: { type: string, format: uuid }
         openWalls:
           type: integer
           description: 没有参与任何闭合区域的墙数；大于 0 时前端提示「还有墙没围上」

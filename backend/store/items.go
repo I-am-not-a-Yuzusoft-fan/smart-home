@@ -131,6 +131,22 @@ func (s *Items) CreateItem(ctx context.Context, in ItemCreate) (Item, error) {
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	q := s.q.WithTx(tx)
+	id, err := InsertItem(ctx, q, in)
+	if err != nil {
+		return Item{}, err
+	}
+	row, err := q.GetItem(ctx, id)
+	if err != nil {
+		return Item{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Item{}, err
+	}
+	return itemFromRow(row.ID, row.TypeKey, row.Kind, row.Name, row.RoomHash, row.RoomName, row.X, row.Y, row.Rotation, row.Status, row.Attrs, row.WallID, row.WallOffset)
+}
+
+// InsertItem 在调用方事务内创建物品和初始状态，供单件创建及批量复制共用。
+func InsertItem(ctx context.Context, q *storegen.Queries, in ItemCreate) (pgtype.UUID, error) {
 	rawAttrs := in.Attrs
 	if len(rawAttrs) == 0 {
 		rawAttrs = json.RawMessage(`{}`)
@@ -148,28 +164,29 @@ func (s *Items) CreateItem(ctx context.Context, in ItemCreate) (Item, error) {
 		WallOffset: floatPtrValue(in.WallOffset),
 	})
 	if err != nil {
-		return Item{}, err
+		return pgtype.UUID{}, err
 	}
 	now := pgtype.Timestamptz{Time: time.Now(), Valid: true}
-	for _, state := range in.States {
-		if err := q.UpsertState(ctx, storegen.UpsertStateParams{
-			ItemID:        id,
-			CapabilityKey: state.Key,
-			Value:         state.Value,
-			Source:        "device",
-			UpdatedAt:     now,
-		}); err != nil {
-			return Item{}, err
+	states := make([]storegen.UpsertStateParams, len(in.States))
+	for i, state := range in.States {
+		states[i] = storegen.UpsertStateParams{
+			ItemID: id, CapabilityKey: state.Key, Value: state.Value, Source: "device", UpdatedAt: now,
 		}
 	}
-	row, err := q.GetItem(ctx, id)
-	if err != nil {
-		return Item{}, err
+	if err := initItemStates(ctx, q, states); err != nil {
+		return pgtype.UUID{}, err
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return Item{}, err
+	return id, nil
+}
+
+// 仅在创建物品的事务内初始化状态。恢复已删除物品时保留原来源及时间戳。
+func initItemStates(ctx context.Context, q *storegen.Queries, states []storegen.UpsertStateParams) error {
+	for _, state := range states {
+		if err := q.UpsertState(ctx, state); err != nil {
+			return err
+		}
 	}
-	return itemFromRow(row.ID, row.TypeKey, row.Kind, row.Name, row.RoomHash, row.RoomName, row.X, row.Y, row.Rotation, row.Status, row.Attrs, row.WallID, row.WallOffset)
+	return nil
 }
 
 func (s *Items) UpdateItem(ctx context.Context, in ItemUpdate) (Item, error) {

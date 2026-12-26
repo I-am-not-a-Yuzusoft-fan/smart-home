@@ -77,47 +77,54 @@ export function getWallTextureSpec(): RoomTextureSpec {
   return TEXTURE_SPECS.wall_plaster
 }
 
-const imageCache = new Map<string, HTMLImageElement>()
+// 只缓存完整图片，同一资源并发加载时共享请求，失败后允许下次重试。
+const images = new Map<string, Promise<HTMLImageElement>>()
 
-/** 加载 2D Konva 地板无缝贴图，返回 key -> HTMLImageElement 映射。 */
-export function useFloorTextureImages(enabled: boolean): Partial<Record<TextureAssetKey, HTMLImageElement>> {
-  const [loaded, setLoaded] = useState<Partial<Record<TextureAssetKey, HTMLImageElement>>>(() => {
-    const initial: Partial<Record<TextureAssetKey, HTMLImageElement>> = {}
-    for (const key of ['wood_living', 'wood_bedroom', 'tile_wet', 'stone_balcony'] as TextureAssetKey[]) {
-      const cached = imageCache.get(key)
-      if (cached && cached.complete && cached.naturalWidth > 0) {
-        initial[key] = cached
-      }
+export async function readImage(url: string): Promise<HTMLImageElement> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await new Promise<HTMLImageElement>((resolve, reject) => {
+        const img = new Image()
+        img.decoding = 'async'
+        img.onload = () => resolve(img)
+        img.onerror = () => reject(new Error('图片读取失败'))
+        img.src = url
+      })
+    } catch (error) {
+      if (attempt >= 2) throw error
+      await new Promise(resolve => setTimeout(resolve, 400 * (attempt + 1)))
     }
-    return initial
+  }
+}
+
+export function textureImage(key: TextureAssetKey) {
+  const previous = images.get(key)
+  if (previous) return previous
+  const image = readImage(TEXTURE_SPECS[key].url).catch(error => {
+    images.delete(key)
+    throw error
   })
+  images.set(key, image)
+  return image
+}
 
+export type TextureImages = Partial<Record<TextureAssetKey, HTMLImageElement>>
+
+export function useFloorTextureImages(enabled: boolean, retry: number, includeWall: boolean) {
+  const [loaded, setLoaded] = useState<TextureImages>({})
+  const [failed, setFailed] = useState(false)
   useEffect(() => {
-    if (!enabled || typeof Image === 'undefined') return
+    if (!enabled) return
     let active = true
+    setFailed(false)
     const keys: TextureAssetKey[] = ['wood_living', 'wood_bedroom', 'tile_wet', 'stone_balcony']
-
+    if (includeWall) keys.push('wall_plaster')
     for (const key of keys) {
-      const cached = imageCache.get(key)
-      if (cached && cached.complete && cached.naturalWidth > 0) {
-        setLoaded((prev) => (prev[key] ? prev : { ...prev, [key]: cached }))
-        continue
-      }
-      const img = new Image()
-      img.decoding = 'async'
-      img.onload = () => {
-        imageCache.set(key, img)
-        if (active) {
-          setLoaded((prev) => ({ ...prev, [key]: img }))
-        }
-      }
-      img.src = TEXTURE_SPECS[key].url
+      void textureImage(key).then(image => {
+        if (active) setLoaded(prev => prev[key] === image ? prev : { ...prev, [key]: image })
+      }).catch(() => { if (active) setFailed(true) })
     }
-
-    return () => {
-      active = false
-    }
-  }, [enabled])
-
-  return loaded
+    return () => { active = false }
+  }, [enabled, retry, includeWall])
+  return { loaded, failed: enabled && failed }
 }

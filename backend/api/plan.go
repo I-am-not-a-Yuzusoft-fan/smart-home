@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -453,6 +454,47 @@ func (s *Server) DeleteOpening(w http.ResponseWriter, r *http.Request, openingID
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func derivePlan(corners []PlanCorner, walls []PlanWall) (control.Result, []openapi_types.UUID) {
+	// 房间由后端唯一推导：前端拿到的是结果，不自己算——两套实现迟早会分叉。
+	points := make([]control.Point, 0, len(corners))
+	for _, c := range corners {
+		points = append(points, control.Point{ID: c.ID.String(), X: c.X, Y: c.Y})
+	}
+	edges := make([]control.Wall, 0, len(walls))
+	// 同一弧墙展开为连续边，只有整组边都未参与围合才标为红色。
+	starts := make([]int, 0, len(walls)+1)
+	for _, w := range walls {
+		starts = append(starts, len(edges))
+		if math.Abs(w.ArcExtent) < 0.5 {
+			edges = append(edges, control.Wall{A: w.AID.String(), B: w.BID.String()})
+			continue
+		}
+		// 弧墙先离散成折线再进推导：房间多边形因此是折线近似（≤5° 一段）。
+		// 采样点用「墙 id + 序号」当临时端点，不落库，墙一改哈希自然就变。
+		prev := w.AID.String()
+		for i, ap := range control.ArcPolyline(control.Point{X: w.AX, Y: w.AY}, control.Point{X: w.BX, Y: w.BY}, w.ArcExtent) {
+			id := fmt.Sprintf("%s#arc%d", w.ID.String(), i)
+			points = append(points, control.Point{ID: id, X: ap.X, Y: ap.Y})
+			edges = append(edges, control.Wall{A: prev, B: id})
+			prev = id
+		}
+		edges = append(edges, control.Wall{A: prev, B: w.BID.String()})
+	}
+	derived := control.Derive(points, edges)
+	starts = append(starts, len(edges))
+	open := make([]bool, len(edges))
+	for _, i := range derived.OpenIndices {
+		open[i] = true
+	}
+	openIDs := make([]openapi_types.UUID, 0)
+	for i, wall := range walls {
+		if !slices.Contains(open[starts[i]:starts[i+1]], false) {
+			openIDs = append(openIDs, wall.ID)
+		}
+	}
+	return derived, openIDs
+}
+
 func (s *Server) readPlan(ctx context.Context) (gen.Plan, error) {
 	corners, walls, err := s.plan.LoadPlan(ctx)
 	if err != nil {
@@ -472,29 +514,9 @@ func (s *Server) readPlan(ctx context.Context) (gen.Plan, error) {
 	for _, c := range corners {
 		plan.Corners = append(plan.Corners, gen.Corner{Id: c.ID, X: c.X, Y: c.Y})
 	}
-	// 房间由后端唯一推导：前端拿到的是结果，不自己算——两套实现迟早会分叉。
-	points := make([]control.Point, 0, len(corners))
-	for _, c := range corners {
-		points = append(points, control.Point{ID: c.ID.String(), X: c.X, Y: c.Y})
-	}
-	edges := make([]control.Wall, 0, len(walls))
-	for _, w := range walls {
-		if math.Abs(w.ArcExtent) < 0.5 {
-			edges = append(edges, control.Wall{A: w.AID.String(), B: w.BID.String()})
-			continue
-		}
-		// 弧墙先离散成折线再进推导：房间多边形因此是折线近似（≤5° 一段）。
-		// 采样点用「墙 id + 序号」当临时端点，不落库，墙一改哈希自然就变。
-		prev := w.AID.String()
-		for i, ap := range control.ArcPolyline(control.Point{X: w.AX, Y: w.AY}, control.Point{X: w.BX, Y: w.BY}, w.ArcExtent) {
-			id := fmt.Sprintf("%s#arc%d", w.ID.String(), i)
-			points = append(points, control.Point{ID: id, X: ap.X, Y: ap.Y})
-			edges = append(edges, control.Wall{A: prev, B: id})
-			prev = id
-		}
-		edges = append(edges, control.Wall{A: prev, B: w.BID.String()})
-	}
-	derived := control.Derive(points, edges)
+	derived, planOpenWalls := derivePlan(corners, walls)
+	plan.OpenWallIds = planOpenWalls
+	plan.OpenWalls = len(planOpenWalls)
 
 	names, err := s.plan.LoadRoomNames(ctx)
 	if err != nil {
@@ -520,7 +542,6 @@ func (s *Server) readPlan(ctx context.Context) (gen.Plan, error) {
 		}
 		plan.Rooms = append(plan.Rooms, room)
 	}
-	plan.OpenWalls = derived.OpenWalls
 
 	openings, err := s.plan.LoadOpenings(ctx)
 	if err != nil {

@@ -233,6 +233,8 @@ func (s *Server) DeleteItemType(w http.ResponseWriter, r *http.Request, key stri
 	if !requireAdmin(w, r) {
 		return
 	}
+	s.edits.mu.Lock()
+	defer s.edits.mu.Unlock()
 	refs, err := s.itemTypes.CountItemsByType(r.Context(), key)
 	if err != nil {
 		s.log.ErrorContext(r.Context(), "统计类型引用失败", "err", err)
@@ -258,6 +260,7 @@ func (s *Server) DeleteItemType(w http.ResponseWriter, r *http.Request, key stri
 		writeError(w, http.StatusNotFound, gen.NOTFOUND, "类型不存在")
 		return
 	}
+	s.edits.invalidateType(key, pageKey(r), w)
 	w.WriteHeader(http.StatusNoContent)
 }
 

@@ -1,4 +1,5 @@
 import { Component, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { lampLevel } from './lighting.ts'
 import { useFrame } from '@react-three/fiber'
 import { Html, useGLTF } from '@react-three/drei'
 import * as THREE from 'three'
@@ -186,9 +187,9 @@ function ProceduralItemMesh({
     case 'desk_lamp':
     case 'mijia_desk_lamp':
     case 'homekit_desk_lamp': {
-      const brightness = numVal('brightness', isOn ? 65 : 0)
+      const level = isOn ? lampLevel(liveValues.brightness) : 0
       const lightColor = colorTempToHex(numVal('color_temp', 4500))
-      const intensity = isOn ? (brightness / 100) * (nightMode ? 3.2 : 1.2) : 0
+      const intensity = level * 5
       return (
         <group>
           <mesh position={[0, 0.02, 0]} castShadow>
@@ -204,7 +205,7 @@ function ProceduralItemMesh({
             <meshStandardMaterial
               color={isOn ? lightColor : '#64748b'}
               emissive={isOn ? lightColor : '#000000'}
-              emissiveIntensity={isOn ? 1.2 : 0}
+              emissiveIntensity={level * 2}
             />
           </mesh>
           {isOn ? <pointLight position={[0, 0.34, 0.08]} color={lightColor} intensity={intensity} distance={4.5} decay={2} /> : null}
@@ -476,7 +477,7 @@ export function ItemModel3D({
   })
 
   const lampColor = item.typeKey === 'lamp' ? colorTempToHex(typeof liveValues.color_temp === 'number' ? liveValues.color_temp : 2800) : undefined
-  const lampBrightness = typeof liveValues.brightness === 'number' ? liveValues.brightness : 50
+  const lampBrightness = lampLevel(liveValues.brightness)
 
   const proceduralFallback = (
     <ProceduralItemMesh
@@ -533,7 +534,7 @@ export function ItemModel3D({
         <pointLight
           position={[0, spec.heightM + 0.08, 0]}
           color={lampColor}
-          intensity={(lampBrightness / 100) * (nightMode ? 3.5 : 1.4)}
+          intensity={lampBrightness * 5}
           distance={5}
           decay={2}
         />

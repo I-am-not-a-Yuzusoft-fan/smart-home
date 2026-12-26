@@ -1,3 +1,4 @@
+import { randomId } from '../../lib/randomId.ts'
 import { PencilRuler, Search, Sparkles } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { toast } from 'sonner'
@@ -93,7 +94,7 @@ export default function RoomDeviceList({
       await sendItemCommand(item.id, {
         capabilityKey: capKey,
         value: nextValue,
-        requestId: crypto.randomUUID(),
+        requestId: randomId(),
       })
       toast.success(`${item.name} 已${nextValue ? '开启' : '关闭'}`)
     } catch (e) {

@@ -247,7 +247,7 @@ export default function ThemeCustomizerPopover() {
               </div>
 
               {mascotRenderer === 'live2d' ? (
-                <p className="text-[11px] text-text-muted">夜乃樱 · 拖动调整位置，点击打开管家</p>
+                <p className="text-[11px] text-text-muted">点击管家面板的文件夹图标导入 Cubism 模型，拖动角色可调整位置</p>
               ) : null}
             </div>
           ) : null}

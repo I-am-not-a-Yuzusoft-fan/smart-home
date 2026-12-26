@@ -524,11 +524,21 @@ func TestModeRunnerOfflineContinueAbortAndDeletedItem(t *testing.T) {
 	}
 }
 
+func TestModeRunnerTimeoutBeforeFirstRead(t *testing.T) {
+	// 让启动后的上下文在读取执行快照前到期，不能遗留 running 和 pending。
+	checkModeTimeout(t, time.Nanosecond)
+}
+
 func TestModeRunnerTimeoutTerminatesRemainingSteps(t *testing.T) {
+	checkModeTimeout(t, 120*time.Millisecond)
+}
+
+func checkModeTimeout(t *testing.T, timeout time.Duration) {
+	t.Helper()
 	pool := openTestPool(t)
 	cmdHandler := control.NewCommandHandler(pool, device.NewSimulatorAdapter(5*time.Millisecond, 0), time.Second)
 	runner := control.NewModeRunner(pool, cmdHandler, nil)
-	runner.SetMaxRunDuration(120 * time.Millisecond)
+	runner.SetMaxRunDuration(timeout)
 
 	lightID := uuid.MustParse("00000000-0000-4000-8000-000000000301")
 	adminID := uuid.MustParse("00000000-0000-4000-8000-000000000001")
@@ -545,7 +555,7 @@ func TestModeRunnerTimeoutTerminatesRemainingSteps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start 失败: %v", err)
 	}
-	// 超时本身是 120ms；`go test ./...` 并行跑其它包时 DB/CPU 负载会把落库推后，
+	// `go test ./...` 并行跑其它包时 DB/CPU 负载会把落库推后，
 	// 这里只等任务结束再断言，不限制它必须在 5s 内完成。
 	final := waitRunDone(t, runner, uuid.UUID(detail.Run.ID.Bytes), 15*time.Second)
 	if final.Run.Status != control.RunStatusFailed {

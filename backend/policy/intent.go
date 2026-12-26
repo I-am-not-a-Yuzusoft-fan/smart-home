@@ -47,6 +47,7 @@ type CapabilitySpec struct {
 	Unit     string
 	Min      *float64
 	Max      *float64
+	Step     *float64
 	Writable bool
 	Options  []struct {
 		Value string
@@ -75,13 +76,17 @@ type SessionContext struct {
 
 // PlannedAction 是一条通过白名单与范围校验、待用户确认后下发的指令。
 type PlannedAction struct {
-	ItemID        string `json:"itemId"`
-	ItemName      string `json:"itemName"`
-	RoomName      string `json:"roomName,omitempty"`
-	CapabilityKey string `json:"capabilityKey"`
-	Capability    string `json:"capabilityName"`
-	Value         any    `json:"value"`
-	DisplayValue  string `json:"displayValue"`
+	Min           *float64 `json:"min,omitempty"`
+	Max           *float64 `json:"max,omitempty"`
+	Step          *float64 `json:"step,omitempty"`
+	Unit          string   `json:"unit,omitempty"`
+	ItemID        string   `json:"itemId"`
+	ItemName      string   `json:"itemName"`
+	RoomName      string   `json:"roomName,omitempty"`
+	CapabilityKey string   `json:"capabilityKey"`
+	Capability    string   `json:"capabilityName"`
+	Value         any      `json:"value"`
+	DisplayValue  string   `json:"displayValue"`
 }
 
 // ClarifyOption 是歧义反问时提供给用户点选的候选设备（FR-8.6）。
@@ -137,6 +142,8 @@ var (
 		{"落地扇", "风扇"},
 		{"风扇", "风扇"},
 		{"电视", "电视"},
+		{"音箱", "音箱"},
+		{"音响", "音响"},
 		{"插座", "插座"},
 		{"门锁", "门锁"},
 		{"门", "门锁"},
@@ -188,6 +195,21 @@ func KeywordParse(utterance string) (ParsedIntent, bool) {
 
 	// 5. 动作与参数
 	switch {
+	case strings.Contains(text, "音量") || strings.Contains(text, "声音") || strings.Contains(text, "静音"):
+		intent.Action = "set_volume"
+		if strings.Contains(text, "静音") && !strings.Contains(text, "取消静音") && !strings.Contains(text, "解除静音") {
+			intent.Params["value"] = 0.0
+		} else if v, ok := extractFirstNumber(text); ok {
+			intent.Params["value"] = v
+		}
+		if intent.Device == "" {
+			intent.Device = "电视"
+		}
+	case strings.Contains(text, "灯") && (strings.Contains(text, "%") || strings.Contains(text, "％")) && !strings.Contains(text, "色温"):
+		intent.Action = "set_brightness"
+		if v, ok := extractFirstNumber(text); ok {
+			intent.Params["value"] = v
+		}
 	case strings.Contains(text, "调暗") || strings.Contains(text, "暗一点"):
 		intent.Action = "set_brightness"
 		intent.Params["value"] = 25.0
@@ -201,6 +223,11 @@ func KeywordParse(utterance string) (ParsedIntent, bool) {
 		}
 	case strings.Contains(text, "色温"):
 		intent.Action = "set_color_temp"
+		if v, ok := extractFirstNumber(text); ok {
+			intent.Params["value"] = v
+		}
+	case strings.Contains(text, "窗帘") && (strings.Contains(text, "调到") || strings.Contains(text, "开度") || strings.Contains(text, "比例")):
+		intent.Action = "set_position"
 		if v, ok := extractFirstNumber(text); ok {
 			intent.Params["value"] = v
 		}
@@ -409,6 +436,7 @@ func ResolveIntent(parsed ParsedIntent, source string, devices []DeviceSnapshot,
 			Capability:    capSpec.Name,
 			Value:         val,
 			DisplayValue:  display,
+			Min:           capSpec.Min, Max: capSpec.Max, Step: capSpec.Step, Unit: capSpec.Unit,
 		})
 	}
 
@@ -494,6 +522,9 @@ func mapActionToCapability(dev DeviceSnapshot, intent ParsedIntent) (CapabilityS
 		} else if capSpec, ok = findCap("position"); ok {
 			target = 0.0
 		}
+	case "set_volume":
+		capSpec, ok = findCap("volume")
+		target = rawVal
 	case "set_brightness":
 		capSpec, ok = findCap("brightness")
 		target = rawVal

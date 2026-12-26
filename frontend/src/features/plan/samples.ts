@@ -70,6 +70,9 @@ export function syntheticCalibrations(): Promise<Map<string, SampleCalibration>>
       })
     }
     return map
-  })()
+  })().catch(error => {
+    calibrationCache = null
+    throw error
+  })
   return calibrationCache
 }

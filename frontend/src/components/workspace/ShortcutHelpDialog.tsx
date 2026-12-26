@@ -15,13 +15,24 @@ const SHORTCUTS: { keys: string[]; desc: string }[] = [
   { keys: ['Ctrl/Cmd', 'Z'], desc: '撤销户型修改（编辑模式）' },
   { keys: ['Ctrl/Cmd', 'Shift', 'Z'], desc: '重做户型修改（编辑模式）' },
   { keys: ['Shift'], desc: '画墙时解除正交吸附，自由角度' },
-  { keys: ['Delete'], desc: '删除当前选中的墙体（编辑模式）' },
+  { keys: ['拖拽'], desc: '画墙，按住 Ctrl 或 Alt 拖出弧墙' },
+  { keys: ['B'], desc: '矩形框选，向右全包、向左相交' },
+  { keys: ['P', 'Enter'], desc: '多边形圈选，点起点或回车完成，F 同时放大' },
+  { keys: ['Shift', '点击'], desc: '增减选中对象，框选时按住可追加' },
+  { keys: ['Ctrl/Cmd', 'A'], desc: '全选墙与物品' },
+  { keys: ['Z'], desc: '拖框放大局部' },
+  { keys: ['F'], desc: '聚焦选区，无选区时回到全览' },
+  { keys: ['R'], desc: '按工具栏角度旋转，Shift 反向' },
+  { keys: ['M'], desc: '移动选区，单击确定新中心' },
+  { keys: ['Ctrl/Cmd', 'C / V'], desc: '复制 / 粘贴并指定落点' },
+  { keys: ['Ctrl/Cmd', 'D'], desc: '直接复制到指定落点' },
+  { keys: ['Delete'], desc: '删除选中的墙或物品' },
 ]
 
 export default function ShortcutHelpDialog({ open, onOpenChange }: Props) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-md">
+      <DialogContent className="max-h-[85dvh] max-w-md overflow-y-auto">
         <DialogHeader>
           <DialogTitle>快捷键速查</DialogTitle>
           <DialogDescription>在画布与工作区中使用快捷键提升操控效率</DialogDescription>

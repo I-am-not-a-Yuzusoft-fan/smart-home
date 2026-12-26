@@ -73,7 +73,7 @@ export default function AppHeader({
   const isAdmin = user.role === 'admin'
 
   return (
-    <header className="z-20 flex h-[52px] shrink-0 items-center justify-between gap-3 border-b border-border-default bg-bg-surface px-3">
+    <header className="z-30 flex min-h-[52px] shrink-0 flex-wrap items-center justify-between gap-1 border-b border-border-default bg-bg-surface px-2 py-1.5 md:flex-nowrap md:gap-3 md:px-3">
       {/* 左段：品牌 + 左侧栏开关 + 实时连接灯 */}
       <div className="flex min-w-0 items-center gap-2">
         <Tooltip>
@@ -90,7 +90,7 @@ export default function AppHeader({
           <TooltipContent>切换左侧栏（快捷键 [ ）</TooltipContent>
         </Tooltip>
 
-        <div className="flex items-center gap-2">
+        <div className="hidden items-center gap-2 lg:flex">
           <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-sm)] bg-accent-soft text-accent">
             <Home className="h-4 w-4" />
           </div>
@@ -128,7 +128,7 @@ export default function AppHeader({
       {isAdmin ? (
         <nav
           aria-label="工作模式切换"
-          className="inline-flex items-center rounded-full border border-border-default bg-bg-subtle p-0.5"
+          className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full border border-border-default bg-bg-subtle p-0.5 max-sm:order-last max-sm:mx-auto max-sm:w-full max-sm:justify-center max-sm:[&>button]:flex-1 max-sm:[&>button]:justify-center"
         >
           <button
             type="button"
@@ -164,7 +164,7 @@ export default function AppHeader({
       )}
 
       {/* 右段：仿真环境 Popover + 操作日志 + 管理员类型管理（编辑态） + 用户菜单 + 右侧栏开关 */}
-      <div className="flex shrink-0 items-center gap-1.5">
+      <div className="flex shrink-0 items-center gap-0.5 sm:gap-1.5">
         <SimEnvPopover isAdmin={isAdmin} />
 
         <Tooltip>
@@ -187,7 +187,7 @@ export default function AppHeader({
 
         <Popover>
           <PopoverTrigger asChild>
-            <Button variant="ghost" size="sm" className="gap-1.5 pl-2 pr-2">
+            <Button variant="ghost" size="sm" aria-label="用户菜单" className="gap-1.5 px-1 sm:px-2">
               <span className="flex h-6 w-6 items-center justify-center rounded-full bg-accent-soft text-accent">
                 {isAdmin ? <Shield className="h-3.5 w-3.5" /> : <User className="h-3.5 w-3.5" />}
               </span>

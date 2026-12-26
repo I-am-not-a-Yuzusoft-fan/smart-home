@@ -863,6 +863,24 @@ func (e UnderlayPatchRotationDeg) Valid() bool {
 	}
 }
 
+// Defines values for SaveButlerModelJSONBodyModel.
+const (
+	DeepseekFlash SaveButlerModelJSONBodyModel = "deepseek-flash"
+	DeepseekV4Pro SaveButlerModelJSONBodyModel = "deepseek-v4-pro"
+)
+
+// Valid indicates whether the value is a known member of the SaveButlerModelJSONBodyModel enum.
+func (e SaveButlerModelJSONBodyModel) Valid() bool {
+	switch e {
+	case DeepseekFlash:
+		return true
+	case DeepseekV4Pro:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for Healthz200JSONResponseBodyStatus.
 const (
 	Healthz200JSONResponseBodyStatusOk Healthz200JSONResponseBodyStatus = "ok"
@@ -912,6 +930,58 @@ func (e GetApiItemsExportParamsFormat) Valid() bool {
 	default:
 		return false
 	}
+}
+
+// Defines values for RestorePlanHistoryJSONBodyAction.
+const (
+	Redo  RestorePlanHistoryJSONBodyAction = "redo"
+	Reset RestorePlanHistoryJSONBodyAction = "reset"
+	Undo  RestorePlanHistoryJSONBodyAction = "undo"
+)
+
+// Valid indicates whether the value is a known member of the RestorePlanHistoryJSONBodyAction enum.
+func (e RestorePlanHistoryJSONBodyAction) Valid() bool {
+	switch e {
+	case Redo:
+		return true
+	case Reset:
+		return true
+	case Undo:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TransformSelectionJSONBodyAction.
+const (
+	Copy   TransformSelectionJSONBodyAction = "copy"
+	Delete TransformSelectionJSONBodyAction = "delete"
+	Move   TransformSelectionJSONBodyAction = "move"
+	Rotate TransformSelectionJSONBodyAction = "rotate"
+)
+
+// Valid indicates whether the value is a known member of the TransformSelectionJSONBodyAction enum.
+func (e TransformSelectionJSONBodyAction) Valid() bool {
+	switch e {
+	case Copy:
+		return true
+	case Delete:
+		return true
+	case Move:
+		return true
+	case Rotate:
+		return true
+	default:
+		return false
+	}
+}
+
+// ButlerModelStatus defines model for ButlerModelStatus.
+type ButlerModelStatus struct {
+	Configured bool   `json:"configured"`
+	Model      string `json:"model"`
+	Personal   bool   `json:"personal"`
 }
 
 // Capability 能力项是类型级定义，不是实例值。值域校验读这里，不写数据库 CHECK。
@@ -1327,6 +1397,9 @@ type OpeningPatch struct {
 type Plan struct {
 	Corners []Corner `json:"corners"`
 
+	// OpenWallIds 未参与任何闭合区域的原墙 ID，弧墙不重复计数
+	OpenWallIds []openapi_types.UUID `json:"openWallIds"`
+
 	// OpenWalls 没有参与任何闭合区域的墙数；大于 0 时前端提示「还有墙没围上」
 	OpenWalls int `json:"openWalls"`
 
@@ -1364,6 +1437,12 @@ type PlanInput struct {
 type PlanPoint struct {
 	X float64 `json:"x"`
 	Y float64 `json:"y"`
+}
+
+// PlanSelection defines model for PlanSelection.
+type PlanSelection struct {
+	ItemIds []openapi_types.UUID `json:"itemIds"`
+	WallIds []openapi_types.UUID `json:"wallIds"`
 }
 
 // Room 由墙的闭环推导出来的房间。几何不落库，只把多边形的哈希当作身份：
@@ -1613,6 +1692,15 @@ type ExecuteButlerJSONBody struct {
 	DeleteToken       *string `json:"deleteToken,omitempty"`
 }
 
+// SaveButlerModelJSONBody defines parameters for SaveButlerModel.
+type SaveButlerModelJSONBody struct {
+	ApiKey *string                      `json:"apiKey,omitempty"`
+	Model  SaveButlerModelJSONBodyModel `json:"model"`
+}
+
+// SaveButlerModelJSONBodyModel defines parameters for SaveButlerModel.
+type SaveButlerModelJSONBodyModel string
+
 // ParseButlerJSONBody defines parameters for ParseButler.
 type ParseButlerJSONBody struct {
 	AllowExternalLLM *bool   `json:"allowExternalLLM,omitempty"`
@@ -1663,6 +1751,34 @@ type ListItemHistoryParams struct {
 	Limit *int       `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
+// RestorePlanHistoryJSONBody defines parameters for RestorePlanHistory.
+type RestorePlanHistoryJSONBody struct {
+	Action RestorePlanHistoryJSONBodyAction `json:"action"`
+}
+
+// RestorePlanHistoryJSONBodyAction defines parameters for RestorePlanHistory.
+type RestorePlanHistoryJSONBodyAction string
+
+// TransformSelectionJSONBody defines parameters for TransformSelection.
+type TransformSelectionJSONBody struct {
+	Action TransformSelectionJSONBodyAction `json:"action"`
+
+	// Degrees 顺时针角度
+	Degrees float64              `json:"degrees"`
+	ItemIds []openapi_types.UUID `json:"itemIds"`
+	Version int64                `json:"version"`
+	WallIds []openapi_types.UUID `json:"wallIds"`
+
+	// X 旋转中心或平移向量的 X 坐标（厘米）
+	X float64 `json:"x"`
+
+	// Y 旋转中心或平移向量的 Y 坐标（厘米）
+	Y float64 `json:"y"`
+}
+
+// TransformSelectionJSONBodyAction defines parameters for TransformSelection.
+type TransformSelectionJSONBodyAction string
+
 // AdvanceSimulationJSONBody defines parameters for AdvanceSimulation.
 type AdvanceSimulationJSONBody struct {
 	Minutes int `json:"minutes"`
@@ -1673,6 +1789,9 @@ type LoginJSONRequestBody = LoginRequest
 
 // ExecuteButlerJSONRequestBody defines body for ExecuteButler for application/json ContentType.
 type ExecuteButlerJSONRequestBody ExecuteButlerJSONBody
+
+// SaveButlerModelJSONRequestBody defines body for SaveButlerModel for application/json ContentType.
+type SaveButlerModelJSONRequestBody SaveButlerModelJSONBody
 
 // ParseButlerJSONRequestBody defines body for ParseButler for application/json ContentType.
 type ParseButlerJSONRequestBody ParseButlerJSONBody
@@ -1710,6 +1829,12 @@ type UpdateOpeningJSONRequestBody = OpeningPatch
 // ReplacePlanJSONRequestBody defines body for ReplacePlan for application/json ContentType.
 type ReplacePlanJSONRequestBody = PlanInput
 
+// RestorePlanHistoryJSONRequestBody defines body for RestorePlanHistory for application/json ContentType.
+type RestorePlanHistoryJSONRequestBody RestorePlanHistoryJSONBody
+
+// TransformSelectionJSONRequestBody defines body for TransformSelection for application/json ContentType.
+type TransformSelectionJSONRequestBody TransformSelectionJSONBody
+
 // UpdateUnderlayJSONRequestBody defines body for UpdateUnderlay for application/json ContentType.
 type UpdateUnderlayJSONRequestBody = UnderlayPatch
 
@@ -1742,6 +1867,15 @@ type ServerInterface interface {
 	// ExecuteButler 下发用户确认后的智能管家指令（经统一控制层 CommandHandler 执行）
 	// (POST /api/butler/execute)
 	ExecuteButler(w http.ResponseWriter, r *http.Request)
+	// ClearButlerModel 清除个人密钥及设置并恢复服务端默认配置
+	// (DELETE /api/butler/model)
+	ClearButlerModel(w http.ResponseWriter, r *http.Request)
+	// GetButlerModel 查看本人模型设置，密钥不回传
+	// (GET /api/butler/model)
+	GetButlerModel(w http.ResponseWriter, r *http.Request)
+	// SaveButlerModel 保存个人 DeepSeek 配置，省略密钥时沿用个人密钥
+	// (PUT /api/butler/model)
+	SaveButlerModel(w http.ResponseWriter, r *http.Request)
 	// ParseButler 解析当前自然语言指令（E3）
 	// (POST /api/butler/parse)
 	ParseButler(w http.ResponseWriter, r *http.Request)
@@ -1850,6 +1984,12 @@ type ServerInterface interface {
 	// ReplacePlan 整份替换户型（撤销/重做）
 	// (PUT /api/plan)
 	ReplacePlan(w http.ResponseWriter, r *http.Request)
+	// RestorePlanHistory 按当前管理员页面的历史恢复户型
+	// (POST /api/plan/history)
+	RestorePlanHistory(w http.ResponseWriter, r *http.Request)
+	// TransformSelection 在一个事务中修改户型选区，保留门窗和挂墙关系
+	// (POST /api/plan/selection)
+	TransformSelection(w http.ResponseWriter, r *http.Request)
 	// ClearUnderlay 删除底图（连图片字节）
 	// (DELETE /api/plan/underlay)
 	ClearUnderlay(w http.ResponseWriter, r *http.Request)
@@ -1925,6 +2065,24 @@ func (_ Unimplemented) Me(w http.ResponseWriter, r *http.Request) {
 // ExecuteButler 下发用户确认后的智能管家指令（经统一控制层 CommandHandler 执行）
 // (POST /api/butler/execute)
 func (_ Unimplemented) ExecuteButler(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// ClearButlerModel 清除个人密钥及设置并恢复服务端默认配置
+// (DELETE /api/butler/model)
+func (_ Unimplemented) ClearButlerModel(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// GetButlerModel 查看本人模型设置，密钥不回传
+// (GET /api/butler/model)
+func (_ Unimplemented) GetButlerModel(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// SaveButlerModel 保存个人 DeepSeek 配置，省略密钥时沿用个人密钥
+// (PUT /api/butler/model)
+func (_ Unimplemented) SaveButlerModel(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -2144,6 +2302,18 @@ func (_ Unimplemented) ReplacePlan(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
+// RestorePlanHistory 按当前管理员页面的历史恢复户型
+// (POST /api/plan/history)
+func (_ Unimplemented) RestorePlanHistory(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// TransformSelection 在一个事务中修改户型选区，保留门窗和挂墙关系
+// (POST /api/plan/selection)
+func (_ Unimplemented) TransformSelection(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
 // ClearUnderlay 删除底图（连图片字节）
 // (DELETE /api/plan/underlay)
 func (_ Unimplemented) ClearUnderlay(w http.ResponseWriter, r *http.Request) {
@@ -2296,6 +2466,48 @@ func (siw *ServerInterfaceWrapper) ExecuteButler(w http.ResponseWriter, r *http.
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.ExecuteButler(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ClearButlerModel operation middleware
+func (siw *ServerInterfaceWrapper) ClearButlerModel(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ClearButlerModel(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetButlerModel operation middleware
+func (siw *ServerInterfaceWrapper) GetButlerModel(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetButlerModel(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// SaveButlerModel operation middleware
+func (siw *ServerInterfaceWrapper) SaveButlerModel(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.SaveButlerModel(w, r)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -3163,6 +3375,34 @@ func (siw *ServerInterfaceWrapper) ReplacePlan(w http.ResponseWriter, r *http.Re
 	handler.ServeHTTP(w, r)
 }
 
+// RestorePlanHistory operation middleware
+func (siw *ServerInterfaceWrapper) RestorePlanHistory(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.RestorePlanHistory(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// TransformSelection operation middleware
+func (siw *ServerInterfaceWrapper) TransformSelection(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.TransformSelection(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // ClearUnderlay operation middleware
 func (siw *ServerInterfaceWrapper) ClearUnderlay(w http.ResponseWriter, r *http.Request) {
 
@@ -3721,6 +3961,21 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 	})
 	r.Group(func(r chi.Router) {
 		r.Post(options.BaseURL+"/api/items/{id}/mijia/bind", wrapper.BindMijiaItem)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/api/plan/selection", wrapper.TransformSelection)
+	})
+	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/api/plan/history", wrapper.RestorePlanHistory)
+	})
+	r.Group(func(r chi.Router) {
+		r.Delete(options.BaseURL+"/api/butler/model", wrapper.ClearButlerModel)
+	})
+	r.Group(func(r chi.Router) {
+		r.Get(options.BaseURL+"/api/butler/model", wrapper.GetButlerModel)
+	})
+	r.Group(func(r chi.Router) {
+		r.Put(options.BaseURL+"/api/butler/model", wrapper.SaveButlerModel)
 	})
 	r.Group(func(r chi.Router) {
 		r.Post(options.BaseURL+"/api/butler/probe", wrapper.ProbeButler)

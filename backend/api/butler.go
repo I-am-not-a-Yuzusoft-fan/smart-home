@@ -235,16 +235,21 @@ func (b *butlerSessionStore) updateContext(userID uuid.UUID, conversationID stri
 
 // ProbeButler 非破坏性检测外部 LLM（DeepSeek / OpenAI 兼容）连通性。
 func (s *Server) ProbeButler(w http.ResponseWriter, r *http.Request) {
-	if s.llm == nil {
+	llm, _, err := s.modelFor(r)
+	if err != nil {
+		writeError(w, 500, gen.INTERNAL, "无法读取模型配置，请重新保存或清除")
+		return
+	}
+	if llm == nil {
 		writeJSON(w, http.StatusOK, policy.ProbeResult{
 			OK:         false,
 			Configured: false,
-			Model:      "deepseek-chat",
+			Model:      policy.DefaultLLMModel,
 			Detail:     "未启用外部 LLM 客户端，当前自动使用本地关键词降级解析器",
 		})
 		return
 	}
-	res := s.llm.Probe(r.Context())
+	res := llm.Probe(r.Context())
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -309,13 +314,16 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 	source := "keyword-fallback"
 	parsedOK := false
 
-	if req.AllowExternalLLM && !req.ForceFallback && s.llm != nil && s.llm.Configured() {
-		if p, err := s.llm.ParseUtteranceWithHistory(r.Context(), s.butlerSessions.historyForExternalLLM(userID, conversationID), utterance); err == nil {
-			parsed = p
-			source = "deepseek"
-			parsedOK = true
-		} else {
-			s.log.InfoContext(r.Context(), "外部 LLM 解析失败，已自动降级至本地关键词解析", "err", err)
+	if externalConsent {
+		llm, _, _ := s.modelFor(r)
+		if llm.Configured() {
+			if p, err := llm.ParseUtteranceWithHistory(r.Context(), s.butlerSessions.historyForExternalLLM(userID, conversationID), utterance); err == nil {
+				parsed = p
+				source = "deepseek"
+				parsedOK = true
+			} else {
+				s.log.InfoContext(r.Context(), "外部 LLM 解析失败，已自动降级至本地关键词解析", "err", err)
+			}
 		}
 	}
 
@@ -337,6 +345,8 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 			Examples: []string{
 				"把客厅空调调到 26 度",
 				"打开客厅主灯",
+				"书房台灯亮度调到 70%",
+				"客厅电视音量调到 32%",
 				"把卧室窗帘拉上",
 			},
 		})
@@ -793,6 +803,7 @@ func (s *Server) buildDeviceSnapshots(ctx context.Context) ([]policy.DeviceSnaps
 				Unit:     unit,
 				Min:      c.Min,
 				Max:      c.Max,
+				Step:     c.Step,
 				Writable: c.Writable,
 				Options:  opts,
 			})

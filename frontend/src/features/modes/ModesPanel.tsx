@@ -1,3 +1,4 @@
+import { randomId } from '../../lib/randomId.ts'
 import {
   AlertCircle,
   CheckCircle2,
@@ -229,8 +230,7 @@ export default function ModesPanel({ userRole, items: propItems, itemTypes: prop
     setError(null)
     setBusyModeId(mode.id)
     try {
-      const requestId =
-        typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : undefined
+      const requestId = randomId()
       const run = await runMode(mode.id, requestId)
       setActiveRun(run)
       seedRun(run)

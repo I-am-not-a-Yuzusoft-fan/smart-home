@@ -7,7 +7,14 @@
 ## 核心特性
 
 1. **建筑级 2D 平面图编辑器 & 房间闭环推导（F1 / F3）**
-   - 基于 Konva 实现网格/端点吸附、直角/弧墙绘制（半圆阳台）、斜接端面与 GB/T 50001—2017 尺寸标注、底图上传与两点定标、分层碰撞避让、撤销/重做（服务端乐观锁版本号）与导出 PNG。
+   - 基于 Konva 实现网格/端点吸附、直角/弧墙绘制（半圆阳台）、斜接端面与 GB/T 50001—2017 尺寸标注、底图上传与两点定标、分层碰撞避让、撤销/重做与导出 PNG。
+   - 在「户型编辑」中拖动素材，画布会按实际宽度和进深显示半透明图案。物品名跟随图案，靠近右边缘时移到左侧。绿色表示可放置，红色会提示冲突原因。松开后恢复正常显示，悬停或选中可查看尺寸。
+   - 管理员可用 Ctrl/Cmd+Z 撤销最近 20 步，Ctrl/Cmd+Shift+Z 或 Ctrl+Y 重做。重置恢复本页首次读取时的墙、门窗、房间、底图及物品布置，重置本身也可以撤销。恢复不会向设备下发指令。
+   - 按 B 拖出矩形，从左向右全包选择、从右向左相交选择。按 P 逐点圈出多边形，点起点或按 Enter 完成，按 F 可直接圈选并放大。Shift 单击增减对象，Shift 框选可追加，Ctrl/Cmd+A 全选。
+   - 按 Z 拖框放大，F 聚焦选区或回到全览。R 按工具栏中的角度顺时针旋转，Shift+R 反向，默认 90°。M 移动，Ctrl/Cmd+C 复制、Ctrl/Cmd+V 粘贴，Ctrl/Cmd+D 直接复制，单击指定新中心，Esc 取消。Delete 删除，按 ? 查看快捷键。
+   - 挂墙物品请连同所在墙一起选择。复制整面墙会包含其门窗和挂墙物品，设备副本使用类型默认值，需独立绑定。每次成组修改可一次撤销。剪贴板引用本页原件，刷新后清空。
+   - 点击画布左上方未围合提示，可让相关墙体短暂闪红，悬空端点会出现红圈。编辑模式下临时编号按墙长从短到长排列，点击编号可单独选中重叠的墙。再次点击提示可提前停止。系统启用减少动态效果时只短暂显示静态提示。
+   - 历史只保存在当前 API 进程中，最多保留最近使用的 12 个页面。刷新页面会以当前数据重新开始。其他页面已改动布局时会阻止覆盖，请刷新核对。读取或贴图加载失败可重试，保存中断时先点「重新读取」核对结果。
    - 服务端通过半边结构自动从闭合墙体推导房间轮廓与面积，支持房间命名、家具/设备挂墙/吸顶与中心坐标落库，以及 JSON / UTF-8 BOM CSV 原子导入导出。
 2. **元数据驱动的家具/设备类型库与实时控制（F2 / F4）**
    - 预置 6 大类 24 项家具与设备模板（含米家台灯与 HomeKit 台灯），前端控制面板与设备库由 `item_type.capabilities` 元数据自动生成，新增设备类型无需修改前端代码。
@@ -90,13 +97,29 @@ bash scripts/reset-empty.sh
 
 ## 可选配置与真机硬件接入
 
-- **外部 LLM 智能管家（可选）**：在根目录 `.env` 配置以下变量即可启用（不配置时自动降级为本地关键词解析，核心控制不受影响）：
+### 智能管家模型设置
+
+打开右下角智能管家，点击顶部「模型」，选择 DeepSeek V4.1 Flash 或 V4 Pro，填入 API Key 后点击「保存设置」。保存立即生效。「测速」检查当前已保存的配置。返回对话后勾选「允许外部模型」即可使用，会话授权和密钥分开保存。
+
+个人配置按登录账号保存在后端 `.cache/butler-models/`，刷新和重启后仍有效。Windows 使用运行后端的系统账号通过 DPAPI 加密，其他平台使用权限为 `0600` 的本地文件。密钥不会回显。切换模型可留空沿用个人密钥。「清除配置」恢复服务端默认设置。个人配置仅使用 DeepSeek 官方接口。
+
+### 3D 日夜预览
+
+3D 默认按浏览器本地时间在 05:30–07:30 渐亮，17:30–19:30 渐暗。点击「测试夜晚」或「测试白天」可临时切换，点击「自动光照」恢复。预览不会操作设备。台灯开关、亮度和色温通过实时状态影响灯旁及所在房间的光照。
+
+### 服务端默认模型与硬件
+
+- 如需为没有个人设置的账号提供默认模型，可在根目录 `.env` 配置以下变量。未配置时使用本地关键词解析。
 
   ```env
   LLM_BASE_URL=https://api.deepseek.com
   LLM_API_KEY=你的密钥
-  LLM_MODEL=deepseek-chat
+  LLM_MODEL=deepseek-flash
   ```
+
+  默认使用 [DeepSeek V4.1 Flash](https://api-docs.deepseek.com/quick_start/pricing/) 的非思考模式。也可仅设置后端环境变量 `DEEPSEEK_API_KEY`。Windows 直接启动后端时需在同一 PowerShell 会话设置环境变量，`.env` 由 `start.sh` 加载。
+
+  重启后端，在智能管家中点击「测速」检查连接，再勾选「允许外部模型」。`POST /api/butler/probe` 只发送固定测试消息，`POST /api/butler/parse` 需显式传入 `allowExternalLLM: true` 才会外发当前指令和最多四条历史输入。未授权或连接失败时使用本地解析。
 
 - **真实硬件本地凭据（均已 `.gitignore`，不入库/不进日志）**：
   - **HomeKit 台灯**：管理员在右侧「设备接入」输入设备 IP 与一次性 8 位设置码完成配对，配对密钥保存在 `.cache/homekit-pairings/`。
@@ -107,12 +130,16 @@ bash scripts/reset-empty.sh
 
 ## 测试与校验
 
+后端集成测试和户型浏览器回归会写数据库。请在独立数据库中按顺序执行 `sql/000*.sql`、`sql/0010_butler.sql` 和 `sql/seed.sql`，将测试 API 的 `DATABASE_URL` 和测试进程的 `TEST_DATABASE_URL` 指向该库。两套测试分开运行，浏览器回归以全新演示数据为基准。
+
+户型回归使用 Python Playwright 和 Chrome。在 `frontend` 构建后，将 `API_PORT` 设为测试 API 端口并执行 `npm run preview -- --host 127.0.0.1 --port 15174 --strictPort`。在仓库根目录运行 `python scripts/check_plan_editor.py --disposable-demo`，后面可追加用例名，如 `walls placement lost_write`。脚本只连接本机 15174，会增删测试物品并验证重置结果。失败截图在 `.cache/` 下。
+
 ```bash
 # 后端全量单测与集成测试（需数据库容器运行）
-cd backend && TEST_DATABASE_URL="postgres://postgres:spike@127.0.0.1:5433/smarthome?sslmode=disable" go vet ./... && TEST_DATABASE_URL="postgres://postgres:spike@127.0.0.1:5433/smarthome?sslmode=disable" go test ./...
+(cd backend && go vet ./... && TEST_DATABASE_URL="${TEST_DATABASE_URL:?请先指定独立测试库}" go test ./... -count=1)
 
 # 前端单元测试、类型检查与生产构建
-cd frontend && npm test && npm run build
+(cd frontend && npm test && npm run build)
 
 # 交付文档一致性与断链自检
 python3 scripts/check-docs.py
@@ -134,10 +161,16 @@ python3 scripts/check-docs.py
   - [04-详细设计说明书](docs/deliverables/04-详细设计说明书.md)
 - `THIRD_PARTY.md` — 开源字体/图标/3D/贴图与依赖署名清单
 
-## 夜乃樱 Live2D 管家
+## Live2D 管家与设备参数
 
-角色资源与 Live2D Cubism Core 运行时均不随公开仓库分发（已加入 `.gitignore`）。将已授权的 `live2dcubismcore.min.js` 及夜乃樱角色包 `live2d/` 下的全部内容复制到本机 `frontend/public/yoruno/`，确认 `frontend/public/yoruno/model.model3.json` 存在；生产部署请在复制后重新构建。
+打开智能管家，点击顶部「Live2D」，选择包含一份 `.model3.json`、`.moc3` 和全部相对引用文件的文件夹，例如角色的 `live2d/`。贴图、表情、动作、物理参数保留原目录结构。导入成功后自动切换到 Live2D。模型保存在当前浏览器的 IndexedDB，刷新可复用，清除站点数据后需重新导入。同一浏览器的不同登录账号共用角色外观。点击还原按钮可清除自定义模型。原立绘文件夹仍可通过同一入口导入。
 
-在顶栏「外观皮肤与看板娘设置」中打开看板娘，选择 Live2D。拖动角色可临时调整位置，单击打开原有管家面板。默认保留立绘，WebGL 或模型加载失败时也显示立绘。无需启动桌宠、安装 .NET 或填写模型 URL。
+可输入「书房台灯亮度调到 70%」「客厅电视音量调到 32%」「客厅电视静音」「客厅空调调到 26 度」。带数值范围的设备在确认卡中显示滑块，可微调后再确认执行。
+
+### 本地运行时与默认角色
+
+角色资源与 Live2D Cubism Core 运行时均不随公开仓库分发（已加入 `.gitignore`）。将已授权的 `live2dcubismcore.min.js` 放到本机 `frontend/public/yoruno/`。使用默认夜乃樱时，再将角色包 `live2d/` 下的内容复制到同一目录。通过界面导入自定义模型只需预先安装 Core。生产部署请在复制后重新构建。
+
+在顶栏「外观皮肤与看板娘设置」中打开看板娘，选择 Live2D。角色默认出现在右下角。拖动后单击会在旁边打开对话框，角色保持原位和大小。对话时也可继续拖动，按 Esc 或单击关闭按钮收起对话框。刷新页面后角色回到右下角，已缓存的模型保留。默认保留立绘，WebGL 或模型加载失败时也显示立绘。无需启动桌宠、安装 .NET 或填写模型 URL。
 
 角色只读取管家结果及实时家居事件。门磁打开、温度上升至 35 ℃、湿度上升至 80% 时会提醒。设备若上报布尔型 `smoke`、`water_leak`、`online` 增量，也能触发相应提醒。演示设备未提供这三种上报。首次快照不触发提醒。控制仍经原有 Go 策略、白名单和确认流程。

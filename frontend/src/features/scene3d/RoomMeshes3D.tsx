@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import { useFrame } from '@react-three/fiber'
 import { Html } from '@react-three/drei'
 import * as THREE from 'three'
 import type { Opening, Plan, Room, Wall } from '../../api/client.ts'
-import { getWallTextureSpec, resolveRoomTextureSpec, type TextureAssetKey } from '../assets/textures.ts'
+import { type TextureImages, getWallTextureSpec, resolveRoomTextureSpec, type TextureAssetKey } from '../assets/textures.ts'
 import { polygonCentroid } from '../plan/dimensions.ts'
 import {
   CM_TO_M,
@@ -18,66 +18,46 @@ import {
 export type WallViewMode = 'smart' | 'full' | 'cutaway'
 
 type Props = {
+  images: TextureImages
   plan: Plan
   bounds: PlanBoundsM
   wallMode: WallViewMode
   showRoomLabels: boolean
   nightMode: boolean
+  reflected: Map<string, THREE.Color>
   isDarkTheme: boolean
 }
 
-function useThreeTextures() {
-  const [map, setMap] = useState<Partial<Record<TextureAssetKey, THREE.Texture>>>({})
-
-  useEffect(() => {
-    const loader = new THREE.TextureLoader()
-    const created: THREE.Texture[] = []
-    const entries: Array<[TextureAssetKey, string, number]> = [
-      ['wood_living', '/textures/wood_living.jpg', 0.65],
-      ['wood_bedroom', '/textures/wood_bedroom.jpg', 0.7],
-      ['tile_wet', '/textures/tile_wet.jpg', 0.85],
-      ['stone_balcony', '/textures/stone_balcony.jpg', 0.75],
-      ['wall_plaster', '/textures/wall_plaster.jpg', 0.5],
-    ]
-    let active = true
-
-    for (const [key, url, repeat] of entries) {
-      loader.load(
-        url,
-        (tex) => {
-          if (!active) {
-            tex.dispose()
-            return
-          }
-          tex.wrapS = THREE.RepeatWrapping
-          tex.wrapT = THREE.RepeatWrapping
-          tex.colorSpace = THREE.SRGBColorSpace
-          tex.repeat.set(repeat, repeat)
-          tex.needsUpdate = true
-          created.push(tex)
-          setMap((prev) => ({ ...prev, [key]: tex }))
-        },
-        undefined,
-        () => {
-          // 离线或加载失败时静默使用 fallbackColor
-        },
-      )
+// 贴图异步到达后通过 key 重建材质，让 Three.js 重新编译带 USE_MAP 的着色器。
+function useThreeTextures(images: TextureImages) {
+  const textures = useMemo(() => {
+    const map: Partial<Record<TextureAssetKey, THREE.Texture>> = {}
+    const specs = [resolveRoomTextureSpec('living'), resolveRoomTextureSpec('bedroom'),
+      resolveRoomTextureSpec('bathroom'), resolveRoomTextureSpec('balcony'), getWallTextureSpec()]
+    for (const { key, repeatPerMeter3D } of specs) {
+      if (!images[key]) continue
+      const tex = new THREE.Texture(images[key])
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping
+      tex.colorSpace = THREE.SRGBColorSpace
+      tex.repeat.set(repeatPerMeter3D, repeatPerMeter3D)
+      tex.needsUpdate = true
+      map[key] = tex
     }
-
-    return () => {
-      active = false
-      for (const tex of created) tex.dispose()
-    }
-  }, [])
-
-  return map
+    return map
+  }, [images])
+  useEffect(() => () => {
+    for (const tex of Object.values(textures)) tex.dispose()
+  }, [textures])
+  return textures
 }
 
 function RoomFloor3D({
   room,
+  reflected,
   texture,
   fallbackColor,
 }: {
+  reflected?: THREE.Color
   room: Room
   texture?: THREE.Texture
   fallbackColor: string
@@ -107,7 +87,10 @@ function RoomFloor3D({
   return (
     <mesh geometry={geometry} position={[0, 0.002, 0]} receiveShadow>
       <meshStandardMaterial
+        key={texture?.uuid ?? 'solid'}
         map={texture ?? null}
+        emissive={reflected ?? 0}
+        emissiveMap={texture ?? null}
         color={texture ? '#ffffff' : fallbackColor}
         roughness={0.82}
         metalness={0.04}
@@ -197,6 +180,7 @@ function StraightWall3D({
     <group ref={groupRef} position={[wall.ax * CM_TO_M, 0, wall.ay * CM_TO_M]} rotation={[0, yaw, 0]}>
       <mesh geometry={geometry} castShadow receiveShadow>
         <meshStandardMaterial
+          key={wallTexture?.uuid ?? 'solid'}
           map={wallTexture ?? null}
           color={wallTint}
           roughness={0.88}
@@ -321,6 +305,7 @@ function ArcWall3D({
   return (
     <mesh geometry={geometry} castShadow receiveShadow>
       <meshStandardMaterial
+        key={wallTexture?.uuid ?? 'solid'}
         map={wallTexture ?? null}
         color={wallTint}
         roughness={0.88}
@@ -330,8 +315,8 @@ function ArcWall3D({
   )
 }
 
-export function RoomMeshes3D({ plan, bounds, wallMode, showRoomLabels, nightMode, isDarkTheme }: Props) {
-  const textures = useThreeTextures()
+export function RoomMeshes3D({ images, plan, bounds, wallMode, showRoomLabels, nightMode, isDarkTheme, reflected }: Props) {
+  const textures = useThreeTextures(images)
   const wallSpec = getWallTextureSpec()
   const wallTint = nightMode || isDarkTheme ? '#cbd5e1' : wallSpec.fallbackColor
   const capColor = nightMode || isDarkTheme ? '#334155' : '#475569'
@@ -347,6 +332,7 @@ export function RoomMeshes3D({ plan, bounds, wallMode, showRoomLabels, nightMode
           <group key={room.hash}>
             <RoomFloor3D
               room={room}
+              reflected={reflected.get(room.hash)}
               texture={textures[spec.key]}
               fallbackColor={spec.fallbackColor}
             />

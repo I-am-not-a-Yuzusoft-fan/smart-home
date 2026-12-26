@@ -21,7 +21,7 @@
 | 仓库路径 | Kenney 模型名 | 映射 `item_type` | 许可 |
 |---|---|---|---|
 | `frontend/public/models/sofa.glb` | `loungeSofa.glb` | `sofa`（沙发） | CC0 1.0 |
-| `frontend/public/models/table.glb` | `table.glb` | `table`（茶几） | CC0 1.0 |
+| `frontend/public/models/table.glb` | `table.glb`（改用内置木色材质，去除外部贴图依赖） | `table`（茶几） | CC0 1.0 |
 | `frontend/public/models/desk.glb` | `desk.glb` | `desk`（书桌） | CC0 1.0 |
 | `frontend/public/models/wardrobe.glb` | `bookcaseClosed.glb` | `wardrobe`（衣柜） | CC0 1.0 |
 | `frontend/public/models/lamp.glb` | `lampRoundFloor.glb` | `lamp` / `desk_lamp`（灯具） | CC0 1.0 |

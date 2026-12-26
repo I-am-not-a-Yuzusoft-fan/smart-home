@@ -38,6 +38,7 @@ func (s *Server) Router() http.Handler {
 	// 探出"这个会话是不是还有效"。
 	r.Use(requireCsrfHeader)
 	r.Use(s.requireSession)
+	r.Use(s.trackEdits)
 
 	// 默认的 ErrorHandlerFunc 会 http.Error 出纯文本，前端 JSON.parse 直接抛
 	// SyntaxError（例如 /api/walls/not-a-uuid）。统一成契约里的错误封套。

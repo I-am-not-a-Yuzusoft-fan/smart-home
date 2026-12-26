@@ -3,7 +3,10 @@ import { Sparkles } from 'lucide-react'
 import { toast } from 'sonner'
 import { useThemeStore } from '../../lib/themeStore.ts'
 import { useLiveStore } from '../../store/liveState.ts'
+import { clearCubism, loadCubism, type CubismPack } from './cubismPack.ts'
+import { Popover, PopoverTrigger } from '../../components/ui/popover.tsx'
 import ButlerPanel from './ButlerPanel.tsx'
+import { mascotLayout } from './layout.ts'
 import { createInitialMascotState, homeNotice, reduceMascot, type MascotEvent } from './director.ts'
 import { MascotRenderer } from './MascotRenderers.tsx'
 import { clearSakuraPack, importSakuraFolder, loadSakuraPack, revokeSakuraPack, type LoadedSakuraPack } from './sakuraImport.ts'
@@ -17,13 +20,24 @@ import { clearSakuraPack, importSakuraFolder, loadSakuraPack, revokeSakuraPack, 
 export default function MascotLayer({ userId }: { userId?: string }) {
   const mascotVisible = useThemeStore((s) => s.mascotVisible)
   const mascotRenderer = useThemeStore((s) => s.mascotRenderer)
+  const [cubism, setCubism] = useState<CubismPack | null>()
   const live2d = mascotRenderer === 'live2d'
-  const [offset, setOffset] = useState({ x: 0, y: 0 })
+  useEffect(() => {
+    let active = true
+    void loadCubism().catch(() => null).then(pack => {
+      if (active) setCubism(prev => prev === undefined ? pack : prev)
+    })
+    return () => { active = false }
+  }, [])
+  // 每次加载从右下角开始，不把拖动位置写入角色或模型缓存。
+  const [position, setPosition] = useState<{ x: number; y: number } | null>(null)
+  const [viewport, setViewport] = useState(() => ({ width: window.innerWidth, height: window.innerHeight }))
+  const layout = mascotLayout(viewport, live2d, position)
   const drag = useRef<{ x: number; y: number; moved: boolean } | null>(null)
   useEffect(() => {
-    const reset = () => setOffset({ x: 0, y: 0 })
-    window.addEventListener('resize', reset)
-    return () => window.removeEventListener('resize', reset)
+    const resize = () => setViewport({ width: window.innerWidth, height: window.innerHeight })
+    window.addEventListener('resize', resize)
+    return () => window.removeEventListener('resize', resize)
   }, [])
 
   const [panelOpen, setPanelOpen] = useState(false)
@@ -146,7 +160,17 @@ export default function MascotLayer({ userId }: { userId?: string }) {
 
   const handleImportFolder = async (files: FileList) => {
     try {
+      const list = Array.from(files)
+      if (list.some(f => /\.model3\.json$/i.test(f.name))) {
+        const { importCubism } = await import('./yoruno.ts')
+        const model = await importCubism(list)
+        setCubism(model)
+        useThemeStore.getState().setMascotRenderer('live2d')
+        toast.success('Live2D 已导入并缓存：' + model.name)
+        return
+      }
       const loaded = await importSakuraFolder(files)
+      useThemeStore.getState().setMascotRenderer('sprite')
       setPack((prev) => {
         revokeSakuraPack(prev)
         return loaded
@@ -159,6 +183,12 @@ export default function MascotLayer({ userId }: { userId?: string }) {
   }
 
   const handleClearPack = async () => {
+    if (live2d && cubism) {
+      await clearCubism()
+      setCubism(null)
+      toast.success('已清除导入模型，恢复默认 Live2D')
+      return
+    }
     await clearSakuraPack()
     setPack((prev) => {
       revokeSakuraPack(prev)
@@ -170,9 +200,63 @@ export default function MascotLayer({ userId }: { userId?: string }) {
   if (!mascotVisible) return null
 
   return (
-    <div className="pointer-events-none fixed bottom-4 right-4 z-40 flex flex-col items-end gap-2.5">
+    <Popover open={panelOpen} onOpenChange={setPanelOpen}>
+      <div className="pointer-events-none fixed z-40" style={layout.avatar}>
+        {mascot.bubble && !panelOpen && (
+          <div
+            style={layout.bubble}
+            className="absolute overflow-y-auto rounded-2xl rounded-br-sm border border-border-default bg-bg-surface/95 px-3 py-2 text-xs leading-relaxed text-text-primary shadow-lg"
+          >
+            {mascot.bubble}
+          </div>
+        )}
+        <PopoverTrigger asChild>
+          <button
+            type="button"
+            aria-label={panelOpen ? '收起智能管家' : '打开智能管家'}
+            className={`pointer-events-auto relative flex h-full w-full touch-none select-none items-end justify-center cursor-grab active:cursor-grabbing ${
+              live2d ? '' : 'rounded-2xl border border-border-default/80 bg-bg-surface/85 p-1 shadow-xl backdrop-blur-md'
+            }`}
+            onPointerDown={e => {
+              if (e.button !== 0 || !e.isPrimary) return
+              e.currentTarget.setPointerCapture(e.pointerId)
+              drag.current = { x: e.clientX - layout.avatar.left, y: e.clientY - layout.avatar.top, moved: false }
+            }}
+            onPointerMove={e => {
+              const start = drag.current
+              if (!start || !e.currentTarget.hasPointerCapture(e.pointerId)) return
+              const x = e.clientX - start.x
+              const y = e.clientY - start.y
+              if (!start.moved && Math.hypot(x - layout.avatar.left, y - layout.avatar.top) < 5) return
+              start.moved = true
+              setPosition({ x, y })
+            }}
+            onPointerCancel={() => { drag.current = null }}
+            onClick={e => {
+              // 拖动结束时浏览器也可能派发 click，阻止它切换弹窗。
+              if (e.detail && drag.current?.moved) e.preventDefault()
+              drag.current = null
+            }}
+          >
+            <MascotRenderer
+              mood={mascot.mood}
+              speaking={mascot.speaking}
+              nodTick={mascot.nodTick}
+              pack={pack}
+              cubism={cubism ?? undefined}
+              rendererKind={cubism === undefined && live2d ? 'sprite' : mascotRenderer}
+            />
+            <span className="absolute -left-1.5 -top-1.5 flex items-center gap-0.5 rounded-full bg-accent px-1.5 py-0.5 text-[10px] font-medium text-white shadow">
+              <Sparkles className="h-2.5 w-2.5" />
+              <span>管家</span>
+            </span>
+          </button>
+        </PopoverTrigger>
+      </div>
       <ButlerPanel
+        layout={layout.panel}
         live2d={live2d}
+        modelName={cubism?.name}
         open={panelOpen}
         userId={userId}
         onClose={() => setPanelOpen(false)}
@@ -181,67 +265,6 @@ export default function MascotLayer({ userId }: { userId?: string }) {
         onImportFolder={handleImportFolder}
         onClearPack={handleClearPack}
       />
-
-      <div className="pointer-events-auto relative flex items-end gap-2"
-        style={live2d && !panelOpen ? { transform: `translate(${offset.x}px, ${offset.y}px)` } : undefined}>
-        {/* 实时气泡 */}
-        {mascot.bubble && !panelOpen ? (
-          <div
-            style={live2d ? {
-              position: 'absolute',
-              right: Math.min(innerWidth - Math.min(220, innerWidth - 40) - 32 + offset.x, 0),
-              width: Math.min(220, innerWidth - 40),
-              maxHeight: offset.y < -150 ? 136 : Math.max(45, Math.min(136, innerHeight - 236 + offset.y)),
-              overflowY: 'auto',
-              bottom: offset.y < -150 ? -135 : Math.min(210, innerHeight - 65 + offset.y),
-            } : undefined}
-            className="z-10 mb-2 max-w-[240px] rounded-2xl rounded-br-sm border border-border-default bg-bg-surface/95 px-3 py-2 text-xs leading-relaxed text-text-primary shadow-lg"
-          >
-            {mascot.bubble}
-          </div>
-        ) : null}
-
-        {/* 看板娘立绘按钮 */}
-        <button
-          type="button"
-          onPointerDown={e => {
-            drag.current = null
-            if (!live2d || panelOpen || e.button !== 0 || !e.isPrimary) return
-            e.currentTarget.setPointerCapture(e.pointerId)
-            drag.current = { x: e.clientX - offset.x, y: e.clientY - offset.y, moved: false }
-          }}
-          onPointerMove={e => {
-            const start = drag.current
-            if (!start || !e.currentTarget.hasPointerCapture(e.pointerId)) return
-            const x = e.clientX - start.x, y = e.clientY - start.y
-            if (!start.moved && Math.hypot(x - offset.x, y - offset.y) < 5) return
-            start.moved = true
-            setOffset({
-              x: Math.min(0, Math.max(192 - innerWidth, x)),
-              y: Math.min(0, Math.max(232 - innerHeight, y)),
-            })
-          }}
-          onClick={e => {
-            if (!e.detail || !drag.current?.moved) setPanelOpen(v => !v)
-            drag.current = null
-          }}
-          aria-label={panelOpen ? '收起智能管家' : '打开智能管家'}
-          className={live2d ? (panelOpen ? "relative h-24 w-[77px]" : "relative h-[200px] w-40 touch-none cursor-grab active:cursor-grabbing") : "group relative flex h-24 w-24 items-end justify-center rounded-2xl border border-border-default/80 bg-bg-surface/85 p-1 shadow-xl transition-transform hover:scale-[1.03] active:scale-[0.98]"}
-          style={live2d ? undefined : { backdropFilter: 'blur(var(--glass-blur, 12px))' }}
-        >
-          <MascotRenderer
-            mood={mascot.mood}
-            speaking={mascot.speaking}
-            nodTick={mascot.nodTick}
-            pack={pack}
-            rendererKind={mascotRenderer}
-          />
-          <span className="absolute -left-1.5 -top-1.5 flex items-center gap-0.5 rounded-full bg-accent px-1.5 py-0.5 text-[10px] font-medium text-white shadow">
-            <Sparkles className="h-2.5 w-2.5" />
-            <span>管家</span>
-          </span>
-        </button>
-      </div>
-    </div>
+    </Popover>
   )
 }

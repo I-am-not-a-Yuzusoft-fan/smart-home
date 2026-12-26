@@ -1,7 +1,7 @@
 import { AlertTriangle, ChevronDown, ChevronRight, MousePointerClick, RotateCcw, Send, Trash2 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
-import { listItemStates, sendItemCommand, type Item, type ItemType, type Room } from '../api/client.ts'
+import { listItemStates, sendItemCommand, type DeviceBinding, type Item, type ItemType, type Room } from '../api/client.ts'
 import { isCapabilityStale, liveValuesFor, mergeControlValues } from '../features/control/live.ts'
 import {
   dispatchWithFreshRequestId,
@@ -45,6 +45,7 @@ type Props = {
   rooms: Room[]
   mode?: WorkspaceMode
   isAdmin?: boolean
+  onBound: (id: string, binding: DeviceBinding) => void
   onUpdate: (
     id: string,
     patch: {
@@ -69,6 +70,7 @@ export default function ItemInspector({
   mode = 'control',
   isAdmin = true,
   onUpdate,
+  onBound,
   onDelete,
 }: Props) {
   const [name, setName] = useState('')
@@ -177,8 +179,16 @@ export default function ItemInspector({
     const nx = Number(x)
     const ny = Number(y)
     const nr = Number(rotation)
-    if (!Number.isFinite(nx) || !Number.isFinite(ny) || !Number.isFinite(nr)) {
+    if (!item.wallId && [x, y, rotation].some(v => !v.trim() || !Number.isFinite(Number(v)))) {
       setError('坐标与旋转必须是数字')
+      return
+    }
+    if (!item.wallId && (nx < 0 || nx > 5000 || ny < 0 || ny > 5000)) {
+      setError('坐标必须在 0–5000 厘米之间')
+      return
+    }
+    if (!item.wallId && (nr < 0 || nr > 360)) {
+      setError('旋转角度必须在 0–360° 之间')
       return
     }
     if (name.trim() === '') {
@@ -187,7 +197,7 @@ export default function ItemInspector({
     }
     if (item.wallId) {
       const nOffset = Number(wallOffset)
-      if (!Number.isFinite(nOffset) || nOffset < 0) {
+      if (!wallOffset.trim() || !Number.isFinite(nOffset) || nOffset < 0) {
         setError('沿墙偏移必须是不小于 0 的数字')
         return
       }
@@ -583,6 +593,7 @@ export default function ItemInspector({
       ) : null}
 
       <MijiaBindingDialog
+        onBound={onBound}
         item={bindingOpen ? item : null}
         onClose={() => setBindingOpen(false)}
         onSave={async (next) => {
