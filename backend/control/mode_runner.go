@@ -532,14 +532,15 @@ func (r *ModeRunner) Advance(ctx context.Context, runID uuid.UUID) error {
 		defer cancel()
 	}
 
-	q := storegen.New(r.pool)
-	run, err := q.GetRun(ctx, pgUUID(runID))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrRunNotFound
-	}
+	// 执行可能在第一次读库前就已超时或被取消。收尾仍需读取快照和已完成节点，
+	// 因此给读取独立的短时限，下面的节点循环仍按原 ctx 判断，禁止超时后下发。
+	readCtx, cancelRead := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	detail, err := r.GetRun(readCtx, runID)
+	cancelRead()
 	if err != nil {
 		return err
 	}
+	run, existingSteps := detail.Run, detail.Steps
 	if run.Status != RunStatusRunning {
 		return nil
 	}
@@ -549,10 +550,7 @@ func (r *ModeRunner) Advance(ctx context.Context, runID uuid.UUID) error {
 		return err
 	}
 
-	existingSteps, err := q.ListRunSteps(ctx, pgUUID(runID))
-	if err != nil {
-		return err
-	}
+	q := storegen.New(r.pool)
 	doneNodes := make(map[string]bool, len(existingSteps))
 	for _, st := range existingSteps {
 		if st.Status == StepStatusOK || st.Status == StepStatusFailed || st.Status == StepStatusSkipped {
