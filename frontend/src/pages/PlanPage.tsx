@@ -24,6 +24,7 @@ import {
   underlayImageUrl,
   updateWall,
   type Corner,
+  type DeviceBinding,
   type Item,
   type ItemType,
   type Opening,
@@ -381,7 +382,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('control')
   const [viewMode, setViewMode] = useState<CanvasViewMode>('2d')
   const [showTextures, setShowTextures] = useState(true)
-  const { loaded: floorTextures, failed: textureError } = useFloorTextureImages(showTextures && viewMode === '2d', imageRetry)
+  const { loaded: floorTextures, failed: textureError } = useFloorTextureImages(showTextures || viewMode === '3d', imageRetry, viewMode === '3d')
   const [leftOpen, setLeftOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1280 : true))
   const [rightOpen, setRightOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1280 : true))
   const [rightTab, setRightTab] = useState<'modes' | 'device'>('modes')
@@ -451,6 +452,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
       setItems(nextItems)
       setTypes(nextTypes)
       setError(null)
+      return nextItems
     } catch (e) {
       if (id === loadID.current) setReadIssue(e instanceof Error ? e.message : '读取户型失败')
     } finally {
@@ -458,6 +460,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
     }
   }, [])
 
+  const [liveRevision, setLiveRevision] = useState(0)
   useEffect(() => {
     return connectLiveState(
       () => {
@@ -467,7 +470,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
         setError((current) => (current === '实时状态序号异常，正在重新获取快照' ? null : current))
       },
     )
-  }, [])
+  }, [liveRevision])
 
   const typeByKey = useMemo(() => new Map(types.map((typ) => [typ.key, typ])), [types])
   const liveStates = useLiveStore((store) => store.states)
@@ -621,7 +624,11 @@ export default function PlanPage({ user, onSignedOut }: Props) {
       setCalibPoints([])
       setBindingItem(null)
       setHomekitBindingItem(null)
-      await load()
+      const restored = await load()
+      // 被删除后恢复的设备可能已不在 WebSocket 快照内。
+      if (restored?.some(it => it.kind === 'device' && !items.some(old => old.id === it.id))) {
+        setLiveRevision(v => v + 1)
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : '恢复户型失败')
     } finally {
@@ -701,7 +708,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
       setShowUnderlay(false)
       setGuide({ kind: 'none' })
     },
-    save: setSaving, load, zoom: focusArea, fit: fitToContent,
+    save: setSaving, load: async () => { await load() }, zoom: focusArea, fit: fitToContent,
   })
 
   function locateOpenWalls() {
@@ -1604,6 +1611,19 @@ export default function PlanPage({ user, onSignedOut }: Props) {
     setSaving(false)
   }
 
+  function syncBinding(id: string, binding: DeviceBinding) {
+    setItems(current => current.map(row => row.id === id ? { ...row, attrs: { ...row.attrs, binding } } : row))
+  }
+
+  function selectionDeleteMessage() {
+    const walls = new Set(cad.selected.wallIds)
+    const selected = new Set(cad.selected.itemIds)
+    const openings = plan.openings.filter(o => walls.has(o.wallId)).length
+    const mounted = items.filter(it => it.wallId && walls.has(it.wallId) && !selected.has(it.id)).length
+    const extra = [openings && `${openings} 个门窗`, mounted && `${mounted} 件挂墙物品`].filter(Boolean)
+    return (extra.length ? `还将一并删除 ${extra.join('、')}。` : '') + '可以使用撤销恢复整组选区。'
+  }
+
   async function removeWall(id: string) {
     // 开口与挂墙物品是级联删除的（issue #8 二选一里选了级联）：
     // 删之前用 AlertDialog 把数量说清楚，替代原生 window.confirm。
@@ -1732,7 +1752,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
     try {
       await updateItemFields(item.id, {
         ...(wallId ? { wallId, wallOffset } : { x, y, rotation }),
-        ...(roomHash ? { roomHash } : {}),
+        ...(x !== item.x || y !== item.y ? { roomHash: roomHash ?? '' } : {}),
       })
     } catch (err) {
       node.position(item)
@@ -2011,7 +2031,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>删除选中的 {cad.count} 个对象？</AlertDialogTitle>
-            <AlertDialogDescription>选中的墙及其门窗、挂墙物品将一并删除。可以使用撤销恢复整组选区。</AlertDialogDescription>
+            <AlertDialogDescription>{cad.confirmDelete && selectionDeleteMessage()}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>取消</AlertDialogCancel>
@@ -2276,6 +2296,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
             }
           >
             <Canvas3D
+              images={floorTextures}
               plan={plan}
               items={items}
               types={types}
@@ -2761,6 +2782,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
                   mode={effectiveMode}
                   isAdmin={user.role === 'admin'}
                   onUpdate={updateItemFields}
+                  onBound={syncBinding}
                   onDelete={removeItem}
                 />
               </TabsContent>
@@ -2784,6 +2806,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
       ) : null}
 
       <MijiaBindingDialog
+        onBound={syncBinding}
         item={bindingItem}
         onClose={() => setBindingItem(null)}
         onSave={async (binding) => {

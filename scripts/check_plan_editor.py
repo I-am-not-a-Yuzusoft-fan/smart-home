@@ -537,6 +537,27 @@ def underlay():
     click("关闭")
 
 
+def spatial_texture_retry():
+    attempts = []
+
+    def unavailable(route):
+        attempts.append(route.request.url)
+        route.abort()
+
+    page.route("**/textures/wall_plaster.jpg", unavailable)
+    try:
+        txt("3D").click()
+        expect(page.get_by_role("alert")).to_contain_text("部分贴图未加载")
+        assert len(attempts) == 3
+    finally:
+        page.unroute("**/textures/wall_plaster.jpg", unavailable)
+    with page.expect_response(lambda r: r.url.endswith("/textures/wall_plaster.jpg") and r.ok):
+        click("重新读取")
+    page.wait_for_function("() => window.drawn.has('/textures/wall_plaster.jpg')")
+    expect(page.get_by_role("alert")).to_have_count(0)
+    txt("2D").click()
+
+
 def spatial():
     txt("3D").click()
     for name in [
@@ -799,6 +820,14 @@ with sync_playwright() as p:
     page.on("response", log)
     page.on("pageerror", lambda e: errors.append(str(e)[:120]))
     page.add_init_script("""window.drawn=new Set();
+    for (const method of ["texImage2D", "texSubImage2D"]) {
+        const gl=WebGL2RenderingContext.prototype, original=gl[method];
+        gl[method]=function(...args) {
+            const img=args.at(-1)
+            if(img?.src) window.drawn.add(new URL(img.src).pathname)
+            return original.apply(this,args)
+        }
+    }
     const proto=CanvasRenderingContext2D.prototype, make=proto.createPattern;
     proto.createPattern=function(img,...args) {
         if(img.src) window.drawn.add(new URL(img.src).pathname);
@@ -827,6 +856,7 @@ with sync_playwright() as p:
         empty_coordinate,
         underlay,
         spatial,
+        spatial_texture_retry,
         templates,
         placement,
         lost_write,

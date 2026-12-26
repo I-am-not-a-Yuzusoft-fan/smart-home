@@ -1,3 +1,4 @@
+import { randomId } from '../../lib/randomId.ts'
 export type FailedCommand = {
   itemId: string
   capabilityKey: string
@@ -21,7 +22,7 @@ export async function dispatchWithFreshRequestId(
   capabilityName: string,
   value: unknown,
   send: SendCommandFn,
-  newRequestId: () => string = () => crypto.randomUUID(),
+  newRequestId: () => string = randomId,
 ): Promise<{ ok: true; requestId: string } | { ok: false; failed: FailedCommand }> {
   const requestId = newRequestId()
   try {
@@ -49,7 +50,7 @@ export async function dispatchWithFreshRequestId(
 export async function retryFailedCommand(
   failed: FailedCommand,
   send: SendCommandFn,
-  newRequestId: () => string = () => crypto.randomUUID(),
+  newRequestId: () => string = randomId,
 ): Promise<{ ok: true; requestId: string } | { ok: false; failed: FailedCommand }> {
   let freshId = newRequestId()
   for (let i = 0; i < 5 && freshId === failed.failedRequestId; i += 1) {

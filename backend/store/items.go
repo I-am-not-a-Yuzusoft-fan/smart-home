@@ -167,18 +167,26 @@ func InsertItem(ctx context.Context, q *storegen.Queries, in ItemCreate) (pgtype
 		return pgtype.UUID{}, err
 	}
 	now := pgtype.Timestamptz{Time: time.Now(), Valid: true}
-	for _, state := range in.States {
-		if err := q.UpsertState(ctx, storegen.UpsertStateParams{
-			ItemID:        id,
-			CapabilityKey: state.Key,
-			Value:         state.Value,
-			Source:        "device",
-			UpdatedAt:     now,
-		}); err != nil {
-			return pgtype.UUID{}, err
+	states := make([]storegen.UpsertStateParams, len(in.States))
+	for i, state := range in.States {
+		states[i] = storegen.UpsertStateParams{
+			ItemID: id, CapabilityKey: state.Key, Value: state.Value, Source: "device", UpdatedAt: now,
 		}
 	}
+	if err := initItemStates(ctx, q, states); err != nil {
+		return pgtype.UUID{}, err
+	}
 	return id, nil
+}
+
+// 仅在创建物品的事务内初始化状态。恢复已删除物品时保留原来源及时间戳。
+func initItemStates(ctx context.Context, q *storegen.Queries, states []storegen.UpsertStateParams) error {
+	for _, state := range states {
+		if err := q.UpsertState(ctx, state); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Items) UpdateItem(ctx context.Context, in ItemUpdate) (Item, error) {

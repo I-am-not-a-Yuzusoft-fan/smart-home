@@ -1,3 +1,4 @@
+import { randomId } from '../../lib/randomId.ts'
 import { deleteAssetBlob, loadAssetBlob, saveAssetBlob } from '../../lib/themeStore.ts'
 import type { Cubism4ModelSettings } from 'pixi-live2d-display/cubism4'
 
@@ -48,7 +49,7 @@ export async function readFolder(files: File[], Settings: typeof Cubism4ModelSet
   const folders = base.split('/').filter(Boolean)
   const folder = folders.at(-1)
   const label = folder?.toLowerCase() === 'live2d' ? folders.at(-2) : folder
-  return { id: crypto.randomUUID(), name: name === 'model' ? label || '本地 Live2D' : name, manifest, files: assets }
+  return { id: randomId(), name: name === 'model' ? label || '本地 Live2D' : name, manifest, files: assets }
 }
 
 let builtin: Promise<CubismPack> | undefined

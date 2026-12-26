@@ -1,7 +1,7 @@
 import { AlertTriangle, ChevronDown, ChevronRight, MousePointerClick, RotateCcw, Send, Trash2 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
-import { listItemStates, sendItemCommand, type Item, type ItemType, type Room } from '../api/client.ts'
+import { listItemStates, sendItemCommand, type DeviceBinding, type Item, type ItemType, type Room } from '../api/client.ts'
 import { isCapabilityStale, liveValuesFor, mergeControlValues } from '../features/control/live.ts'
 import {
   dispatchWithFreshRequestId,
@@ -45,6 +45,7 @@ type Props = {
   rooms: Room[]
   mode?: WorkspaceMode
   isAdmin?: boolean
+  onBound: (id: string, binding: DeviceBinding) => void
   onUpdate: (
     id: string,
     patch: {
@@ -69,6 +70,7 @@ export default function ItemInspector({
   mode = 'control',
   isAdmin = true,
   onUpdate,
+  onBound,
   onDelete,
 }: Props) {
   const [name, setName] = useState('')
@@ -591,6 +593,7 @@ export default function ItemInspector({
       ) : null}
 
       <MijiaBindingDialog
+        onBound={onBound}
         item={bindingOpen ? item : null}
         onClose={() => setBindingOpen(false)}
         onSave={async (next) => {

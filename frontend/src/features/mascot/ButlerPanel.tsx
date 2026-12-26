@@ -1,3 +1,4 @@
+import { randomId } from '../../lib/randomId.ts'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
@@ -42,11 +43,11 @@ function getConversationId(scope: string) {
     const key = conversationKey(scope)
     const existing = sessionStorage.getItem(key)
     if (existing) return existing
-    const id = crypto.randomUUID()
+    const id = randomId()
     sessionStorage.setItem(key, id)
     return id
   } catch {
-    return crypto.randomUUID()
+    return randomId()
   }
 }
 
@@ -499,7 +500,7 @@ export default function ButlerPanel({
                 type="button"
                 onClick={() => {
                   setMessages([])
-                  const next = crypto.randomUUID()
+                  const next = randomId()
                   setConversationId(next)
                   try { sessionStorage.setItem(conversationKey(storageScope), next) } catch { /* ignore */ }
                 }}
@@ -540,7 +541,7 @@ export default function ButlerPanel({
               }}
             />
             <span>
-              允许外部模型（默认 DeepSeek V4.1 Flash）解析本句及最近 4 条会话输入。不会附带户型、设备清单或操作记录。会话闲置 30 分钟后清除。未勾选时仅使用本地解析。
+              允许外部模型（默认 DeepSeek V4.1 Flash）解析本句及最近 4 条会话输入。不会附带户型、设备清单、设备状态或操作记录。会话闲置 30 分钟后清除。未勾选时仅使用本地解析。
             </span>
           </label>
         </div>

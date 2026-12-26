@@ -108,19 +108,23 @@ export function textureImage(key: TextureAssetKey) {
   return image
 }
 
-export function useFloorTextureImages(enabled: boolean, retry: number) {
-  const [loaded, setLoaded] = useState<Partial<Record<TextureAssetKey, HTMLImageElement>>>({})
+export type TextureImages = Partial<Record<TextureAssetKey, HTMLImageElement>>
+
+export function useFloorTextureImages(enabled: boolean, retry: number, includeWall: boolean) {
+  const [loaded, setLoaded] = useState<TextureImages>({})
   const [failed, setFailed] = useState(false)
   useEffect(() => {
     if (!enabled) return
     let active = true
     setFailed(false)
-    for (const key of ['wood_living', 'wood_bedroom', 'tile_wet', 'stone_balcony'] as const) {
+    const keys: TextureAssetKey[] = ['wood_living', 'wood_bedroom', 'tile_wet', 'stone_balcony']
+    if (includeWall) keys.push('wall_plaster')
+    for (const key of keys) {
       void textureImage(key).then(image => {
         if (active) setLoaded(prev => prev[key] === image ? prev : { ...prev, [key]: image })
       }).catch(() => { if (active) setFailed(true) })
     }
     return () => { active = false }
-  }, [enabled, retry])
+  }, [enabled, retry, includeWall])
   return { loaded, failed: enabled && failed }
 }

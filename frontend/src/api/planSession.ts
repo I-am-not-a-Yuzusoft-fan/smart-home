@@ -1,3 +1,4 @@
+import { randomId } from '../lib/randomId.ts'
 export type PlanHistory = { undo: number; redo: number; dirty: boolean }
 export const emptyHistory: PlanHistory = { undo: 0, redo: 0, dirty: false }
 
@@ -11,8 +12,7 @@ let page: EditPage | undefined
 
 // 仅挂载的管理员页面记录历史，切换工作区不重建页面。
 export function startPlanSession(changed: EditPage['changed'], problem: EditPage['problem']) {
-  // 局域网 HTTP 不一定有 randomUUID，后端也接受不含连字符的 32 位十六进制 ID。
-  const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('')
+  const id = randomId()
   const current = { id, changed, problem }
   page = current
   return () => { if (page === current) page = undefined }
@@ -23,7 +23,8 @@ const transient = [502, 503, 504]
 
 export async function fetchApi(path: string, init: RequestInit) {
   const read = !init.method || init.method.toUpperCase() === 'GET'
-  const tracked = page && (read ? path === '/api/plan' : layoutWrite.test(path)) ? page : undefined
+  const deleteType = init.method?.toUpperCase() === 'DELETE' && path.startsWith('/api/item-types/')
+  const tracked = page && (read ? path === '/api/plan' : layoutWrite.test(path) || deleteType) ? page : undefined
   const headers = new Headers(init.headers)
   if (tracked) headers.set('X-Plan-Page', tracked.id)
 

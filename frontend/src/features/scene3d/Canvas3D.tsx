@@ -18,11 +18,13 @@ import {
   type PlanBoundsM,
 } from './geometry3d.ts'
 import { ItemModel3D } from './ItemModel3D.tsx'
+import type { TextureImages } from '../assets/textures.ts'
 import { RoomMeshes3D, type WallViewMode } from './RoomMeshes3D.tsx'
 
 export type CameraPreset = 'isometric' | 'top' | 'indoor'
 
 type Props = {
+  images: TextureImages
   plan: Plan
   items: Item[]
   types: ItemType[]
@@ -117,6 +119,7 @@ function CameraRig({
 }
 
 export default function Canvas3D({
+  images,
   plan,
   items,
   types,
@@ -302,6 +305,7 @@ export default function Canvas3D({
           />
 
           <RoomMeshes3D
+            images={images}
             plan={plan}
             bounds={bounds}
             wallMode={wallMode}

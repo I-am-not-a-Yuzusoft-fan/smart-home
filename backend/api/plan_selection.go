@@ -105,10 +105,7 @@ func transformPoint(b gen.TransformSelectionJSONBody, x, y float64) (float64, fl
 
 func (p *PGPlan) transformSelection(ctx context.Context, b gen.TransformSelectionJSONBody) (gen.PlanSelection, error) {
 	out := gen.PlanSelection{WallIds: []uuid.UUID{}, ItemIds: []uuid.UUID{}}
-	err := pgx.BeginFunc(ctx, p.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, "LOCK TABLE plan_meta,corner,wall,opening,item IN SHARE ROW EXCLUSIVE MODE"); err != nil {
-			return err
-		}
+	err := store.WithLayoutTx(ctx, p.pool, func(tx pgx.Tx) error {
 		q := p.queries.WithTx(tx)
 		version, err := q.GetPlanVersion(ctx)
 		if err != nil {
@@ -351,7 +348,11 @@ func transformItems(ctx context.Context, q *storegen.Queries, b gen.TransformSel
 			id = apiUUID(created)
 		} else {
 			room := namedRoomAt(rooms, x, y)
-			if _, err := q.UpdateItem(ctx, storegen.UpdateItemParams{ID: item.ID, PosSet: true, X: x, Y: y, Rotation: angle, RoomSet: room != "", RoomHash: room}); err != nil {
+			// 原地旋转保留手工房间，移动至未命名区域则清除旧归属。
+			moved := math.Abs(x-item.X) > 1e-8 || math.Abs(y-item.Y) > 1e-8
+			if _, err := q.UpdateItem(ctx, storegen.UpdateItemParams{
+				ID: item.ID, PosSet: true, X: x, Y: y, Rotation: angle, RoomSet: moved, RoomHash: room,
+			}); err != nil {
 				return err
 			}
 		}

@@ -9,6 +9,9 @@ from playwright.sync_api import expect, sync_playwright
 def check(browser, url, renderer, width, height):
     page = browser.new_page(viewport={"width": width, "height": height})
     page.set_default_timeout(8000)
+    # 移动端模拟家庭局域网 HTTP，保留 getRandomValues，禁用安全上下文专属接口。
+    if width < 640:
+        page.add_init_script("Object.defineProperty(Crypto.prototype, 'randomUUID', {value: undefined})")
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.route(

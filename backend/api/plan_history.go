@@ -28,8 +28,35 @@ func pushEdit(stack []*layoutSnapshot, s *layoutSnapshot) []*layoutSnapshot {
 	return append(stack, s)
 }
 
+func (h *editHistory) snapshots() []*layoutSnapshot {
+	snapshots := []*layoutSnapshot{h.initial, h.current}
+	snapshots = append(snapshots, h.past...)
+	return append(snapshots, h.future...)
+}
+
+func (h *editHistory) rememberRemoved(before, after *layoutSnapshot) {
+	for _, snapshot := range h.snapshots() {
+		snapshot.RememberRemoved(before, after)
+	}
+}
+
+// 某个自定义类型删除后，仅让引用该模板的页面失效，防止同名新类型复用旧设备。
+func (sessions *editSessions) invalidateType(key, caller string, w http.ResponseWriter) {
+	for id, h := range sessions.pages {
+		for _, snap := range h.snapshots() {
+			if snap.UsesType(key) {
+				delete(sessions.pages, id)
+				if id == caller {
+					w.Header().Set("X-Plan-History", "stale")
+				}
+				break
+			}
+		}
+	}
+}
+
 func (h *editHistory) describe(w http.ResponseWriter) {
-	w.Header().Set("X-Plan-History", fmt.Sprintf(`{"undo":%d,"redo":%d,"dirty":%t}`, len(h.past), len(h.future), !h.current.same(h.initial)))
+	w.Header().Set("X-Plan-History", fmt.Sprintf(`{"undo":%d,"redo":%d,"dirty":%t}`, len(h.past), len(h.future), !h.current.Same(h.initial)))
 	w.Header().Set("Cache-Control", "no-store")
 }
 
@@ -132,7 +159,7 @@ func (s *Server) trackEdits(next http.Handler) http.Handler {
 			if h == nil {
 				h = s.edits.open(key, before)
 			}
-			if h.current.same(before) {
+			if h.current.Same(before) {
 				h.describe(w)
 			} else {
 				w.Header().Set("X-Plan-History", "stale")
@@ -140,7 +167,7 @@ func (s *Server) trackEdits(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if h == nil || !before.same(h.current) {
+		if h == nil || !before.Same(h.current) {
 			w.Header().Set("X-Plan-History", "stale")
 			writeError(w, 409, gen.CONFLICT, "页面历史已失效或户型已在别处修改，请刷新页面后编辑")
 			return
@@ -153,7 +180,8 @@ func (s *Server) trackEdits(next http.Handler) http.Handler {
 				w.Header().Set("X-Plan-History", "stale")
 				return
 			}
-			if !before.same(after) {
+			if !before.Same(after) {
+				h.rememberRemoved(before, after)
 				h.past = pushEdit(h.past, before)
 				h.future = nil
 				h.current = after
@@ -200,11 +228,8 @@ func (s *Server) RestorePlanHistory(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 409, gen.CONFLICT, "没有可恢复的历史")
 		return
 	}
-	if !target.same(h.current) {
-		current, err := store.captureLayout(r.Context(), h.current)
-		if err == nil {
-			err = store.restoreLayout(r.Context(), h.current, target)
-		}
+	if !target.Same(h.current) {
+		current, err := store.restoreLayout(r.Context(), h.current, target)
 		if errors.Is(err, ErrPlanConflict) {
 			w.Header().Set("X-Plan-History", "stale")
 			writeError(w, 409, gen.CONFLICT, "其他页面已修改户型，未覆盖更改，请刷新页面")
@@ -215,6 +240,7 @@ func (s *Server) RestorePlanHistory(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 500, gen.INTERNAL, "恢复失败，原户型和历史已保留")
 			return
 		}
+		h.rememberRemoved(current, target)
 		switch body.Action {
 		case gen.Undo:
 			h.past = h.past[:len(h.past)-1]

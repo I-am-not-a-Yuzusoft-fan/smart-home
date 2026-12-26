@@ -40,3 +40,21 @@ it('同一页共享历史标识，保存中断不会重发或扣减历史', asyn
     close()
   }
 })
+
+it('删除历史中引用的模板时清除不可恢复的撤销入口', async () => {
+  const fetch = vi.fn().mockResolvedValue(new Response(null, {
+    status: 204, headers: { 'X-Plan-History': 'stale' },
+  }))
+  vi.stubGlobal('fetch', fetch)
+  const changed = vi.fn()
+  const problem = vi.fn()
+  const close = startPlanSession(changed, problem)
+  try {
+    await fetchApi('/api/item-types/my_lamp', { method: 'DELETE' })
+    expect(fetch.mock.calls[0][1].headers.get('X-Plan-Page')).toBeTruthy()
+    expect(changed).toHaveBeenCalledExactlyOnceWith({ undo: 0, redo: 0, dirty: false })
+    expect(problem).toHaveBeenCalledWith(expect.stringContaining('刷新页面'))
+  } finally {
+    close()
+  }
+})

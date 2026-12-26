@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import { useFrame } from '@react-three/fiber'
 import { Html } from '@react-three/drei'
 import * as THREE from 'three'
 import type { Opening, Plan, Room, Wall } from '../../api/client.ts'
-import { textureImage, getWallTextureSpec, resolveRoomTextureSpec, type TextureAssetKey } from '../assets/textures.ts'
+import { type TextureImages, getWallTextureSpec, resolveRoomTextureSpec, type TextureAssetKey } from '../assets/textures.ts'
 import { polygonCentroid } from '../plan/dimensions.ts'
 import {
   CM_TO_M,
@@ -18,6 +18,7 @@ import {
 export type WallViewMode = 'smart' | 'full' | 'cutaway'
 
 type Props = {
+  images: TextureImages
   plan: Plan
   bounds: PlanBoundsM
   wallMode: WallViewMode
@@ -28,41 +29,26 @@ type Props = {
 }
 
 // 贴图异步到达后通过 key 重建材质，让 Three.js 重新编译带 USE_MAP 的着色器。
-function useThreeTextures() {
-  const [map, setMap] = useState<Partial<Record<TextureAssetKey, THREE.Texture>>>({})
-
-  useEffect(() => {
-    const created: THREE.Texture[] = []
-    let active = true
+function useThreeTextures(images: TextureImages) {
+  const textures = useMemo(() => {
+    const map: Partial<Record<TextureAssetKey, THREE.Texture>> = {}
     const specs = [resolveRoomTextureSpec('living'), resolveRoomTextureSpec('bedroom'),
       resolveRoomTextureSpec('bathroom'), resolveRoomTextureSpec('balcony'), getWallTextureSpec()]
-    const pending = new Set(specs)
-    function loadMissing() {
-      for (const spec of pending) {
-        pending.delete(spec)
-        const { key, repeatPerMeter3D } = spec
-        void textureImage(key).then(image => {
-          if (!active) return
-          const tex = new THREE.Texture(image)
-          tex.wrapS = tex.wrapT = THREE.RepeatWrapping
-          tex.colorSpace = THREE.SRGBColorSpace
-          tex.repeat.set(repeatPerMeter3D, repeatPerMeter3D)
-          tex.needsUpdate = true
-          created.push(tex)
-          setMap(prev => ({ ...prev, [key]: tex }))
-        }).catch(() => { if (active) pending.add(spec) })
-      }
+    for (const { key, repeatPerMeter3D } of specs) {
+      if (!images[key]) continue
+      const tex = new THREE.Texture(images[key])
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping
+      tex.colorSpace = THREE.SRGBColorSpace
+      tex.repeat.set(repeatPerMeter3D, repeatPerMeter3D)
+      tex.needsUpdate = true
+      map[key] = tex
     }
-    loadMissing()
-    window.addEventListener('online', loadMissing)
-    return () => {
-      active = false
-      window.removeEventListener('online', loadMissing)
-      for (const tex of created) tex.dispose()
-    }
-  }, [])
-
-  return map
+    return map
+  }, [images])
+  useEffect(() => () => {
+    for (const tex of Object.values(textures)) tex.dispose()
+  }, [textures])
+  return textures
 }
 
 function RoomFloor3D({
@@ -329,8 +315,8 @@ function ArcWall3D({
   )
 }
 
-export function RoomMeshes3D({ plan, bounds, wallMode, showRoomLabels, nightMode, isDarkTheme, reflected }: Props) {
-  const textures = useThreeTextures()
+export function RoomMeshes3D({ images, plan, bounds, wallMode, showRoomLabels, nightMode, isDarkTheme, reflected }: Props) {
+  const textures = useThreeTextures(images)
   const wallSpec = getWallTextureSpec()
   const wallTint = nightMode || isDarkTheme ? '#cbd5e1' : wallSpec.fallbackColor
   const capColor = nightMode || isDarkTheme ? '#334155' : '#475569'
