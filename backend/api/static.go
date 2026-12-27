@@ -27,6 +27,10 @@ func (s *Server) serveStaticSPA(w http.ResponseWriter, r *http.Request) {
 			http.ServeFile(w, r, candidate)
 			return
 		}
+		if path.Ext(cleaned) != "" {
+			http.NotFound(w, r)
+			return
+		}
 	}
 	indexPath := filepath.Join(s.staticDir, "index.html")
 	w.Header().Set("Cache-Control", "no-cache")

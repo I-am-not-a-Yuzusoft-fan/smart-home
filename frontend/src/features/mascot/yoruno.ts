@@ -2,32 +2,51 @@ import type { MascotMood } from './director.ts'
 
 import { loadBuiltin, readFolder, saveCubism, type CubismPack } from './cubismPack.ts'
 
-let core: Promise<void> | undefined
-function loadCore() {
-  return core ??= new Promise<void>((resolve, reject) => {
-    if ((window as { Live2DCubismCore?: unknown }).Live2DCubismCore) {
-      resolve()
-      return
-    }
+const coreSources = [
+  '/yoruno/live2dcubismcore.min.js',
+  'https://cubism.live2d.com/sdk-web/cubismcore/live2dcubismcore.min.js',
+]
+
+function loadScript(src: string) {
+  return new Promise<void>((resolve, reject) => {
     const script = document.createElement('script')
-    script.src = '/yoruno/live2dcubismcore.min.js'
+    script.src = src
+    script.crossOrigin = 'anonymous'
     script.onload = () => {
       if ((window as { Live2DCubismCore?: unknown }).Live2DCubismCore) {
         resolve()
         return
       }
-      // 防止 Vite SPA 回退返回 200 HTML 时把失败结果永久缓存为已加载
-      core = undefined
+      // 防止 SPA 回退返回 200 HTML 时把失败结果永久缓存为已加载
       script.remove()
       reject(new Error('Cubism Core 未正确导出'))
     }
     script.onerror = () => {
-      core = undefined
       script.remove()
       reject(new Error('Cubism Core 加载失败'))
     }
     document.head.append(script)
   })
+}
+
+let core: Promise<void> | undefined
+function loadCore() {
+  if ((window as { Live2DCubismCore?: unknown }).Live2DCubismCore) {
+    return Promise.resolve()
+  }
+  return core ??= (async () => {
+    let lastError: unknown
+    for (const src of coreSources) {
+      try {
+        await loadScript(src)
+        return
+      } catch (err) {
+        lastError = err
+      }
+    }
+    core = undefined
+    throw lastError instanceof Error ? lastError : new Error('Cubism Core 加载失败')
+  })()
 }
 
 type Pose = { mood: MascotMood; speaking: boolean; nodTick: number }
