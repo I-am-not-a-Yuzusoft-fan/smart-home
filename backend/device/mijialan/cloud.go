@@ -162,9 +162,29 @@ func (c *XiaomiCloudClient) fetchQRImageDataURL(ctx context.Context, qrURL strin
 }
 
 func (c *XiaomiCloudClient) WaitQRAndFetchDevices(ctx context.Context, pollURL string, region string) ([]CloudDevice, error) {
+	devices, _, err := c.WaitQRAndFetchDevicesWithSession(ctx, pollURL, region)
+	return devices, err
+}
+
+// CloudSession 保存一次小米云扫码登录后的会话凭据（仅驻留后端内存或 0600 本地文件，绝不入库或返回前端）。
+type CloudSession struct {
+	Region       string `json:"region"`
+	UserID       string `json:"userId"`
+	SSecurity    string `json:"ssecurity"`
+	ServiceToken string `json:"serviceToken"`
+}
+
+// CloudSessionClient 是 MijiaCloudClient 的可选扩展接口，同时返回用于云端 RPC 控制的会话凭据。
+type CloudSessionClient interface {
+	MijiaCloudClient
+	WaitQRAndFetchDevicesWithSession(ctx context.Context, pollURL string, region string) ([]CloudDevice, CloudSession, error)
+}
+
+// WaitQRAndFetchDevicesWithSession 等待扫码授权并拉取设备列表，同时返回可用于米家云 RPC 的会话凭据。
+func (c *XiaomiCloudClient) WaitQRAndFetchDevicesWithSession(ctx context.Context, pollURL string, region string) ([]CloudDevice, CloudSession, error) {
 	// 长轮询使用不带短超时的独立客户端，完全由 ctx 控制总过期时间。
 	jar, _ := cookiejar.New(nil)
-	pollClient := &http.Client{Jar: jar}
+	pollClient := &http.Client{Jar: jar, Transport: c.httpClient.Transport}
 
 	type lpPayload struct {
 		Code      int         `json:"code"`
@@ -177,20 +197,20 @@ func (c *XiaomiCloudClient) WaitQRAndFetchDevices(ctx context.Context, pollURL s
 
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, CloudSession{}, err
 		}
 		reqCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, pollURL, nil)
 		if err != nil {
 			cancel()
-			return nil, err
+			return nil, CloudSession{}, err
 		}
 		req.Header.Set("User-Agent", xiaomiUserAgent)
 		resp, err := pollClient.Do(req)
 		if err != nil {
 			cancel()
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return nil, CloudSession{}, ctx.Err()
 			}
 			// 单次长轮询超时是正常行为，继续下一轮等待用户扫码。
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -216,24 +236,24 @@ func (c *XiaomiCloudClient) WaitQRAndFetchDevices(ctx context.Context, pollURL s
 			break
 		}
 		if current.Code != 0 && current.Code != xiaomiCodeLongPollTimeout {
-			return nil, fmt.Errorf("扫码登录未通过: code=%d %s", current.Code, current.Desc)
+			return nil, CloudSession{}, fmt.Errorf("扫码登录未通过: code=%d %s", current.Code, current.Desc)
 		}
 	}
 
 	// 访问 location 换取 serviceToken Cookie
 	locReq, err := http.NewRequestWithContext(ctx, http.MethodGet, lpResp.Location, nil)
 	if err != nil {
-		return nil, err
+		return nil, CloudSession{}, err
 	}
 	locReq.Header.Set("User-Agent", xiaomiUserAgent)
 	locResp, err := pollClient.Do(locReq)
 	if err != nil {
-		return nil, fmt.Errorf("换取小米服务会话失败: %w", err)
+		return nil, CloudSession{}, fmt.Errorf("换取小米服务会话失败: %w", err)
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(locResp.Body, 64<<10))
 	_ = locResp.Body.Close()
 	if locResp.StatusCode >= 400 {
-		return nil, fmt.Errorf("小米登录回调返回状态 %d", locResp.StatusCode)
+		return nil, CloudSession{}, fmt.Errorf("小米登录回调返回状态 %d", locResp.StatusCode)
 	}
 
 	locURL, _ := url.Parse(lpResp.Location)
@@ -250,29 +270,48 @@ func (c *XiaomiCloudClient) WaitQRAndFetchDevices(ctx context.Context, pollURL s
 		}
 	}
 	if serviceToken == "" {
-		return nil, errors.New("未能从小米登录回调中获取 serviceToken")
+		return nil, CloudSession{}, errors.New("未能从小米登录回调中获取 serviceToken")
 	}
 
-	return c.fetchDevicesRC4(ctx, pollClient, region, lpResp.UserID.String(), lpResp.SSecurity, serviceToken)
+	region = strings.ToLower(strings.TrimSpace(region))
+	if region == "" {
+		region = "cn"
+	}
+	sess := CloudSession{
+		Region:       region,
+		UserID:       lpResp.UserID.String(),
+		SSecurity:    lpResp.SSecurity,
+		ServiceToken: serviceToken,
+	}
+	devices, err := c.fetchDevicesRC4(ctx, pollClient, sess)
+	if err != nil {
+		return nil, CloudSession{}, err
+	}
+	return devices, sess, nil
 }
 
-func (c *XiaomiCloudClient) fetchDevicesRC4(
+func (c *XiaomiCloudClient) postRC4(
 	ctx context.Context,
 	client *http.Client,
-	region, userID, ssecurity, serviceToken string,
-) ([]CloudDevice, error) {
+	sess CloudSession,
+	uriPath string,
+	dataJSON string,
+) ([]byte, error) {
+	if client == nil {
+		client = c.httpClient
+	}
 	host := "api.io.mi.com"
+	region := strings.ToLower(strings.TrimSpace(sess.Region))
 	if region != "" && region != "cn" {
 		host = region + ".api.io.mi.com"
 	}
-	const uriPath = "/home/device_list"
 	endpoint := "https://" + host + "/app" + uriPath
 
 	nonce, err := generateXiaomiNonce()
 	if err != nil {
 		return nil, err
 	}
-	signedNonce, err := computeSignedNonce(ssecurity, nonce)
+	signedNonce, err := computeSignedNonce(sess.SSecurity, nonce)
 	if err != nil {
 		return nil, err
 	}
@@ -281,14 +320,13 @@ func (c *XiaomiCloudClient) fetchDevicesRC4(
 		return nil, err
 	}
 
-	dataJSON := `{"getVirtualModel":false,"getHuamiDevices":0,"get_split_device":false,"support_smart_home":true}`
 	params := map[string]string{"data": dataJSON}
 	params["rc4_hash__"] = generateEncSignature(uriPath, http.MethodPost, signedNonce, params)
 	for k, v := range params {
 		params[k] = base64.StdEncoding.EncodeToString(rc4Drop1024(signedNonceBytes, []byte(v)))
 	}
 	params["signature"] = generateEncSignature(uriPath, http.MethodPost, signedNonce, params)
-	params["ssecurity"] = ssecurity
+	params["ssecurity"] = sess.SSecurity
 	params["_nonce"] = nonce
 
 	form := url.Values{}
@@ -307,27 +345,86 @@ func (c *XiaomiCloudClient) fetchDevicesRC4(
 	req.Header.Set("MIOT-ENCRYPT-ALGORITHM", "ENCRYPT-RC4")
 	req.Header.Set("Cookie", fmt.Sprintf(
 		"userId=%s; serviceToken=%s; yetAnotherServiceToken=%s; locale=zh_CN; timezone=GMT+08:00; is_daylight=0; dst_offset=0; channel=MI_APP_STORE",
-		userID, serviceToken, serviceToken,
+		sess.UserID, sess.ServiceToken, sess.ServiceToken,
 	))
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("拉取米家设备列表失败: %w", err)
+		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return nil, err
 	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil, fmt.Errorf("%w: status=%d", errMiIOAuth, resp.StatusCode)
+	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("米家设备列表接口返回状态 %d", resp.StatusCode)
+		return nil, fmt.Errorf("米家云接口 %s 返回状态 %d", uriPath, resp.StatusCode)
 	}
 
 	encBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(rawBody)))
 	if err != nil {
-		return nil, fmt.Errorf("解码设备列表响应失败: %w", err)
+		return nil, fmt.Errorf("解码米家云响应失败: %w", err)
 	}
-	plain := rc4Drop1024(signedNonceBytes, encBytes)
+	return rc4Drop1024(signedNonceBytes, encBytes), nil
+}
+
+// CallDeviceRPC 通过米家云端 RC4 加密通道向指定设备下发 miIO JSON-RPC 指令。
+func (c *XiaomiCloudClient) CallDeviceRPC(
+	ctx context.Context,
+	sess CloudSession,
+	deviceID string,
+	method string,
+	params any,
+) (json.RawMessage, error) {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return nil, errors.New("缺少设备 deviceId")
+	}
+	if strings.TrimSpace(sess.UserID) == "" || strings.TrimSpace(sess.SSecurity) == "" || strings.TrimSpace(sess.ServiceToken) == "" {
+		return nil, errMiIOAuth
+	}
+	payloadBytes, err := json.Marshal(map[string]any{
+		"id":     int(time.Now().UnixMilli() % 1_000_000),
+		"method": method,
+		"params": params,
+	})
+	if err != nil {
+		return nil, err
+	}
+	plain, err := c.postRC4(ctx, c.httpClient, sess, "/home/rpc/"+url.PathEscape(deviceID), string(payloadBytes))
+	if err != nil {
+		return nil, err
+	}
+	var rpcResp struct {
+		Code    int             `json:"code"`
+		Message string          `json:"message"`
+		Result  json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal(plain, &rpcResp); err != nil {
+		return nil, fmt.Errorf("解析米家云 RPC 响应失败: %w", err)
+	}
+	if rpcResp.Code != 0 {
+		if rpcResp.Code == -1 || rpcResp.Code == 401 {
+			return nil, fmt.Errorf("%w: code=%d %s", errMiIOAuth, rpcResp.Code, rpcResp.Message)
+		}
+		return nil, fmt.Errorf("%w: code=%d %s", errMiIOUnavailable, rpcResp.Code, rpcResp.Message)
+	}
+	return rpcResp.Result, nil
+}
+
+func (c *XiaomiCloudClient) fetchDevicesRC4(
+	ctx context.Context,
+	client *http.Client,
+	sess CloudSession,
+) ([]CloudDevice, error) {
+	dataJSON := `{"getVirtualModel":false,"getHuamiDevices":0,"get_split_device":false,"support_smart_home":true}`
+	plain, err := c.postRC4(ctx, client, sess, "/home/device_list", dataJSON)
+	if err != nil {
+		return nil, fmt.Errorf("拉取米家设备列表失败: %w", err)
+	}
 
 	var listResp struct {
 		Code    int    `json:"code"`

@@ -52,6 +52,13 @@ func main() {
 		os.Exit(1)
 	}
 
+	if cfg.autoMigrate {
+		if err := runAutoMigrations(ctx, pool, cfg.sqlDir, cfg.autoSeed, log); err != nil {
+			log.Error("自动数据库迁移失败", "err", err)
+			os.Exit(1)
+		}
+	}
+
 	// 驱动注册表：模拟器是内置驱动；米家等插件在各自包里注册，控制层不感知。
 	simAdapter := device.NewSimulatorAdapter(cfg.simulatorDelay, cfg.simulatorFailureRate)
 	registry := device.NewRegistry()
@@ -59,17 +66,32 @@ func main() {
 		log.Error("注册内置模拟器驱动失败", "err", err)
 		os.Exit(1)
 	}
-	// 米家台灯插件：默认走真实局域网 miIO UDP 54321 加密传输（MIJIA_TRANSPORT=test 可切回进程内测试设备）。
-	// token 只从本地未入库文件读取，不入库、不进前端、不写日志。
+	// 米家台灯插件：
+	// - 默认 miio：真实局域网 miIO UDP 54321 加密传输（本地开发默认）；
+	// - cloud：通过小米云 RC4 RPC 远程控制真实米家设备（适合云端部署）；
+	// - test：进程内测试设备。
+	// token 与云会话只存本地未入库文件或内存，不入库、不进前端、不写日志。
 	tokenFile := env("MIJIA_CREDENTIALS_FILE", filepath.Join(".cache", "mijia-credentials.json"))
 	tokenStore := mijialan.NewFileTokenStore(tokenFile)
+	cloudSessionFile := env("MIJIA_CLOUD_SESSION_FILE", filepath.Join(".cache", "mijia-cloud-sessions.json"))
+	cloudSessions := mijialan.NewFileCloudSessionStore(cloudSessionFile)
+	xiaomiCloud := mijialan.NewXiaomiCloudClient()
 	log.Info("米家凭据文件", "path", tokenFile)
+	mijiaMode := env("MIJIA_TRANSPORT", "miio")
 	mijiaOpts := mijialan.Options{Tokens: tokenStore}
-	if env("MIJIA_TRANSPORT", "miio") != "test" {
+	switch mijiaMode {
+	case "test":
+		// 使用默认进程内测试传输
+	case "cloud":
+		mijiaOpts.NewTransport = func(binding device.Binding) mijialan.Transport {
+			return mijialan.NewCloudTransport(binding, xiaomiCloud, cloudSessions)
+		}
+	default:
 		mijiaOpts.NewTransport = func(binding device.Binding) mijialan.Transport {
 			return mijialan.NewMiIOTransport(binding, tokenStore, mijialan.MiIOConfig{})
 		}
 	}
+	log.Info("米家驱动传输模式", "mode", mijiaMode)
 	if err := registry.Register(mijialan.NewDriverWithOptions(mijiaOpts)); err != nil {
 		log.Error("注册 mijia-lan 驱动失败", "err", err)
 		os.Exit(1)
@@ -114,6 +136,10 @@ func main() {
 		version,
 		log,
 	)
+	if cfg.staticDir != "" {
+		srv.SetStaticDir(cfg.staticDir)
+		log.Info("已启用前端静态托管", "dir", cfg.staticDir)
+	}
 	simEnv := control.NewSimEnvStore()
 	modeRunner := control.NewModeRunner(pool, commandHandler, hub)
 	modeRunner.SetSimEnv(simEnv)
@@ -124,7 +150,8 @@ func main() {
 	llmClient := policy.NewLLMClient(policy.LoadLLMConfigFromEnv())
 	srv.SetButler(itemstore.NewButlerStore(pool), llmClient)
 	srv.StartButlerSessionCleanup(ctx)
-	srv.SetMijiaQR(mijialan.NewQRSessionManager(mijialan.NewXiaomiCloudClient()), tokenStore)
+	srv.SetMijiaQR(mijialan.NewQRSessionManager(xiaomiCloud), tokenStore)
+	srv.SetMijiaCloudSessions(cloudSessions)
 	if llmClient.Configured() {
 		log.Info("智能管家已启用外部 LLM", "model", llmClient.Model())
 	} else {
@@ -201,11 +228,23 @@ type config struct {
 	simulatorDelay       time.Duration
 	simulatorFailureRate float64
 	commandTimeout       time.Duration
+	staticDir            string
+	autoMigrate          bool
+	autoSeed             bool
+	sqlDir               string
 }
 
 func loadConfig() config {
+	addr := os.Getenv("ADDR")
+	if addr == "" {
+		if port := os.Getenv("PORT"); port != "" {
+			addr = ":" + port
+		} else {
+			addr = ":8081"
+		}
+	}
 	return config{
-		addr:                 env("ADDR", ":8081"),
+		addr:                 addr,
 		databaseURL:          env("DATABASE_URL", "postgres://postgres:spike@127.0.0.1:5433/smarthome?sslmode=disable"),
 		sessionSecret:        env("SESSION_SECRET", defaultSessionSecret),
 		sessionTTL:           12 * time.Hour,
@@ -213,6 +252,10 @@ func loadConfig() config {
 		simulatorDelay:       envDuration("SIMULATOR_DELAY", 100*time.Millisecond),
 		simulatorFailureRate: envFloat("SIMULATOR_FAILURE_RATE", 0),
 		commandTimeout:       envDuration("COMMAND_TIMEOUT", 3*time.Second),
+		staticDir:            os.Getenv("STATIC_DIR"),
+		autoMigrate:          os.Getenv("AUTO_MIGRATE") == "true",
+		autoSeed:             os.Getenv("AUTO_SEED") != "false",
+		sqlDir:               env("SQL_DIR", "sql"),
 	}
 }
 

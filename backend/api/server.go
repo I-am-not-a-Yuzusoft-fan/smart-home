@@ -57,14 +57,16 @@ type Server struct {
 	models         modelSettings
 	llm            *policy.LLMClient
 	butlerSessions *butlerSessionStore
-	mijiaQR        *mijialan.QRSessionManager
-	mijiaTokens    mijialan.WritableTokenStore
-	ws             *Hub
-	sensors        *control.SensorReporter
-	session        *SessionCodec
-	secure         bool
-	log            *slog.Logger
-	version        string
+	mijiaQR            *mijialan.QRSessionManager
+	mijiaTokens        mijialan.WritableTokenStore
+	mijiaCloudSessions mijialan.CloudSessionStore
+	staticDir          string
+	ws                 *Hub
+	sensors            *control.SensorReporter
+	session            *SessionCodec
+	secure             bool
+	log                *slog.Logger
+	version            string
 }
 
 // New 构造接口层。secure 为 true 时 Cookie 带 Secure（生产用）。
@@ -124,6 +126,16 @@ func (s *Server) StartButlerSessionCleanup(ctx context.Context) {
 func (s *Server) SetMijiaQR(mgr *mijialan.QRSessionManager, tokens mijialan.WritableTokenStore) {
 	s.mijiaQR = mgr
 	s.mijiaTokens = tokens
+}
+
+// SetMijiaCloudSessions 注入米家云控会话存储，用于云端部署时在扫码绑定后保留云 RPC 会话。
+func (s *Server) SetMijiaCloudSessions(store mijialan.CloudSessionStore) {
+	s.mijiaCloudSessions = store
+}
+
+// SetStaticDir 启用前端静态产物托管（设置 STATIC_DIR 时生效；本地开发为空不影响 Vite 代理）。
+func (s *Server) SetStaticDir(dir string) {
+	s.staticDir = dir
 }
 
 // dummyHash 是固定口令 "dummy-password" 的 bcrypt 结果，只用来抹平时间差。

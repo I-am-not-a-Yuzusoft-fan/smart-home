@@ -177,6 +177,14 @@ func (s *Server) BindMijiaItem(w http.ResponseWriter, r *http.Request, id openap
 		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "保存本地设备凭据失败")
 		return
 	}
+	// 若启用了米家云控存储，同时保存该设备对应的云端 RPC 会话（不入库、不返回前端）。
+	if s.mijiaCloudSessions != nil {
+		if cloudSess, ok := s.mijiaQR.PeekCloudSession(body.SessionID, acct.ID.String()); ok {
+			if err := s.mijiaCloudSessions.SetSession(chosen.DeviceID, cloudSess); err != nil {
+				s.log.WarnContext(r.Context(), "保存米家云控会话失败", "err", err)
+			}
+		}
+	}
 	// 落盘成功后立即销毁内存中的小米云会话。
 	s.mijiaQR.DeleteSession(body.SessionID, acct.ID.String())
 

@@ -67,6 +67,7 @@ type qrSession struct {
 	status         QRSessionStatus
 	message        string
 	devices        []CloudDevice
+	cloudSession   *CloudSession
 	cancel         context.CancelFunc
 }
 
@@ -138,7 +139,20 @@ func (m *QRSessionManager) CreateSession(ctx context.Context, ownerUserID, regio
 }
 
 func (m *QRSessionManager) waitForLogin(ctx context.Context, sessionID, pollURL, region string) {
-	devices, err := m.client.WaitQRAndFetchDevices(ctx, pollURL, region)
+	var (
+		devices      []CloudDevice
+		cloudSession *CloudSession
+		err          error
+	)
+	if sc, ok := m.client.(CloudSessionClient); ok {
+		var cs CloudSession
+		devices, cs, err = sc.WaitQRAndFetchDevicesWithSession(ctx, pollURL, region)
+		if err == nil && cs.ServiceToken != "" {
+			cloudSession = &cs
+		}
+	} else {
+		devices, err = m.client.WaitQRAndFetchDevices(ctx, pollURL, region)
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -171,6 +185,7 @@ func (m *QRSessionManager) waitForLogin(ctx context.Context, sessionID, pollURL,
 		return devices[i].Name < devices[j].Name
 	})
 	sess.devices = devices
+	sess.cloudSession = cloudSession
 	sess.status = QRStatusReady
 	sess.message = "扫码成功，请选择要绑定的台灯"
 }
@@ -194,6 +209,20 @@ func (m *QRSessionManager) GetSession(sessionID, requesterUserID string) (QRSess
 		}
 	}
 	return snapshotOf(sess), nil
+}
+
+// PeekCloudSession 读取扫码会话中的米家云会话凭据（仅用于云控传输持久化，不返回前端）。
+func (m *QRSessionManager) PeekCloudSession(sessionID, requesterUserID string) (CloudSession, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess, ok := m.sessions[sessionID]
+	if !ok || sess.ownerUserID != requesterUserID || sess.status != QRStatusReady || sess.cloudSession == nil {
+		return CloudSession{}, false
+	}
+	if time.Now().After(sess.expiresAt) {
+		return CloudSession{}, false
+	}
+	return *sess.cloudSession, true
 }
 
 // PeekDevice 校验会话归属、未过期与就绪状态，返回选中的单台设备（不销毁会话，便于调用方先做校验与落盘）。

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -64,6 +65,9 @@ func (s *Server) Router() http.Handler {
 		}
 		s.ws.ServeWS(w, r)
 	})
+	if s.staticDir != "" {
+		r.NotFound(s.serveStaticSPA)
+	}
 	return r
 }
 
@@ -122,6 +126,12 @@ var publicPaths = map[string]bool{
 func (s *Server) requireSession(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if publicPaths[r.URL.Path] {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if s.staticDir != "" && (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+			!strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api" &&
+			!strings.HasPrefix(r.URL.Path, "/ws/") && r.URL.Path != "/ws" {
 			next.ServeHTTP(w, r)
 			return
 		}
