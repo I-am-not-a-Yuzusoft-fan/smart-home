@@ -287,6 +287,9 @@ func (s *Server) ImportItems(w http.ResponseWriter, r *http.Request) {
 		report.Created++
 	}
 
+	if report.Created > 0 || report.Updated > 0 {
+		s.invalidateButlerWhitelist()
+	}
 	writeJSON(w, http.StatusOK, report)
 }
 

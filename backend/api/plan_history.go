@@ -254,6 +254,7 @@ func (s *Server) RestorePlanHistory(w http.ResponseWriter, r *http.Request) {
 		}
 		h.current = target
 	}
+	s.invalidateButlerWhitelist()
 	h.touched = time.Now()
 	h.describe(w)
 	w.WriteHeader(http.StatusNoContent)

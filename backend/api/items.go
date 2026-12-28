@@ -175,6 +175,7 @@ func (s *Server) CreateItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "创建物品失败")
 		return
 	}
+	s.invalidateButlerWhitelist()
 	writeJSON(w, http.StatusCreated, converted)
 }
 
@@ -358,6 +359,7 @@ func (s *Server) UpdateItem(w http.ResponseWriter, r *http.Request, id openapi_t
 		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "更新物品失败")
 		return
 	}
+	s.invalidateButlerWhitelist()
 	writeJSON(w, http.StatusOK, converted)
 }
 
@@ -373,6 +375,7 @@ func (s *Server) DeleteItem(w http.ResponseWriter, r *http.Request, id openapi_t
 		writeError(w, http.StatusNotFound, gen.NOTFOUND, "物品不存在")
 		return
 	}
+	s.invalidateButlerWhitelist()
 	w.WriteHeader(http.StatusNoContent)
 }
 

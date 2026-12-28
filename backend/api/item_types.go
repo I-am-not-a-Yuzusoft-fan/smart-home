@@ -153,6 +153,7 @@ func (s *Server) CreateItemType(w http.ResponseWriter, r *http.Request) {
 	created, err := s.itemTypes.CreateItemType(r.Context(), in)
 	switch {
 	case err == nil:
+		s.invalidateButlerWhitelist()
 		writeJSON(w, http.StatusCreated, toGenItemType(created))
 	case errors.Is(err, ErrItemTypeExists):
 		writeError(w, http.StatusConflict, gen.CONFLICT, "类型 key 已存在")
@@ -225,6 +226,7 @@ func (s *Server) UpdateItemType(w http.ResponseWriter, r *http.Request, key stri
 		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "更新类型模板失败")
 		return
 	}
+	s.invalidateButlerWhitelist()
 	writeJSON(w, http.StatusOK, toGenItemType(updated))
 }
 
@@ -261,6 +263,7 @@ func (s *Server) DeleteItemType(w http.ResponseWriter, r *http.Request, key stri
 		return
 	}
 	s.edits.invalidateType(key, pageKey(r), w)
+	s.invalidateButlerWhitelist()
 	w.WriteHeader(http.StatusNoContent)
 }
 

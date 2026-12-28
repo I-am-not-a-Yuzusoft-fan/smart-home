@@ -652,6 +652,7 @@ func (s *Server) UpdateRoomName(w http.ResponseWriter, r *http.Request, hash str
 		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "保存房间名失败")
 		return
 	}
+	s.invalidateButlerWhitelist()
 	s.writePlan(w, r)
 }
 
@@ -663,6 +664,7 @@ func (s *Server) ClearRoomName(w http.ResponseWriter, r *http.Request, hash stri
 		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "清除房间名失败")
 		return
 	}
+	s.invalidateButlerWhitelist()
 	w.WriteHeader(http.StatusNoContent)
 }
 
