@@ -97,3 +97,44 @@ func TestCloudTransportProbeAndSend(t *testing.T) {
 		t.Fatalf("unexpected state: %+v", state)
 	}
 }
+
+func TestDriverPollStateReadOnly(t *testing.T) {
+	store := NewFileCloudSessionStore(filepath.Join(t.TempDir(), "sessions.json"))
+	if err := store.SetSession("dev-poll-1", CloudSession{
+		Region:       "cn",
+		UserID:       "10001",
+		SSecurity:    "c2VjdXJpdHk=",
+		ServiceToken: "token-abc",
+	}); err != nil {
+		t.Fatalf("SetSession failed: %v", err)
+	}
+	rpc := &fakeCloudRPC{power: "on", bright: 72, ct: 4200}
+	drv := NewDriverWithTransport(func(b device.Binding) Transport {
+		return NewCloudTransport(b, rpc, store)
+	})
+	var poller device.StatePoller = drv
+	binding := device.Binding{
+		"model":    "yeelink.light.lamp4",
+		"deviceId": "dev-poll-1",
+		"ip":       "192.168.4.2",
+	}
+
+	got, err := poller.PollState(context.Background(), binding)
+	if err != nil {
+		t.Fatalf("PollState failed: %v", err)
+	}
+	if got["on"] != true || got["brightness"] != 72 || got["color_temp"] != 4200 {
+		t.Fatalf("unexpected polled state: %+v", got)
+	}
+	// 确认轮询仅发送只读 get_prop，不发任何写指令
+	if len(rpc.calls) != 1 || rpc.calls[0] != "get_prop" {
+		t.Fatalf("expected only get_prop call, got %v", rpc.calls)
+	}
+
+	// 模拟用户物理关灯后再次轮询
+	rpc.power = "off"
+	got2, err := poller.PollState(context.Background(), binding)
+	if err != nil || got2["on"] != false {
+		t.Fatalf("expected physical off to be detected, got %+v err=%v", got2, err)
+	}
+}

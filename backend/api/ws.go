@@ -107,10 +107,31 @@ type Hub struct {
 	// broadcastMu 保证「取号 → 写连接/入缓冲」与「新连接取 seq 并注册」有序，
 	// 避免并发落库交错乱序，或新连接在读快照期间漏掉广播导致假跳号。
 	broadcastMu sync.Mutex
+	onConnect   func()
 }
 
 func NewHub(queries *storegen.Queries) *Hub {
 	return &Hub{queries: queries}
+}
+
+// SetOnConnect 注册新客户端完成快照握手后的回调（例如立即触发一次真实设备状态轮询）。
+func (h *Hub) SetOnConnect(fn func()) {
+	h.broadcastMu.Lock()
+	h.onConnect = fn
+	h.broadcastMu.Unlock()
+}
+
+// HasSubscribers 返回当前是否至少有一个在线前端 WebSocket 连接。
+func (h *Hub) HasSubscribers() bool {
+	if h == nil {
+		return false
+	}
+	found := false
+	h.conns.Range(func(_, _ any) bool {
+		found = true
+		return false
+	})
+	return found
 }
 
 func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
@@ -126,6 +147,7 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	h.broadcastMu.Lock()
 	seq := h.seq.Load()
 	h.conns.Store(c, struct{}{})
+	onConnect := h.onConnect
 	h.broadcastMu.Unlock()
 	defer h.conns.Delete(c)
 
@@ -148,6 +170,9 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := c.sendSnapshotAndFlush(seq, views); err != nil {
 		return
+	}
+	if onConnect != nil {
+		go onConnect()
 	}
 
 	for {

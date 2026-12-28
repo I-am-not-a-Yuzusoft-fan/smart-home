@@ -193,6 +193,30 @@ func main() {
 		}
 	}()
 
+	// 定时轮询支持 StatePoller 的真实设备（如米家智能台灯），
+	// 仅在有前端 WebSocket 在线或新页面接入时同步物理开关/外部 App 变化。
+	if cfg.devicePollInterval > 0 {
+		devicePoller := control.NewDevicePoller(pool, registry, hub, log)
+		hub.SetOnConnect(func() {
+			_ = devicePoller.Poll(ctx)
+		})
+		go func() {
+			ticker := time.NewTicker(cfg.devicePollInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if hub.HasSubscribers() {
+						_ = devicePoller.Poll(ctx)
+					}
+				}
+			}
+		}()
+		log.Info("已启用真实设备状态轮询", "interval", cfg.devicePollInterval.String())
+	}
+
 	httpServer := &http.Server{
 		Addr:              cfg.addr,
 		Handler:           srv.Router(),
@@ -228,6 +252,7 @@ type config struct {
 	simulatorDelay       time.Duration
 	simulatorFailureRate float64
 	commandTimeout       time.Duration
+	devicePollInterval   time.Duration
 	staticDir            string
 	autoMigrate          bool
 	autoSeed             bool
@@ -252,6 +277,7 @@ func loadConfig() config {
 		simulatorDelay:       envDuration("SIMULATOR_DELAY", 100*time.Millisecond),
 		simulatorFailureRate: envFloat("SIMULATOR_FAILURE_RATE", 0),
 		commandTimeout:       envDuration("COMMAND_TIMEOUT", 3*time.Second),
+		devicePollInterval:   envDuration("DEVICE_POLL_INTERVAL", 5*time.Second),
 		staticDir:            os.Getenv("STATIC_DIR"),
 		autoMigrate:          os.Getenv("AUTO_MIGRATE") == "true",
 		autoSeed:             os.Getenv("AUTO_SEED") != "false",
