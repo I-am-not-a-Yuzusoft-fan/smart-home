@@ -317,7 +317,7 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 	if externalConsent {
 		llm, _, _ := s.modelFor(r)
 		if llm.Configured() {
-			if p, err := llm.ParseUtteranceWithHistory(r.Context(), s.butlerSessions.historyForExternalLLM(userID, conversationID), utterance); err == nil {
+			if p, err := llm.ParseUtteranceWithWhitelist(r.Context(), s.butlerSessions.historyForExternalLLM(userID, conversationID), utterance, devices); err == nil {
 				parsed = p
 				source = "deepseek"
 				parsedOK = true
@@ -633,7 +633,11 @@ func (s *Server) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 	default:
 		resp.Status = "rejected"
 		resp.Emotion = policy.EmotionDispleased
-		resp.Reply = "本次指令未通过控制层校验，已全部拦截。"
+		if len(results) == 1 && results[0].Error != "" {
+			resp.Reply = "指令执行失败：" + results[0].Error
+		} else {
+			resp.Reply = "本次指令未通过控制层校验，已全部拦截。"
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

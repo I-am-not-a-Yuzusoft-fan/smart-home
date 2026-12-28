@@ -104,7 +104,8 @@ const intentSystemPrompt = `你是一个智能家居语音指令解析器与看�
 前面的用户消息仅用于理解当前上下文；只解析最后一条用户消息，输出一个 json 对象，字段如下：
 {
   "room": "房间名（如 客厅/卧室，若说'这个房间'/'这里'填 '__THIS_ROOM__'，未提及填空串）",
-  "device": "设备名或类别（如 空调/主灯/灯/窗帘/门锁，若说'它'填 '__IT__'，未提及填空串）",
+  "device": "设备名或类别（如 空调/主灯/米家台灯/窗帘/门锁，若说'它'填 '__IT__'，未提及填空串）",
+  "itemIds": ["若下方提供了当前设备白名单且能明确判断目标设备，填入对应的精确 id；若目标确实存在歧义（如只说'开灯'且有多盏灯）或白名单中不存在，则留空数组 []"],
   "action": "必须是以下之一：turn_on | turn_off | set_brightness | set_volume | set_color_temp | set_temp | set_mode | set_position | lock | unlock | delete | unknown",
   "params": {"value": "数值应为 JSON 数字，亮度、音量、窗帘开度用 0 到 100 的百分数，静音为 0，色温用 K。具体参数值（如 26、70、'cool'、true/false，无则空对象）"},
   "batch": false,
@@ -152,12 +153,42 @@ func (c *LLMClient) ParseUtterance(ctx context.Context, utterance string) (Parse
 }
 
 // ParseUtteranceWithHistory sends at most five user inputs total, including the
-// current utterance. Device inventory and command state remain local.
+// current utterance.
 func (c *LLMClient) ParseUtteranceWithHistory(ctx context.Context, history []string, utterance string) (ParsedIntent, error) {
+	return c.ParseUtteranceWithWhitelist(ctx, history, utterance, nil)
+}
+
+// ParseUtteranceWithWhitelist 在系统提示中附带当前实时设备白名单（仅 id/房间/名称/类型，不含任何凭据或 IP），
+// 让外部大模型能够结合语义精准判断目标设备，再由本地策略层二次校验白名单与参数安全边界。
+func (c *LLMClient) ParseUtteranceWithWhitelist(ctx context.Context, history []string, utterance string, devices []DeviceSnapshot) (ParsedIntent, error) {
 	if !c.Configured() {
 		return ParsedIntent{}, errors.New("LLM_NOT_CONFIGURED")
 	}
-	messages := []chatMessage{{Role: "system", Content: intentSystemPrompt}}
+	sysPrompt := intentSystemPrompt
+	if len(devices) > 0 {
+		var b strings.Builder
+		b.WriteString(intentSystemPrompt)
+		b.WriteString("\n\n当前户型可控设备白名单（仅可从以下 id 选择，严禁编造）：\n")
+		for _, d := range devices {
+			room := d.RoomName
+			if room == "" {
+				room = "未分区"
+			}
+			b.WriteString("- id=")
+			b.WriteString(d.ID)
+			b.WriteString(" | 房间=")
+			b.WriteString(room)
+			b.WriteString(" | 名称=")
+			b.WriteString(d.Name)
+			if d.TypeName != "" && d.TypeName != d.Name {
+				b.WriteString(" | 类型=")
+				b.WriteString(d.TypeName)
+			}
+			b.WriteByte('\n')
+		}
+		sysPrompt = b.String()
+	}
+	messages := []chatMessage{{Role: "system", Content: sysPrompt}}
 	if len(history) > 4 {
 		history = history[len(history)-4:]
 	}

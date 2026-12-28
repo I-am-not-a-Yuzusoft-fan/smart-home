@@ -32,6 +32,7 @@ func NormalizeEmotion(raw string) string {
 type ParsedIntent struct {
 	Room    string         `json:"room"`
 	Device  string         `json:"device"`
+	ItemIDs []string       `json:"itemIds,omitempty"`
 	Action  string         `json:"action"`
 	Params  map[string]any `json:"params,omitempty"`
 	Emotion string         `json:"emotion,omitempty"`
@@ -371,7 +372,27 @@ func ResolveIntent(parsed ParsedIntent, source string, devices []DeviceSnapshot,
 			}
 		}
 	} else {
-		matched = matchDevices(devices, room, deviceQuery, parsed.Batch)
+		// 若外部大模型从白名单中直接判断了 itemIds，先在本地白名单中严格校验 ID 合法性
+		if len(parsed.ItemIDs) > 0 {
+			byID := make(map[string]DeviceSnapshot, len(devices))
+			for _, d := range devices {
+				byID[d.ID] = d
+			}
+			seen := make(map[string]bool, len(parsed.ItemIDs))
+			for _, rawID := range parsed.ItemIDs {
+				id := strings.TrimSpace(rawID)
+				if id == "" || seen[id] {
+					continue
+				}
+				if d, ok := byID[id]; ok {
+					seen[id] = true
+					matched = append(matched, d)
+				}
+			}
+		}
+		if len(matched) == 0 {
+			matched = matchDevices(devices, room, deviceQuery, parsed.Batch)
+		}
 	}
 
 	// 白名单校验（FR-8.4）

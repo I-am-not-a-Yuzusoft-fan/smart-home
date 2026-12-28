@@ -24,7 +24,11 @@ type categoryRule struct {
 }
 
 var deviceCategoryRules = []categoryRule{
-	{aliases: []string{"灯", "灯光", "灯具", "照明", "台灯", "主灯", "吸顶灯", "床头灯", "吊灯", "夜灯", "灯带", "射灯"}, typeKeys: []string{"light", "lamp"}, nameHints: []string{"灯"}},
+	{aliases: []string{"灯", "灯光", "灯具", "照明"}, typeKeys: []string{"light", "lamp"}, nameHints: []string{"灯"}},
+	{aliases: []string{"台灯"}, typeKeys: []string{"desk_lamp"}, nameHints: []string{"台灯"}},
+	{aliases: []string{"吸顶灯", "主灯", "吊灯"}, typeKeys: []string{"ceiling_light"}, nameHints: []string{"吸顶灯", "主灯", "吊灯"}},
+	{aliases: []string{"床头灯"}, typeKeys: []string{"bedside_lamp"}, nameHints: []string{"床头灯"}},
+	{aliases: []string{"灯带"}, typeKeys: []string{"light_strip", "strip"}, nameHints: []string{"灯带"}},
 	{aliases: []string{"空调", "冷气", "暖气", "空调机", "ac"}, typeKeys: []string{"ac"}, nameHints: []string{"空调"}},
 	{aliases: []string{"窗帘", "遮光帘", "布帘", "纱帘"}, typeKeys: []string{"curtain"}, nameHints: []string{"窗帘", "帘"}},
 	{aliases: []string{"窗", "窗户", "电动窗", "推窗器"}, typeKeys: []string{"window"}, nameHints: []string{"窗"}},
@@ -99,20 +103,24 @@ func extractRoomKeyword(text string, devices []DeviceSnapshot) string {
 
 func extractDeviceKeywordWithDevices(text string, devices []DeviceSnapshot) string {
 	normText := normalizeMatchText(text)
-	// 1. 优先匹配实时白名单中的具体设备名或类型名（新增/改名家具设备自动生效）
+	cleanText := stripFuzzyStopwords(text)
+	// 1. 优先匹配实时白名单中的具体设备名或类型名（含去“智能”等修饰词后的匹配，如“米家台灯”命中“米家智能台灯”）
 	bestMatch := ""
 	bestLen := 0
 	for _, d := range devices {
 		for _, candidate := range []string{d.Name, d.TypeName} {
 			cand := strings.TrimSpace(candidate)
 			normCand := normalizeMatchText(cand)
-			if len([]rune(normCand)) < 2 {
-				continue
-			}
-			if strings.Contains(normText, normCand) {
+			cleanCand := stripFuzzyStopwords(cand)
+			if len([]rune(normCand)) >= 2 && strings.Contains(normText, normCand) {
 				if n := len([]rune(normCand)); n > bestLen {
 					bestLen = n
 					bestMatch = cand
+				}
+			} else if len([]rune(cleanCand)) >= 2 && strings.Contains(cleanText, cleanCand) {
+				if n := len([]rune(cleanCand)); n > bestLen {
+					bestLen = n
+					bestMatch = cleanCand
 				}
 			}
 		}

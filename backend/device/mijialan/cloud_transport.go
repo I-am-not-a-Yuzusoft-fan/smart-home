@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -212,24 +213,28 @@ func (t *CloudTransport) Send(ctx context.Context, command Command) (State, erro
 			val = "on"
 		}
 		if _, err := t.client.CallDeviceRPC(ctx, sess, t.deviceID, "set_power", []any{val, "smooth", 500}); err != nil {
+			log.Printf("mijia-cloud: set_power device=%s 失败: %v", t.deviceID, err)
 			return State{}, normalizeMiIOError(err)
 		}
 	}
 	if command.Brightness != nil {
 		level := clamp(*command.Brightness, 1, 100)
 		if _, err := t.client.CallDeviceRPC(ctx, sess, t.deviceID, "set_bright", []any{level, "smooth", 500}); err != nil {
+			log.Printf("mijia-cloud: set_bright device=%s 失败: %v", t.deviceID, err)
 			return State{}, normalizeMiIOError(err)
 		}
 	}
 	if command.ColorTemp != nil {
 		kelvin := clamp(*command.ColorTemp, 2700, 6500)
 		if _, err := t.client.CallDeviceRPC(ctx, sess, t.deviceID, "set_ct_abx", []any{kelvin, "smooth", 500}); err != nil {
+			log.Printf("mijia-cloud: set_ct_abx device=%s 失败: %v", t.deviceID, err)
 			return State{}, normalizeMiIOError(err)
 		}
 	}
 
 	state, err := t.readState(ctx, sess, t.deviceID)
 	if err != nil {
+		log.Printf("mijia-cloud: get_prop device=%s 失败: %v", t.deviceID, err)
 		return State{}, normalizeMiIOError(err)
 	}
 	return state, nil
