@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -614,7 +615,15 @@ func (s *Server) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 
 	for i, act := range req.Actions {
 		var expected *time.Time
+		var check func(context.Context) error
 		if reviewed != nil {
+			check = func(ctx context.Context) error {
+				_, fresh, err := s.previewState(ctx, acct, []butlerExecuteAction{act}, conversationID)
+				if err != nil || len(fresh) != 1 || !reflect.DeepEqual(fresh[0], reviewed[i]) {
+					return &control.CommandError{Code: "CONFLICT", Message: "确认后的设备或权限已变化，请重新核对"}
+				}
+				return nil
+			}
 			expected = &reviewed[i].UpdatedAt
 		}
 		itemUUID, err := uuid.Parse(act.ItemID)
@@ -629,7 +638,7 @@ func (s *Server) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 		}
 		res, err := s.commands.Handle(r.Context(), control.Command{
 			RequestID: uuid.New(),
-			Source:    "automation", ExpectedUpdatedAt: expected,
+			Source:    "automation", ExpectedUpdatedAt: expected, BeforeDispatch: check,
 			ItemID:        itemUUID,
 			CapabilityKey: act.CapabilityKey,
 			Value:         act.Value,

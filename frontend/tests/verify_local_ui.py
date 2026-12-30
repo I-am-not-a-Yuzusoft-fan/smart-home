@@ -39,12 +39,16 @@ def check(browser, origin, detailed):
                                   locale='zh-CN', timezone_id='Asia/Tokyo', service_workers='block')
     blocked = []
     fail_identity = False
+    switch_build = False
 
     def route(request):
         obj = request.request
         url = urlsplit(obj.url)
         if url.netloc != urlsplit(origin).netloc:
             request.abort()
+        elif switch_build and url.path == '/api/public/config':
+            request.fulfill(status=200, json={'demo': True, 'channel': 'latest', 'buildId': 'ui-test-switched',
+                                              'version': 'ui-test-new', 'registrationCodeRequired': False})
         elif fail_identity and url.path == '/api/auth/me':
             request.fulfill(status=503, json={'error': {'code': 'UNAVAILABLE', 'message': '模拟不可用'}})
         elif obj.method in ('GET', 'HEAD') or url.path in ('/api/auth/login', '/api/auth/logout'):
@@ -98,6 +102,14 @@ def check(browser, origin, detailed):
             first.get_by_role('button', name=re.compile('客厅 客厅主灯 .*查看详情')).click()
             first.get_by_text('使用保护与最近活动', exact=True).wait_for()
             assert first.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            switch_build = True
+            first.evaluate("window.dispatchEvent(new Event('online'))")
+            first.get_by_text('服务版本已切换', exact=True).wait_for()
+            assert not first.get_by_role('switch').count()
+            assert not first.get_by_text('默认示例家庭', exact=True).count()
+            switch_build = False
+            first.get_by_role('button', name='重新载入并核对').click()
+            first.get_by_text('实时同步', exact=True).first.wait_for()
         peer = context.new_page()
         peer.goto(origin, wait_until='commit')
         peer.get_by_text('实时同步', exact=True).first.wait_for()
