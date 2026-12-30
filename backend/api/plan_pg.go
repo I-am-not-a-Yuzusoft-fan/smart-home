@@ -781,7 +781,7 @@ func (p *PGPlan) SaveUnderlay(ctx context.Context, in UnderlayUpload) error {
 		INSERT INTO plan_underlay (
 			id, household_id, content_type, width_px, height_px, bytes, sha256,
 			cm_per_px, offset_x_cm, offset_y_cm, rotation_deg, opacity, visible, updated_at
-		) VALUES (true, $1, $2, $3, $4, $5, $6, $7, $8, $9, 0, 0.5, true, now())
+		) VALUES (true, $1, $2, $3, $4, $5, $6, $7, $8, $9, 0, 0.45, true, now())
 		ON CONFLICT (household_id) DO UPDATE SET
 			content_type = EXCLUDED.content_type,
 			width_px     = EXCLUDED.width_px,
@@ -792,7 +792,7 @@ func (p *PGPlan) SaveUnderlay(ctx context.Context, in UnderlayUpload) error {
 			offset_x_cm  = EXCLUDED.offset_x_cm,
 			offset_y_cm  = EXCLUDED.offset_y_cm,
 			rotation_deg = 0,
-			opacity      = 0.5,
+			opacity      = 0.45,
 			visible      = true,
 			updated_at   = now()
 	`, hh, in.ContentType, int32(in.WidthPx), int32(in.HeightPx), in.Bytes, in.Sha256, in.CmPerPx, in.OffsetXCm, in.OffsetYCm)
