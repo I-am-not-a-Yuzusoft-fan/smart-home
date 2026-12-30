@@ -96,6 +96,8 @@ class Lab:
     def __init__(self):
         self.group = "micro-" + secrets.token_hex(6)
         self.password = secrets.token_hex(24)
+        self.runtime_password = secrets.token_hex(24)
+        self.prepared = set()
         self.session = secrets.token_hex(32)
         self.code = secrets.token_hex(16)
         self.ids = []
@@ -147,17 +149,51 @@ class Lab:
                 time.sleep(.4)
         raise RuntimeError("PostgreSQL unavailable")
 
-    def start(self, channel, group=None, failure_rate="0", wait=True, database="micro", image=None):
+    def admin_script(self, file, **names):
+        options = []
+        for key, value in names.items():
+            options.extend(["-v", key + "=" + value])
+        return docker("exec", "-i", self.db, "psql", "-U", "postgres", "-XAtq",
+                      "-v", "ON_ERROR_STOP=1", "-d", "micro", *options,
+                      data=Path(__file__).with_name(file).read_bytes())
+
+    def prepare(self, channel, image=None, concurrent=False):
+        """Initialize with the owner, then serve with a non-owner login."""
+        if channel in self.prepared:
+            return
+        if not self.prepared:
+            self.sql(f"CREATE ROLE local_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT PASSWORD '{self.runtime_password}'")
+        def migrate(_):
+            job = self.start(channel, wait=False, image=image, migration=True)
+            require(docker("wait", job, timeout=90) == "0", "Migration job failed")
+        if concurrent:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+                list(executor.map(migrate, range(2)))
+        else:
+            migrate(0)
+        self.admin_script("grant_runtime.sql", runtime_role="local_app")
+        require(self.sql("""SELECT NOT has_column_privilege('local_app','deployment_guard','active_channel','update')
+              AND NOT has_column_privilege('local_app','deployment_guard','group_id','update')
+              AND NOT has_schema_privilege('local_app','public','create')
+              AND NOT has_table_privilege('local_app','schema_migrations','update')""") == "t",
+                "Application must not be able to switch channels or issue DDL")
+        self.prepared.add(channel)
+
+    def start(self, channel, group=None, failure_rate="0", wait=True, database="micro", image=None, migration=False):
         require(channel in ("stable", "latest"), "Unexpected channel")
         tag = image or "smart-home-local:" + channel
         require(re.fullmatch("smart-home-local:[a-z0-9.-]+", tag), "Use a locally built lab image")
         # Fail before docker run if a tag is absent. Never fetch a project image.
         docker("image", "inspect", "--format", "{{.Id}}", tag)
+        if not migration and channel not in self.prepared:
+            self.prepare(channel, image)
+        login = "postgres:" + self.password if migration else "local_app:" + self.runtime_password
         env = {
-          "DATABASE_URL": f"postgres://postgres:{self.password}@pg:5432/{database}?sslmode=disable",
+          "DATABASE_URL": f"postgres://{login}@pg:5432/{database}?sslmode=disable",
           "SESSION_SECRET": self.session, "MICRO_GROUP": group or self.group,
           "HOUSEHOLD_REGISTRATION_CODE": self.code, "RELEASE_CHANNEL": channel,
-          "DEMO_MODE": "false", "AUTO_MIGRATE": "true", "AUTO_SEED": "false",
+          "DEMO_MODE": "false", "AUTO_MIGRATE": str(migration).lower(), "AUTO_SEED": "false",
+          "MIGRATE_ONLY": str(migration).lower(),
           "MIJIA_TRANSPORT": "test", "SIMULATOR_DELAY": "15ms",
           "SIMULATOR_FAILURE_RATE": failure_rate, "DB_MAX_CONNS": "10",
           "AGENT_ENABLED": str(channel == "latest").lower(),
@@ -186,6 +222,7 @@ class Lab:
         return instance
 
     def pair(self, channel, **options):
+        self.prepare(channel, options.get("image"), concurrent=True)
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             pair = list(pool.map(lambda _: self.start(channel, **options), range(2)))
         if channel == "latest":
@@ -197,10 +234,8 @@ class Lab:
 
     def activate(self, target):
         require(target in ("stable", "latest", "paused"), "Invalid activation")
-        require(self.sql(f"""UPDATE deployment_guard SET active_channel='{target}',modified_at=now()
-                            WHERE group_id='{self.group}'
-                              AND ('{target}'='paused' OR active_channel='paused')
-                            RETURNING active_channel""") == target, "Unexpected active group or channel")
+        current = self.sql("SELECT active_channel FROM deployment_guard WHERE singleton")
+        self.admin_script("switch_channel.sql", group_id=self.group, **{"from": current, "to": target})
 
     def sample(self, pair):
         ids = [app.id for app in pair]

@@ -102,6 +102,7 @@ def exercise(report):
         blue, blue_two = lab.pair("stable")
         isolated = other.start("stable")
         report["stableColdStartMs"] = [blue.ready_ms, blue_two.ready_ms]
+        report["runtimeNoDDLOrCutover"] = True
         require(lab.sql("SELECT count(*) FROM app_user") == "0", "Production seeded demo users")
         require(lab.sql("SELECT count(*) FROM item_type") == "24", "Missing templates")
         cfg, _ = expect(blue, 200, "/api/public/config")
@@ -173,7 +174,9 @@ def exercise(report):
         expect(green, 200, "/api/agent/tools", tools, cookie, method="PUT", agent=admin)
         report["latestDBRecoveryMs"] = db_outage(lab, green, lamp, cookie)
         report["latestToStableMs"] = change(lab, green, blue, cookie)
+        writes_before = lab.sql("SELECT count(*) FROM command_log")
         expect(blue_two, 409, "/api/butler/execute", pending, cookie)
+        require(lab.sql("SELECT count(*) FROM command_log") == writes_before, "Invalid approval dispatched")
         expect(blue_two, 401, "/api/items", cookie=homes[1][1])
         expect(green, 503, "/api/agent", cookie=cookie)
         expect(blue, 404, "/api/agent", cookie=cookie)
@@ -184,6 +187,7 @@ def exercise(report):
         command(blue_two, lamp, cookie, 60)
         start = time.monotonic()
         docker("restart", "-t", "5", blue.id)
+        blue.port = int(docker("port", blue.id, "8080/tcp").split(":")[1])
         blue.wait(True)
         expect(blue, 200, "/api/items", cookie=cookie)
         report["processRestartMs"] = millis(start)

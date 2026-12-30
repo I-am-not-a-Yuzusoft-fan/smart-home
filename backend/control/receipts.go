@@ -80,7 +80,7 @@ func (h *Handler) reserve(ctx context.Context, c Command, d commandItem, target 
 	if c.RunID != uuid.Nil {
 		runID = pgUUID(c.RunID)
 	}
-	duration := (h.timeout + finishTimeout + time.Second).Milliseconds()
+	duration := (gateTimeout + h.timeout + finishTimeout + time.Second).Milliseconds()
 	err = tx.QueryRow(ctx, `INSERT INTO command_log
    (request_id,household_id,item_id,capability_key,target,status,source,created_by,error,error_code,receipt_deadline,run_id)
  VALUES($1,$2,$3,$4,$5,'timeout',$6,$7,$8,'DEVICE_TIMEOUT',now()+$9*interval '1 millisecond',$10)
@@ -187,6 +187,18 @@ func (h *Handler) finish(ctx context.Context, c Command, t dispatchTicket, o dis
 	}
 	defer tx.Rollback(ctx)
 	hh := store.HouseholdFrom(ctx)
+	// A pre-dispatch rejection has no device result to apply. Close its own
+	// receipt even if the target moved or a new owner took an expired lease.
+	if o.status == "rejected" && o.failure != nil {
+		if _, err = tx.Exec(ctx, `UPDATE control_device d SET lease_owner=NULL,lease_until=NULL
+ FROM item i WHERE i.id=$1 AND i.household_id=$2 AND d.item_id=i.id AND d.lease_owner=$3`, c.ItemID, hh, t.owner); err != nil {
+			return err
+		}
+		if err = closeReceipt(ctx, tx, c, o, nil); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
 	// An expired owner cannot overwrite a newer poll or a replacement binding.
 	tag, err := tx.Exec(ctx, `UPDATE control_device d SET lease_owner=NULL,lease_until=NULL
  FROM item i WHERE i.id=$1 AND i.household_id=$2 AND i.updated_at=$3

@@ -76,6 +76,21 @@ func main() {
 		}
 	}
 
+	// A one-shot migration job may use a DDL role. The serving process
+	// needs no schema management or rollout permission.
+	if os.Getenv("MIGRATE_ONLY") == "true" {
+		if !cfg.autoMigrate || cfg.deployment.Group == "" {
+			log.Error("迁移作业必须配置 AUTO_MIGRATE=true 与 MICRO_GROUP")
+			os.Exit(1)
+		}
+		if _, e := pool.Exec(ctx, `INSERT INTO deployment_guard(singleton,group_id,active_channel) VALUES(true,$1,'stable') ON CONFLICT DO NOTHING`, cfg.deployment.Group); e != nil || checkDatabaseGroup(ctx, pool, cfg.deployment) != nil {
+			log.Error("初始化分组失败")
+			os.Exit(1)
+		}
+		log.Info("迁移完成，未启动控制或监听服务")
+		return
+	}
+
 	// 加密持久化运行期配置（个人外部 LLM API 配置、米家台灯 token 与云会话）：
 	// 蓝绿版本共享密钥与代次，清理任务只在活动渠道执行。
 	runtimeSecrets := itemstore.NewRuntimeConfigStore(pool, cfg.sessionSecret, cfg.deployEpoch, cfg.configTTL)

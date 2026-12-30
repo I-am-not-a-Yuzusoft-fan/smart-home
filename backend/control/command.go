@@ -242,6 +242,7 @@ type capabilitySpec struct {
 
 type commandItem struct {
 	typeKey, driver string
+	stamp           string
 	roomHash        pgtype.Text
 	attrs           json.RawMessage
 	updatedAt       time.Time
@@ -257,9 +258,9 @@ func (h *Handler) lookupDevice(ctx context.Context, actor, item uuid.UUID, key s
 	var member bool
 	err := h.pool.QueryRow(ctx, `
  SELECT i.type_key,coalesce(t.driver,''),t.kind,i.room_hash,i.attrs,i.updated_at,t.capabilities,
-        EXISTS(SELECT 1 FROM app_user a WHERE a.id=$3 AND a.household_id=i.household_id)
+        EXISTS(SELECT 1 FROM app_user a WHERE a.id=$3 AND a.household_id=i.household_id),`+targetDigest+`
  FROM item i JOIN item_type t ON t.key=i.type_key
- WHERE i.id=$1 AND i.household_id=$2`, item, itemstore.HouseholdFrom(ctx), actor).Scan(&d.typeKey, &d.driver, &kind, &d.roomHash, &d.attrs, &d.updatedAt, &raw, &member)
+ WHERE i.id=$1 AND i.household_id=$2`, item, itemstore.HouseholdFrom(ctx), actor).Scan(&d.typeKey, &d.driver, &kind, &d.roomHash, &d.attrs, &d.updatedAt, &raw, &member, &d.stamp)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return d, &CommandError{"NOT_FOUND", "物品不存在"}
 	}
@@ -319,21 +320,20 @@ func (h *Handler) Handle(ctx context.Context, c Command) (CommandResult, error) 
 		return CommandResult{}, err
 	}
 	var outcome dispatchOutcome
-	execCtx, cancelExec := context.WithTimeout(ctx, h.timeout)
-	defer cancelExec()
-	if c.BeforeDispatch != nil && c.BeforeDispatch(execCtx) != nil {
-		outcome = dispatchOutcome{status: "rejected", failure: ErrForbidden, completedAt: time.Now()}
-	} else if execCtx.Err() != nil {
+	if blocked := h.checkDispatch(ctx, c, d, ticket); blocked != nil {
+		outcome = dispatchOutcome{status: "rejected", failure: blocked, completedAt: time.Now()}
+	} else if ctx.Err() != nil {
 		outcome = dispatchOutcome{status: "rejected", failure: &CommandError{"CONFLICT", "请求已取消，未下发"}, completedAt: time.Now()}
 	} else {
+		execCtx, cancelExec := context.WithTimeout(ctx, h.timeout)
 		value, dispatchErr := h.adapter.Dispatch(execCtx, device.Command{
 			RequestID: c.RequestID, ItemID: c.ItemID, CapabilityKey: c.CapabilityKey,
 			Value: c.Value, Source: c.Source, Driver: d.driver,
 			Binding: scopedBinding(bindingOf(d.attrs), itemstore.HouseholdFrom(ctx)),
 		})
+		cancelExec()
 		outcome = classifyDispatch(c, value, dispatchErr)
 	}
-	cancelExec()
 	// Persist the actual device result even if the browser closed or the
 	// scenario was cancelled while the adapter waited for its response.
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishTimeout)
