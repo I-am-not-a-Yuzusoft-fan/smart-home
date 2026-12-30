@@ -3,9 +3,24 @@ import { Button } from '../../components/ui/button.tsx'
 import { sampleAsFile, syntheticCalibrations, UNDERLAY_SAMPLES, type UnderlaySample } from '../plan/samples.ts'
 import type { Actions } from './AgentPanel.tsx'
 import type { Workspace } from './AgentProvider.tsx'
-import { field, errorText, type PlanPreview } from './client.ts'
+import {
+  field,
+  errorText,
+  type AgentItemDraft,
+  type AgentRoomDraft,
+  type AgentRoomKind,
+  type PlanPreview,
+} from './client.ts'
 import { maskBounds, maskedRaster, MAX_MASKS, readRaster, type Mask, type Point } from './raster.ts'
-import { checkDraft, components, reviewMarks, type DraftWall, type Raster, type Trace } from './trace.ts'
+import {
+  checkDraft,
+  components,
+  detectFurnitureBlobs,
+  reviewMarks,
+  type DraftWall,
+  type Raster,
+  type Trace,
+} from './trace.ts'
 import TraceCanvas from './TraceCanvas.tsx'
 import WallEditor from './WallEditor.tsx'
 
@@ -17,6 +32,15 @@ const hintText = {
   weakOpening: '门窗只识别到单线，请核对类型与宽度',
   loose: '端点未连接，请补齐或移除',
 }
+const roomKinds: { value: AgentRoomKind; label: string }[] = [
+  { value: 'living', label: '客厅' },
+  { value: 'bedroom', label: '卧室' },
+  { value: 'study', label: '书房' },
+  { value: 'kitchen', label: '厨房' },
+  { value: 'bathroom', label: '卫生间' },
+  { value: 'balcony', label: '阳台' },
+  { value: 'hallway', label: '走廊' },
+]
 const distance = (points: Point[]) => points.length === 2 ?
   Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y) : 0
 
@@ -34,18 +58,40 @@ export default function AgentTrace({ client, data, version, canDraw, onApplied, 
   const [draft, setDraft] = useState<Trace>()
   const [selected, select] = useState(0)
   const [review, setReview] = useState<PlanPreview>()
+  const [roomDrafts, setRoomDrafts] = useState<AgentRoomDraft[]>([])
+  const [itemDrafts, setItemDrafts] = useState<AgentItemDraft[]>([])
+  const [includeRooms, setIncludeRooms] = useState(false)
+  const [includeItems, setIncludeItems] = useState(false)
+  const [appliedPayload, setAppliedPayload] = useState<{ rooms?: AgentRoomDraft[]; items?: AgentItemDraft[] }>({})
+  const [renovationDirty, setRenovationDirty] = useState(false)
+  const importFileRef = useRef<HTMLInputElement>(null)
   const epoch = useRef(0)
   const worker = useRef<Worker | null>(null)
   const source = useRef<Trace | undefined>(undefined)
   const px = distance(points)
   const scale = Number(lengthCm) / px
   useEffect(() => () => { epoch.current++; worker.current?.terminate() }, [])
-  useEffect(() => { setReview(undefined) }, [version, canDraw])
+  useEffect(() => { setReview(undefined); setRenovationDirty(false) }, [version, canDraw])
+
+  const detectedFurniture = useMemo(() => {
+    if (!raster || !draft?.walls.length || !Number.isFinite(scale) || scale <= 0) return []
+    return detectFurnitureBlobs(raster, draft.walls, scale, cutoff)
+  }, [raster, draft, scale, cutoff])
+
+  function resetRenovation() {
+    setReview(undefined)
+    setRoomDrafts([])
+    setItemDrafts([])
+    setIncludeRooms(false)
+    setIncludeItems(false)
+    setAppliedPayload({})
+    setRenovationDirty(false)
+  }
 
   function trace(input: Raster, ratio: number) {
     setWork(true)
     fail('')
-    setReview(undefined)
+    resetRenovation()
     select(0)
     const job = ++epoch.current
     const finish = (result: { trace?: Trace; error?: string }) => {
@@ -72,7 +118,7 @@ export default function AgentTrace({ client, data, version, canDraw, onApplied, 
     source.current = undefined
     setWork(false)
     setDraft(undefined)
-    setReview(undefined)
+    resetRenovation()
     setOriginal(undefined)
     setMasks([])
     setMasking(false)
@@ -114,9 +160,65 @@ export default function AgentTrace({ client, data, version, canDraw, onApplied, 
   }
   function edit(walls: DraftWall[], index = selected) {
     setDraft({ walls, hints: draft?.hints ?? [] })
-    setReview(undefined)
+    resetRenovation()
     select(index)
   }
+
+  async function requestPreview(nextRooms?: AgentRoomDraft[], nextItems?: AgentItemDraft[]) {
+    const payload = {
+      version,
+      walls,
+      ...(nextRooms?.length ? { rooms: nextRooms } : {}),
+      ...(nextItems?.length ? { items: nextItems } : {}),
+    }
+    const res = await client.previewPlan(data.revision, payload)
+    setReview(res)
+    setAppliedPayload({
+      rooms: nextRooms?.length ? nextRooms : undefined,
+      items: nextItems?.length ? nextItems : undefined,
+    })
+    setRenovationDirty(false)
+    if (!nextRooms?.length && res.inferredRooms?.length) {
+      setRoomDrafts(res.inferredRooms.map(r => ({ hash: r.hash, name: r.name, kind: r.kind })))
+    }
+  }
+
+  async function handleImportJsonItems(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    try {
+      const raw = JSON.parse(await file.text()) as { items?: unknown[] } | unknown[]
+      const arr = Array.isArray(raw) ? raw : Array.isArray(raw?.items) ? raw.items : null
+      if (!arr) {
+        fail('JSON 清单格式不合法（需为物品数组或含 items 的导出文件）。')
+        return
+      }
+      const parsed: AgentItemDraft[] = []
+      for (const entry of arr) {
+        if (!entry || typeof entry !== 'object') continue
+        const rec = entry as Record<string, unknown>
+        const name = typeof rec.name === 'string' ? rec.name.trim() : ''
+        const typeKey = typeof rec.typeKey === 'string' ? rec.typeKey.trim() : ''
+        const x = Number(rec.x ?? 0)
+        const y = Number(rec.y ?? 0)
+        const rotation = Number(rec.rotation ?? 0)
+        if (!name || !typeKey || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(rotation)) continue
+        parsed.push({ name, typeKey, x, y, rotation })
+      }
+      if (!parsed.length) {
+        fail('未在文件中解析到有效物品记录。')
+        return
+      }
+      fail('')
+      setItemDrafts(parsed)
+      setIncludeItems(true)
+      setRenovationDirty(true)
+    } catch {
+      fail('读取物品 JSON 清单失败，请核对文件格式。')
+    }
+  }
+
   const walls = draft?.walls ?? []
   const groups = components(walls)
   const issue = draft && checkDraft(walls)
@@ -194,9 +296,9 @@ export default function AgentTrace({ client, data, version, canDraw, onApplied, 
           <Button size="xs" onClick={() => {
             source.current = undefined
             setDraft(undefined)
-            setReview(undefined)
+            resetRenovation()
           }}>重新定标或遮盖</Button>
-          <Button size="xs" onClick={() => { setDraft(source.current); select(0); setReview(undefined) }}>恢复识图结果</Button>
+          <Button size="xs" onClick={() => { setDraft(source.current); select(0); resetRenovation() }}>恢复识图结果</Button>
           {groups.length > 1 && groups.map((g, i) => <Button key={i} size="xs" onClick={() =>
             edit(g, 0)}>仅保留第 {i + 1} 组（{g.length} 面）</Button>)}
         </div>
@@ -204,26 +306,123 @@ export default function AgentTrace({ client, data, version, canDraw, onApplied, 
         {issue && <p role="alert" className="text-xs text-status-danger">{issue}</p>}
         {canDraw && !issue && !review && <p className="text-xs text-text-secondary">只向本组服务器发送墙线坐标、厚度、门窗几何和户型版本，校验不会写入户型。</p>}
         {canDraw && !issue && (!review ? <Button variant="default" disabled={busy}
-          onClick={() => run(async () => setReview(await client.previewPlan(data.revision, { version, walls })))}>
-          发送几何数据校验</Button> : <div className="space-y-2 rounded-md bg-bg-app p-3">
+          onClick={() => run(async () => requestPreview())}>
+          发送几何数据校验</Button> : <div className="space-y-2.5 rounded-md bg-bg-app p-3">
           <p className="font-medium">空户型版本 {version} · 预计新增 {review.rooms} 个房间，约 {review.area} ㎡</p>
-          <p>新增 {review.segments} 段墙体、{review.doors} 扇门、{review.windows} 扇窗。墙体按交点切分。</p>
+          <p className="text-xs">新增 {review.segments} 段墙体、{review.doors} 扇门、{review.windows} 扇窗。墙体按交点切分。</p>
+
+          {/* 智能房间用途推断与命名 */}
+          {roomDrafts.length > 0 && <div className="space-y-1.5 rounded-md border border-border-default bg-bg-surface p-2 text-xs">
+            <label className="flex items-center gap-2 font-medium">
+              <input type="checkbox" checked={includeRooms}
+                onChange={e => { setIncludeRooms(e.target.checked); setRenovationDirty(true) }} />
+              自动命名 {roomDrafts.length} 个房间（可编辑名称与用途）
+            </label>
+            {includeRooms && <div className="max-h-36 space-y-1.5 overflow-y-auto pt-1">
+              {roomDrafts.map((rm, idx) => {
+                const info = review.inferredRooms?.find(x => x.hash === rm.hash)
+                return <div key={rm.hash} className="grid grid-cols-[1fr_5.5rem_auto] items-center gap-1">
+                  <input type="text" maxLength={24} value={rm.name} aria-label={'房间名称 ' + (idx + 1)}
+                    className={field + ' py-1 text-xs'}
+                    onChange={e => {
+                      const val = e.target.value
+                      setRoomDrafts(old => old.map((x, j) => j === idx ? { ...x, name: val } : x))
+                      setRenovationDirty(true)
+                    }} />
+                  <select value={rm.kind} aria-label={'房间用途 ' + (idx + 1)} className={field + ' py-1 text-xs'}
+                    onChange={e => {
+                      const kind = e.target.value as AgentRoomKind
+                      setRoomDrafts(old => old.map((x, j) => j === idx ? { ...x, kind } : x))
+                      setRenovationDirty(true)
+                    }}>
+                    {roomKinds.map(k => <option key={k.value} value={k.value}>{k.label}</option>)}
+                  </select>
+                  <span className="text-[11px] text-text-muted">{info ? `${info.areaM2}㎡` : ''}</span>
+                </div>
+              })}
+            </div>}
+          </div>}
+
+          {/* 智能家具识别、布局与挂墙关联 */}
+          <div className="space-y-1.5 rounded-md border border-border-default bg-bg-surface p-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-1">
+              <label className="flex items-center gap-2 font-medium">
+                <input type="checkbox" checked={includeItems}
+                  onChange={e => {
+                    const checked = e.target.checked
+                    setIncludeItems(checked)
+                    if (checked && !itemDrafts.length && review.suggestedItems?.length) {
+                      setItemDrafts(review.suggestedItems.map(({ name, typeKey, roomHash, x, y, rotation }) =>
+                        ({ name, typeKey, roomHash, x, y, rotation })))
+                    }
+                    setRenovationDirty(true)
+                  }} />
+                同步智能摆放家具与设备（{itemDrafts.length} 件）
+              </label>
+              <div className="flex flex-wrap gap-1">
+                {!!review.suggestedItems?.length && <Button size="xs" variant="ghost" onClick={() => {
+                  setItemDrafts(review.suggestedItems!.map(({ name, typeKey, roomHash, x, y, rotation }) =>
+                    ({ name, typeKey, roomHash, x, y, rotation })))
+                  setIncludeRooms(true)
+                  setIncludeItems(true)
+                  setRenovationDirty(true)
+                }}>智能推荐 ({review.suggestedItems.length})</Button>}
+                {detectedFurniture.length > 0 && <Button size="xs" variant="ghost" onClick={() => {
+                  setItemDrafts(detectedFurniture.map(({ name, typeKey, x, y, rotation }) =>
+                    ({ name, typeKey, x, y, rotation })))
+                  setIncludeItems(true)
+                  setRenovationDirty(true)
+                }}>图纸识别 ({detectedFurniture.length})</Button>}
+                <input ref={importFileRef} type="file" accept=".json,application/json" className="hidden"
+                  onChange={e => void handleImportJsonItems(e)} />
+                <Button size="xs" variant="ghost" onClick={() => importFileRef.current?.click()}>导入 JSON</Button>
+              </div>
+            </div>
+            {includeItems && itemDrafts.length > 0 && <div className="max-h-32 space-y-1 overflow-y-auto pt-1">
+              {itemDrafts.map((it, idx) => <div key={idx} className="flex items-center justify-between gap-2 rounded bg-bg-app px-2 py-1 text-[11px]">
+                <span className="truncate">{it.name}（{it.typeKey}）· ({it.x}, {it.y})</span>
+                <button type="button" className="shrink-0 text-status-danger hover:underline"
+                  onClick={() => { setItemDrafts(old => old.filter((_, j) => j !== idx)); setRenovationDirty(true) }}>移除</button>
+              </div>)}
+            </div>}
+          </div>
+
+          {!renovationDirty && ((review.roomNameCount ?? 0) > 0 || (review.itemCount ?? 0) > 0) && (
+            <p className="text-xs text-accent">
+              已校验方案：命名 {review.roomNameCount ?? 0} 个房间 · 摆放 {review.itemCount ?? 0} 件物品（自动归属房间 {review.roomAssignedCount ?? 0}，自动挂墙 {review.wallMountedCount ?? 0}）。
+            </p>
+          )}
+          {!!review.conflicts?.length && <div className="rounded bg-accent-soft p-2 text-[11px] text-status-danger">
+            <p className="font-medium">碰撞与挂墙提醒（{review.conflicts.length}）：</p>
+            <ul className="list-disc pl-4">
+              {review.conflicts.map((c, i) => <li key={i}>{c}</li>)}
+            </ul>
+          </div>}
+
           <p className="text-xs leading-relaxed">修改已有对象 0，删除 0，受影响的家具、绑定和授权均为 0。不会下发设备指令。本户有户型查看权限的成员可以看到结果。</p>
           {marks.length > 0 && <p className="text-xs font-medium">仍有 {marks.length} 处识别线索，请在确认前对照图纸。</p>}
           <p className="text-xs text-text-muted">60 秒内有效。应用后可在同一编辑页面按 Ctrl+Z 整体撤销，刷新后可能无法撤销。</p>
-          <Button variant="default" disabled={busy} onClick={() => {
-            setReview(undefined)
-            run(async () => {
-              await client.applyPlan(data.revision, { version, walls }, review.token)
-              await onApplied()
-            }, true)
-          }}>确认绘制到空户型</Button>
-          <Button variant="ghost" onClick={() => run(async () => {
-            setReview(undefined)
-            await client.cancel(data.revision, review.token)
-          })}>取消</Button>
+          <div className="flex flex-wrap gap-2">
+            {renovationDirty ? <Button variant="default" disabled={busy} onClick={() => run(async () =>
+              requestPreview(includeRooms ? roomDrafts : undefined, includeItems ? itemDrafts : undefined))}>
+              更新装修方案并校验</Button> : <Button variant="default" disabled={busy} onClick={() => {
+              const token = review.token
+              const payload = { version, walls, ...appliedPayload }
+              setReview(undefined)
+              run(async () => {
+                await client.applyPlan(data.revision, payload, token)
+                await onApplied()
+              }, true)
+            }}>{(appliedPayload.rooms?.length || appliedPayload.items?.length) ? '确认一键应用到空户型' : '确认绘制到空户型'}</Button>}
+            <Button variant="ghost" onClick={() => run(async () => {
+              const token = review.token
+              resetRenovation()
+              await client.cancel(data.revision, token)
+            })}>取消</Button>
+          </div>
         </div>)}
       </div>}
     </div>}
   </fieldset>
 }
+

@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/api/gen"
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/control"
 	itemstore "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -46,11 +48,19 @@ type importRowError struct {
 	Message string `json:"message"`
 }
 
+type importRowWarning struct {
+	Row     int    `json:"row"`
+	Message string `json:"message"`
+}
+
 type importReport struct {
-	Created int              `json:"created"`
-	Updated int              `json:"updated"`
-	Skipped int              `json:"skipped"`
-	Errors  []importRowError `json:"errors"`
+	Created           int                `json:"created"`
+	Updated           int                `json:"updated"`
+	Skipped           int                `json:"skipped"`
+	AutoAssignedRooms int                `json:"autoAssignedRooms"`
+	WallMounted       int                `json:"wallMounted"`
+	Warnings          []importRowWarning `json:"warnings,omitempty"`
+	Errors            []importRowError   `json:"errors"`
 }
 
 // ExportItems 批量导出物品（JSON 或带 UTF-8 BOM 的 CSV），仅管理员可用。
@@ -185,6 +195,7 @@ func (s *Server) ImportItems(w http.ResponseWriter, r *http.Request) {
 	}
 
 	roomHashByName := make(map[string]string)
+	roomNameByHash := make(map[string]string)
 	knownRooms := make(map[string]bool)
 	roomNames, err := s.plan.LoadRoomNames(r.Context())
 	if err != nil {
@@ -195,12 +206,32 @@ func (s *Server) ImportItems(w http.ResponseWriter, r *http.Request) {
 		knownRooms[rm.Hash] = true
 		name := strings.TrimSpace(rm.Name)
 		if name != "" {
+			roomNameByHash[rm.Hash] = name
 			if _, exists := roomHashByName[name]; exists {
 				roomHashByName[name] = ""
 			} else {
 				roomHashByName[name] = rm.Hash
 			}
 		}
+	}
+
+	// 在启动批量事务前一次性加载户型墙体、门窗与推导房间，遵守单连接约束。
+	corners, walls, err := s.plan.LoadPlan(r.Context())
+	if err != nil {
+		writeError(w, 500, gen.INTERNAL, "无法读取本家庭户型，未导入")
+		return
+	}
+	openings, err := s.plan.LoadOpenings(r.Context())
+	if err != nil {
+		writeError(w, 500, gen.INTERNAL, "无法读取本家庭门窗，未导入")
+		return
+	}
+	derived, _ := derivePlan(corners, walls)
+	derivedRings := derived.Rings
+	ringByHash := make(map[string]*control.Ring, len(derivedRings))
+	for i := range derivedRings {
+		knownRooms[derivedRings[i].Hash] = true
+		ringByHash[derivedRings[i].Hash] = &derivedRings[i]
 	}
 
 	// Resolve every lookup before starting the batch. From this point the
@@ -214,6 +245,16 @@ func (s *Server) ImportItems(w http.ResponseWriter, r *http.Request) {
 	for _, typ := range types {
 		typeCache[typ.Key] = typ
 	}
+	placedBoxes := make(map[uuid.UUID]placedBox, len(existingItems))
+	for _, it := range existingItems {
+		if typ, ok := typeCache[it.TypeKey]; ok {
+			placedBoxes[it.ID] = placedBox{
+				Name: it.Name, Mount: typ.Mount,
+				X: it.X, Y: it.Y, Width: typ.DefaultWidth, Depth: typ.DefaultDepth, RotDeg: it.Rotation,
+			}
+		}
+	}
+
 	ctx := r.Context()
 	var batch pgx.Tx
 	if items, ok := s.items.(*itemstore.Items); ok {
@@ -271,7 +312,9 @@ func (s *Server) ImportItems(w http.ResponseWriter, r *http.Request) {
 			report.Errors = append(report.Errors, importRowError{Row: rowNum, Message: "存在多个同名物品或类型不符，请核实名称与类型后再覆盖"})
 			continue
 		}
+
 		var roomHash *string
+		autoAssigned := false
 		if h := strings.TrimSpace(rec.RoomHash); h != "" {
 			if !knownRooms[h] {
 				report.Errors = append(report.Errors, importRowError{Row: rowNum, Message: "本家庭没有该房间，请核实户型后再导入"})
@@ -280,11 +323,81 @@ func (s *Server) ImportItems(w http.ResponseWriter, r *http.Request) {
 			roomHash = &h
 		} else if rn := strings.TrimSpace(rec.RoomName); rn != "" {
 			h := roomHashByName[rn]
-			if h == "" {
+			if h != "" {
+				roomHash = &h
+			} else if len(derivedRings) > 0 {
+				if inferred, ok := control.PickRoomForPoint(rec.X, rec.Y, derivedRings, roomNameByHash, name, 12); ok {
+					roomHash = &inferred
+					autoAssigned = true
+					report.Warnings = append(report.Warnings, importRowWarning{
+						Row:     rowNum,
+						Message: fmt.Sprintf("未找到名为「%s」的房间，已按坐标自动归属到所在房间", rn),
+					})
+				} else {
+					report.Errors = append(report.Errors, importRowError{Row: rowNum, Message: "房间不存在或存在同名房间，请核实后再导入"})
+					continue
+				}
+			} else {
 				report.Errors = append(report.Errors, importRowError{Row: rowNum, Message: "房间不存在或存在同名房间，请核实后再导入"})
 				continue
 			}
-			roomHash = &h
+		} else if len(derivedRings) > 0 {
+			if inferred, ok := control.PickRoomForPoint(rec.X, rec.Y, derivedRings, roomNameByHash, name, 12); ok {
+				roomHash = &inferred
+				autoAssigned = true
+			}
+		}
+
+		placeX, placeY, placeRot := rec.X, rec.Y, rec.Rotation
+		var wallID *uuid.UUID
+		var wallOffset *float64
+		if typ.Mount == "wall" {
+			var ring *control.Ring
+			if roomHash != nil {
+				ring = ringByHash[*roomHash]
+			}
+			wid, woff, sx, sy, srot, _, snapped := snapWallMountedItem(rec.X, rec.Y, typ, walls, openings, ring)
+			if snapped {
+				wallID = wid
+				wallOffset = woff
+				placeX = sx
+				placeY = sy
+				placeRot = normalizeRotationDeg(srot)
+				report.WallMounted++
+				if roomHash == nil && len(derivedRings) > 0 {
+					if inferred, ok := control.PickRoomForPoint(placeX, placeY, derivedRings, roomNameByHash, name, 12); ok {
+						roomHash = &inferred
+						autoAssigned = true
+					}
+				}
+			} else {
+				report.Warnings = append(report.Warnings, importRowWarning{
+					Row:     rowNum,
+					Message: fmt.Sprintf("「%s」为挂墙设备，附近未找到可吸附直墙，已按原坐标导入", name),
+				})
+			}
+		}
+		if autoAssigned {
+			report.AutoAssignedRooms++
+		}
+
+		candidateBox := placedBox{
+			Name: name, Mount: typ.Mount,
+			X: placeX, Y: placeY, Width: typ.DefaultWidth, Depth: typ.DefaultDepth, RotDeg: placeRot,
+		}
+		if typ.Mount == "floor" {
+			for otherID, otherBox := range placedBoxes {
+				if dup && otherID == existing.ID {
+					continue
+				}
+				if detectFloorOverlap(candidateBox, otherBox) {
+					report.Warnings = append(report.Warnings, importRowWarning{
+						Row:     rowNum,
+						Message: fmt.Sprintf("「%s」与「%s」位置存在重叠，请导入后检查微调", name, otherBox.Name),
+					})
+					break
+				}
+			}
 		}
 
 		if dup {
@@ -293,9 +406,12 @@ func (s *Server) ImportItems(w http.ResponseWriter, r *http.Request) {
 				NameSet:     true,
 				Name:        name,
 				PositionSet: true,
-				X:           rec.X,
-				Y:           rec.Y,
-				Rotation:    rec.Rotation,
+				X:           placeX,
+				Y:           placeY,
+				Rotation:    placeRot,
+				WallSet:     wallID != nil,
+				WallID:      wallID,
+				WallOffset:  wallOffset,
 			}
 			if roomHash != nil {
 				upd.RoomSet = true
@@ -307,6 +423,7 @@ func (s *Server) ImportItems(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			byName[name] = updated
+			placedBoxes[updated.ID] = candidateBox
 			report.Updated++
 			continue
 		}
@@ -316,20 +433,23 @@ func (s *Server) ImportItems(w http.ResponseWriter, r *http.Request) {
 			states = initialStates(typ.Capabilities)
 		}
 		created, err := s.items.CreateItem(ctx, itemstore.ItemCreate{
-			TypeKey:  typeKey,
-			Name:     name,
-			RoomHash: roomHash,
-			X:        rec.X,
-			Y:        rec.Y,
-			Rotation: rec.Rotation,
-			Attrs:    json.RawMessage(`{}`),
-			States:   states,
+			TypeKey:    typeKey,
+			Name:       name,
+			RoomHash:   roomHash,
+			X:          placeX,
+			Y:          placeY,
+			Rotation:   placeRot,
+			Attrs:      json.RawMessage(`{}`),
+			States:     states,
+			WallID:     wallID,
+			WallOffset: wallOffset,
 		})
 		if err != nil {
 			report.Errors = append(report.Errors, importRowError{Row: rowNum, Message: "创建失败，请核对物品和房间"})
 			continue
 		}
 		byName[name] = created
+		placedBoxes[created.ID] = candidateBox
 		report.Created++
 	}
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { tracePlan, checkDraft, components, reviewMarks } from './trace.ts'
+import { tracePlan, checkDraft, components, reviewMarks, detectFurnitureBlobs } from './trace.ts'
 import { dimensions, readRaster, maskedRaster, maskBounds } from './raster.ts'
 
 // Independent centimetre grid with a 100 cm door, 160 cm window and an interior T-junction.
@@ -104,5 +104,24 @@ describe('自动描图', () => {
     expect(draft.walls.flatMap(w => w.openings).map(o => o.kind).sort()).toEqual(['door', 'window'])
     expect(checkDraft(draft.walls)).toBe('')
     expect(draft.walls[0]).toMatchObject({ ax: 40, ay: 40, bx: 680, by: 40, thickness: 20 })
+  })
+  it('本地家具图像识别能排除墙线并按尺寸分类沙发与双人床', () => {
+    const img = raster()
+    const { walls } = tracePlan(img, 1)
+    const fill = (x: number, y: number, w: number, h: number) => {
+      for (let yy = y; yy < y + h; yy++) for (let xx = x; xx < x + w; xx++) {
+        const i = (yy * img.width + xx) * 4
+        img.data[i] = img.data[i + 1] = img.data[i + 2] = 60
+      }
+    }
+    // 左房间绘制沙发轮廓（200 x 80 cm）
+    fill(90, 120, 200, 80)
+    // 右房间绘制双人床轮廓（190 x 170 cm）
+    fill(420, 120, 190, 170)
+
+    const detected = detectFurnitureBlobs(img, walls, 1)
+    const types = detected.map(d => d.typeKey)
+    expect(types).toContain('sofa')
+    expect(types).toContain('bed')
   })
 })

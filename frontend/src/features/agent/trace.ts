@@ -245,3 +245,132 @@ export function checkDraft(walls: DraftWall[]): string {
   if (components(walls).length > 1) return '图中存在多组独立墙体。请先选择其中一组，或修正连接。'
   return ''
 }
+
+export type DetectedFurniture = {
+  name: string
+  typeKey: 'bed' | 'sofa' | 'desk' | 'table' | 'wardrobe'
+  x: number
+  y: number
+  widthCm: number
+  heightCm: number
+  rotation: number
+}
+
+/**
+ * 本地家具图像识别：剔除已识别的墙体与门窗带后，在户型边界内对深色线条聚类，
+ * 根据尺寸与长宽比推断床、沙发、书桌、茶几、衣柜候选位置（纯本地计算，不上传图片）。
+ */
+export function detectFurnitureBlobs(
+  { width, height, data }: Raster,
+  walls: DraftWall[],
+  scale: number,
+  cutoff = 100,
+): DetectedFurniture[] {
+  if (!walls.length || !Number.isFinite(scale) || scale <= 0) return []
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+  for (const w of walls) {
+    if (w.ax < minX) minX = w.ax
+    if (w.ay < minY) minY = w.ay
+    if (w.bx > maxX) maxX = w.bx
+    if (w.by > maxY) maxY = w.by
+  }
+  if (!Number.isFinite(minX) || maxX - minX < 60 || maxY - minY < 60) return []
+
+  const cellCm = 6
+  const cols = Math.min(400, Math.max(1, Math.ceil((maxX - minX) / cellCm)))
+  const rows = Math.min(400, Math.max(1, Math.ceil((maxY - minY) / cellCm)))
+  const grid = new Uint8Array(cols * rows)
+  const darkLimit = Math.min(220, cutoff + 55)
+
+  const nearWall = (cx: number, cy: number): boolean => {
+    for (const w of walls) {
+      const margin = Math.max(14, w.thickness / 2 + 10)
+      if (w.ax === w.bx) {
+        if (Math.abs(cx - w.ax) <= margin && cy >= w.ay - margin && cy <= w.by + margin) return true
+      } else {
+        if (Math.abs(cy - w.ay) <= margin && cx >= w.ax - margin && cx <= w.bx + margin) return true
+      }
+    }
+    return false
+  }
+
+  for (let r = 0; r < rows; r++) {
+    const cy = minY + (r + 0.5) * cellCm
+    const py = Math.round(cy / scale)
+    if (py < 0 || py >= height) continue
+    for (let c = 0; c < cols; c++) {
+      const cx = minX + (c + 0.5) * cellCm
+      const px = Math.round(cx / scale)
+      if (px < 0 || px >= width) continue
+      if (nearWall(cx, cy)) continue
+      const p = (py * width + px) * 4
+      const light = (data[p] * 77 + data[p + 1] * 150 + data[p + 2] * 29) >> 8
+      const g = 255 - (255 - light) * data[p + 3] / 255
+      if (g < darkLimit) grid[r * cols + c] = 1
+    }
+  }
+
+  const visited = new Uint8Array(cols * rows)
+  const out: DetectedFurniture[] = []
+  const counts: Record<string, number> = {}
+  const queue: number[] = []
+
+  for (let idx = 0; idx < grid.length; idx++) {
+    if (!grid[idx] || visited[idx]) continue
+    visited[idx] = 1
+    queue.length = 0
+    queue.push(idx)
+    let head = 0
+    let cMin = cols, cMax = 0, rMin = rows, rMax = 0
+    let cells = 0
+    while (head < queue.length) {
+      const cur = queue[head++]
+      const cr = Math.floor(cur / cols)
+      const cc = cur % cols
+      cells++
+      if (cc < cMin) cMin = cc
+      if (cc > cMax) cMax = cc
+      if (cr < rMin) rMin = cr
+      if (cr > rMax) rMax = cr
+      for (const [dr, dc] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
+        const nr = cr + dr, nc = cc + dc
+        if (nr < 0 || nr >= rows || nc < 0 || nc >= cols) continue
+        const nIdx = nr * cols + nc
+        if (grid[nIdx] && !visited[nIdx]) {
+          visited[nIdx] = 1
+          queue.push(nIdx)
+        }
+      }
+    }
+    const wCm = (cMax - cMin + 1) * cellCm
+    const hCm = (rMax - rMin + 1) * cellCm
+    const longSide = Math.max(wCm, hCm)
+    const shortSide = Math.min(wCm, hCm)
+    if (cells < 5 || longSide < 55 || shortSide < 35 || longSide > 300 || shortSide > 260) continue
+
+    let typeKey: DetectedFurniture['typeKey'] = 'table'
+    let label = '识别茶几'
+    if (longSide >= 165 && shortSide >= 135) {
+      typeKey = 'bed'
+      label = '识别双人床'
+    } else if (longSide >= 155 && shortSide >= 60 && shortSide <= 115) {
+      typeKey = 'sofa'
+      label = '识别沙发'
+    } else if (longSide >= 115 && shortSide >= 45 && shortSide <= 75) {
+      typeKey = 'desk'
+      label = '识别书桌'
+    } else if (longSide >= 110 && shortSide < 55) {
+      typeKey = 'wardrobe'
+      label = '识别衣柜'
+    }
+    counts[typeKey] = (counts[typeKey] ?? 0) + 1
+    const suffix = counts[typeKey] > 1 ? ` ${counts[typeKey]}` : ''
+    const x = Math.round(minX + ((cMin + cMax + 1) / 2) * cellCm)
+    const y = Math.round(minY + ((rMin + rMax + 1) / 2) * cellCm)
+    const rotation = hCm > wCm ? 90 : 0
+    out.push({ name: label + suffix, typeKey, x, y, widthCm: wCm, heightCm: hCm, rotation })
+    if (out.length >= 40) break
+  }
+  return out
+}
+

@@ -24,8 +24,51 @@ export type Insights = {
 }
 type Ticket = { token: string; expires: string }
 export type LightPreview = Ticket & { item: AgentItem }
-export type PlanPreview = Ticket & { rooms: number; segments: number; doors: number; windows: number; area: number }
-export type Draft = { version: number; walls: DraftWall[] }
+export type AgentRoomKind = 'living' | 'bedroom' | 'study' | 'kitchen' | 'bathroom' | 'balcony' | 'hallway'
+export type AgentRoomDraft = { hash: string; name: string; kind: AgentRoomKind }
+export type InferredRoom = AgentRoomDraft & {
+  areaM2: number
+  centerX: number
+  centerY: number
+  doors: number
+  windows: number
+  exteriorDoors: number
+  exteriorWindows: number
+  reason: string
+}
+export type AgentItemDraft = {
+  name: string
+  typeKey: string
+  roomHash?: string
+  x: number
+  y: number
+  rotation: number
+}
+export type SuggestedItem = AgentItemDraft & {
+  roomName: string
+  wallMounted: boolean
+  matchedOpening: boolean
+}
+export type PlanPreview = Ticket & {
+  rooms: number
+  segments: number
+  doors: number
+  windows: number
+  area: number
+  inferredRooms?: InferredRoom[]
+  suggestedItems?: SuggestedItem[]
+  roomNameCount?: number
+  itemCount?: number
+  wallMountedCount?: number
+  roomAssignedCount?: number
+  conflicts?: string[]
+}
+export type Draft = {
+  version: number
+  walls: DraftWall[]
+  rooms?: AgentRoomDraft[]
+  items?: AgentItemDraft[]
+}
 
 export function agentClient({ id: userID, householdId, accessRevision }: AgentUser) {
   function call<T>(path: string, method = 'GET', revision?: number, body?: unknown) {
