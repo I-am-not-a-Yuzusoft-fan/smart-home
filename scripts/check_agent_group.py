@@ -276,6 +276,27 @@ def verify_denials(pair, people, members):
     return {"crossHomeDenied": cross_home, "wrongAccountDenied": mixed_identity,
             "restrictedReadsAndWritesDenied": restricted, "oldGrantDeniedAndEmptyProfile": restored}
 
+def restart_burst(pair, people, build):
+    """Keep the DB and test cookies but discard both application processes."""
+    def restart(app):
+        docker("restart", "-t", "5", app.id)
+        addr, port = docker("port", app.id, "8080/tcp").rsplit(":", 1)
+        require(addr == "127.0.0.1", "Unexpected service binding after restart")
+        app.port = int(port)
+        app.wait(True)
+
+    started = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=len(pair)) as workers:
+        list(workers.map(restart, pair))
+    ready = time.perf_counter()
+    # First business requests hit freshly started processes. No login or
+    # preparatory Agent read on either replica between readiness and load.
+    measured = load(pair, people, build, cycles=1)
+    elapsed = time.perf_counter() - started
+    return {"bothReadyMs": round(1000 * (ready - started), 3),
+            "throughWarmMs": round(1000 * elapsed, 3), "load": measured}
+
+
 def check(args, result):
     homes, members, items, cycles = (2, 2, 4, 1) if args.smoke else (3, 4, 20, 21)
     result.update(mode="smoke" if args.smoke else "full", homes=homes, usersPerHome=members,
@@ -303,8 +324,17 @@ def check(args, result):
         people = seed(lab, pair, homes, members, items)
         result["logins"] = len(people)
         result["stage"] = "read"
-        measured = load(pair, people, builds.pop(), cycles)
+        build = builds.pop()
+        measured = load(pair, people, build, cycles)
         result["load"] = measured
+        if args.restart_bursts:
+            result["stage"] = "restart-bursts"
+            result["restartBursts"] = []
+            for _ in range(5):
+                burst = restart_burst(pair, people, build)
+                result["restartBursts"].append(burst)
+                require(all(m["attempts"] == m["successful"] for m in burst["load"].values()),
+                        "Recovery burst failed")
         result["stage"] = "cross-replica-denials"
         result["checks"] = verify_denials(pair, people, members)
         require(lab.sql("SELECT count(*) FROM command_log WHERE status<>'ok' OR source<>'manual'") == "0",
@@ -321,7 +351,11 @@ def main():
     parser.add_argument("--image", default="smart-home-local:latest")
     parser.add_argument("--output", default="-", help="Local JSON path or '-' for stdout")
     parser.add_argument("--smoke", action="store_true", help="2 homes, 2 users per home, 48 reads only")
+    parser.add_argument("--restart-bursts", action="store_true",
+                        help="Five concurrent two-process restarts followed by returning users")
     args = parser.parse_args()
+    if args.smoke and args.restart_bursts:
+        parser.error("--restart-bursts requires the full three-home scenario")
     if args.output != "-":
         path = Path(args.output)
         require(path.suffix.lower() == ".json" and not path.as_posix().startswith("//"), "Expected local JSON path")
