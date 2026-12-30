@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { toast } from 'sonner'
 import { ApiError, getMe, type SessionUser } from '../../api/client.ts'
 import { endAccess, listenForSessionChange, notifyOtherTabs } from '../../api/sessionBoundary.ts'
-import { useLiveStore } from '../../store/liveState.ts'
+import { guardLiveReconnect, useLiveStore } from '../../store/liveState.ts'
 
 type Identity = {
   user: SessionUser | null
@@ -29,9 +29,11 @@ export function useSession() {
   const [identity, setIdentity] = useState<Identity>({ user: null, phase: 'checking', revision: 0 })
   const current = useRef<SessionUser | null>(null)
   const pending = useRef(0)
+  const inFlight = useRef<{ attempt: number; check: Promise<boolean> } | null>(null)
   const [checking, setChecking] = useState(false)
   const adopt = useCallback((user: SessionUser | null, notice?: string, replace = false, offline = false) => {
     ++pending.current
+    inFlight.current = null
     const reset = replace || (!!current.current && scopeOf(current.current) !== scopeOf(user))
     if (reset) clearPrivateState()
     current.current = user
@@ -42,27 +44,32 @@ export function useSession() {
     setChecking(false)
   }, [])
 
-  const verify = useCallback(async (replace = false) => {
+  const verify = useCallback((replace = false) => {
+    // pageshow、visibilitychange 与断线重试可能同时到达。撤权通知必须覆盖旧请求。
+    if (!replace && inFlight.current?.attempt === pending.current) return inFlight.current.check
     const attempt = ++pending.current
     const before = current.current
     if (before) mask()
     setChecking(true)
-    try {
-      const me = await getMe()
-      if (pending.current !== attempt) return
+    const check = getMe().then((me) => {
+      if (pending.current !== attempt) return false
       if (before && me.id !== before.id) {
         adopt(null, '其他页面已切换账号。请重新登录。')
-      } else {
-        adopt(me, undefined, replace)
+        return false
       }
-    } catch (err) {
-      if (pending.current !== attempt) return
+      adopt(me, undefined, replace)
+      return !replace && !!before && scopeOf(before) === scopeOf(me)
+    }).catch((err) => {
+      if (pending.current !== attempt) return false
       if (err instanceof ApiError && err.status === 401) {
         adopt(null, before ? '会话已失效，请重新登录。' : undefined)
       } else {
         adopt(null, '暂时无法核验登录状态。请检查网络后重新连接。', true, true)
       }
-    }
+      return false
+    })
+    inFlight.current = { attempt, check }
+    return check
   }, [adopt])
 
   useLayoutEffect(() => {
@@ -70,6 +77,7 @@ export function useSession() {
   }, [checking, identity])
 
   useEffect(() => {
+    const releaseGuard = guardLiveReconnect(verify)
     const close = listenForSessionChange((reason) => {
       if (reason === 'review') {
         void verify(true)
@@ -80,12 +88,22 @@ export function useSession() {
         adopt(null, '账号状态已变更。可刷新页面重新核验。', true)
       }
     })
+    let reconnectOnResume = false
     const suspend = () => {
-      if (current.current) mask()
+      if (!current.current) return
+      mask()
+      // 冻结前发出的身份请求可能在恢复后才返回。不能合并两次前台周期的核验。
+      if (inFlight.current) {
+        ++pending.current
+        inFlight.current = null
+        // 被打断的检查若正在给断线重连放行，旧连接已停止，需在身份核验后重新建立。
+        reconnectOnResume ||= !useLiveStore.getState().connected
+      }
     }
     const resume = () => {
-      if (current.current) void verify()
+      if (current.current) void verify(reconnectOnResume)
       else reveal()
+      reconnectOnResume = false
     }
     const visible = () => document.hidden ? suspend() : resume()
     const show = (e: PageTransitionEvent) => { if (e.persisted) resume() }
@@ -95,6 +113,7 @@ export function useSession() {
     void verify()
     return () => {
       ++pending.current
+      releaseGuard()
       close()
       document.removeEventListener('visibilitychange', visible)
       window.removeEventListener('pagehide', suspend)
