@@ -1,7 +1,17 @@
 import { describe, expect, it } from 'vitest'
 import type { ItemType } from '../../api/client.ts'
 import type { LiveState } from '../../store/liveState.ts'
-import { liveValuesFor, mergeControlValues, stampedSummary, stateSummary } from './live.ts'
+import { draftNeedsReview, editControlDraft, liveValuesFor, mergeControlValues, stampedSummary, stateSummary } from './live.ts'
+
+it('连续调光只保留最终草稿，家人更新后仍需按第一次看到的微秒版本核对', () => {
+  const start = { value: 30, ts: '2026-12-30T09:00:00.123456Z' }
+  const later = { value: 30, ts: '2026-12-30T09:00:00.123457Z' }
+  const draft = editControlDraft(undefined, 50, start)
+  const final = editControlDraft(draft, 70, later)
+  expect(final.value).toBe(70)
+  expect(draftNeedsReview(final, start)).toBe(false)
+  expect(draftNeedsReview(final, later)).toBe(true)
+})
 
 const sensorType: ItemType = {
   key: 'sensor_th',
@@ -34,6 +44,10 @@ const lightType: ItemType = {
 }
 
 describe('实时状态格式化与过期一致性（F4 三处一致）', () => {
+  it('超时上报中即使保留上一次的开关值也不开放快捷控制', () => {
+    const state = { itemId: 'lamp', capabilityKey: 'on', source: 'timeout', ts: '2026-12-30T09:00:00Z', value: true }
+    expect(liveValuesFor({ 'lamp:on': state }, 'lamp', lightType)).toEqual({})
+  })
   it('显示实际摘要对应的时间，亮度变更不刷新开关时间，未知状态不显示伪时间', () => {
     const time = new Date(2026, 10, 24, 9, 35, 2)
     const timestamp = (key: string) => key === 'on' ? time.toISOString() : new Date(+time + 30_000).toISOString()

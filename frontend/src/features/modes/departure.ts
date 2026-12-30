@@ -6,6 +6,7 @@ import { randomId } from '../../lib/randomId.ts'
 import type { LiveState } from '../../store/liveState.ts'
 import { canWrite } from '../access/access.ts'
 import { STALE_WINDOW_MS } from '../control/live.ts'
+import { withDeviceCommand } from '../control/pending.ts'
 import { isHouseholdDeparture } from './modeImpact.ts'
 
 type States = Record<string, LiveState>
@@ -86,7 +87,12 @@ type Approval = {
 }
 
 /** 一次确认只发一个显式关灯命令。最后一次读取后仍由后端原子复核权限、归属、状态与保护。 */
-export async function closeLamp({ user, mode, types, choice, presence, current }: Approval, service = api): Promise<DepartureResult> {
+export async function closeLamp(approval: Approval, service = api): Promise<DepartureResult> {
+  const result = await withDeviceCommand(approval.choice.lamp.id, '离家关灯', () => confirmLamp(approval, service))
+  return result ?? { message: '另有操作正在处理或待核对，未下发。请先查看设备详情。' }
+}
+
+async function confirmLamp({ user, mode, types, choice, presence, current }: Approval, service: typeof api): Promise<DepartureResult> {
   if (presence === 'unknown' || !current().connected || user.policy?.restricted) return { message: '尚未核对使用情况，不下发。' }
   const id = choice.lamp.id
   let issued = false

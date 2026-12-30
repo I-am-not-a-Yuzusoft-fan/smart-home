@@ -76,7 +76,8 @@ export default function App() {
           )}
         </Suspense>
       </WorkspaceBoundary>
-      <Toaster position="bottom-right" richColors closeButton />
+      {/* 撤权或切换家庭立即卸载旧通知，避免退场动画把设备名带到登录页。 */}
+      <Toaster key={revision} position="bottom-right" richColors closeButton />
     </TooltipProvider>
   )
 }
