@@ -138,16 +138,17 @@ func (p *PGPlan) transformSelection(ctx context.Context, b gen.TransformSelectio
 			if err != nil {
 				return err
 			}
-			if err := transformItems(ctx, q, b, walls, &out); err != nil {
+			if err := transformItems(ctx, tx, q, b, walls, &out); err != nil {
 				return err
 			}
 		}
+		hh := householdPGUUID(ctx)
 		if len(b.WallIds) > 0 {
-			if err := q.DeleteOrphanCorners(ctx); err != nil {
+			if err := deleteOrphanCornersTx(ctx, tx, hh); err != nil {
 				return err
 			}
 		}
-		_, err = q.BumpPlanVersion(ctx)
+		_, err = bumpPlanVersionTx(ctx, tx, hh)
 		return err
 	})
 	return out, err
@@ -158,6 +159,7 @@ func transformWalls(ctx context.Context, tx pgx.Tx, q *storegen.Queries, b gen.T
 	if len(b.WallIds) == 0 {
 		return ids, nil
 	}
+	hh := householdPGUUID(ctx)
 	rows, err := q.ListWalls(ctx)
 	if err != nil {
 		return nil, err
@@ -173,8 +175,8 @@ func transformWalls(ctx context.Context, tx pgx.Tx, q *storegen.Queries, b gen.T
 			if _, ok := originals[id]; !ok {
 				return nil, ErrPlanConflict
 			}
-			if _, err := tx.Exec(ctx, `WITH tmp AS (INSERT INTO corner(x,y) VALUES (-1,$1) RETURNING id)
-    UPDATE wall SET a=tmp.id FROM tmp WHERE wall.id=$2`, float64(i), id); err != nil {
+			if _, err := tx.Exec(ctx, `WITH tmp AS (INSERT INTO corner(household_id,x,y) VALUES ($3,-1,$1) RETURNING id)
+    UPDATE wall SET a=tmp.id FROM tmp WHERE wall.id=$2`, float64(i), id, hh); err != nil {
 				return nil, err
 			}
 		}
@@ -190,18 +192,18 @@ func transformWalls(ctx context.Context, tx pgx.Tx, q *storegen.Queries, b gen.T
 		if msg, ok := validateWall(in); !ok {
 			return nil, selectionError(msg)
 		}
-		a, err := q.UpsertCorner(ctx, storegen.UpsertCornerParams{X: ax, Y: ay})
+		a, err := upsertCornerTx(ctx, tx, hh, ax, ay)
 		if err != nil {
 			return nil, err
 		}
-		z, err := q.UpsertCorner(ctx, storegen.UpsertCornerParams{X: bx, Y: by})
+		z, err := upsertCornerTx(ctx, tx, hh, bx, by)
 		if err != nil {
 			return nil, err
 		}
 		target := id
 		if b.Action == gen.Copy {
-			if err := tx.QueryRow(ctx, `INSERT INTO wall(a,b,thickness,height,arc_extent)
-    SELECT $1,$2,thickness,height,arc_extent FROM wall WHERE id=$3 RETURNING id`, a, z, id).Scan(&target); err != nil {
+			if err := tx.QueryRow(ctx, `INSERT INTO wall(household_id,a,b,thickness,height,arc_extent)
+    SELECT household_id,$1,$2,thickness,height,arc_extent FROM wall WHERE id=$3 RETURNING id`, a, z, id).Scan(&target); err != nil {
 				return nil, err
 			}
 			if _, err := tx.Exec(ctx, `INSERT INTO opening(wall_id,kind,"offset",width,height,sill)
@@ -223,20 +225,74 @@ func transformWalls(ctx context.Context, tx pgx.Tx, q *storegen.Queries, b gen.T
 }
 
 // 在同一事务中用变换后的墙重新判定已命名房间。新副本不能继承原房间的设备归属。
-func namedRings(ctx context.Context, q *storegen.Queries) ([]control.Ring, error) {
-	p := PGPlan{queries: q}
-	corners, walls, err := p.LoadPlan(ctx)
+func namedRings(ctx context.Context, tx pgx.Tx) ([]control.Ring, error) {
+	hh := householdPGUUID(ctx)
+	cRows, err := tx.Query(ctx, `SELECT id, x, y FROM corner WHERE household_id = $1 ORDER BY id`, hh)
 	if err != nil {
 		return nil, err
 	}
-	names, err := p.LoadRoomNames(ctx)
+	var corners []PlanCorner
+	for cRows.Next() {
+		var id pgtype.UUID
+		var x, y float64
+		if err := cRows.Scan(&id, &x, &y); err != nil {
+			cRows.Close()
+			return nil, err
+		}
+		corners = append(corners, PlanCorner{ID: apiUUID(id), X: x, Y: y})
+	}
+	cRows.Close()
+	if err := cRows.Err(); err != nil {
+		return nil, err
+	}
+
+	wRows, err := tx.Query(ctx, `
+		SELECT w.id, w.a, w.b, ca.x, ca.y, cb.x, cb.y, w.thickness, w.arc_extent
+		FROM wall w
+		JOIN corner ca ON ca.id = w.a
+		JOIN corner cb ON cb.id = w.b
+		WHERE w.household_id = $1
+		ORDER BY w.id
+	`, hh)
 	if err != nil {
 		return nil, err
 	}
-	named := make(map[string]bool, len(names))
-	for _, n := range names {
-		named[n.Hash] = true
+	var walls []PlanWall
+	for wRows.Next() {
+		var id, a, b pgtype.UUID
+		var ax, ay, bx, by, thickness, arc float64
+		if err := wRows.Scan(&id, &a, &b, &ax, &ay, &bx, &by, &thickness, &arc); err != nil {
+			wRows.Close()
+			return nil, err
+		}
+		walls = append(walls, PlanWall{
+			ID: apiUUID(id), AID: apiUUID(a), BID: apiUUID(b),
+			AX: ax, AY: ay, BX: bx, BY: by, Thickness: thickness, ArcExtent: arc,
+		})
 	}
+	wRows.Close()
+	if err := wRows.Err(); err != nil {
+		return nil, err
+	}
+
+	nRows, err := tx.Query(ctx, `SELECT polygon_hash FROM room_name WHERE household_id = $1`, hh)
+	if err != nil {
+		return nil, err
+	}
+	named := make(map[string]bool)
+	for nRows.Next() {
+		var h string
+		if err := nRows.Scan(&h); err != nil {
+			nRows.Close()
+			return nil, err
+		}
+		named[h] = true
+	}
+	nRows.Close()
+	if err := nRows.Err(); err != nil {
+		return nil, err
+	}
+
 	result, _ := derivePlan(corners, walls)
 	var rings []control.Ring
 	for _, r := range result.Rings {
@@ -263,7 +319,7 @@ func namedRoomAt(rooms []control.Ring, x, y float64) string {
 	return ""
 }
 
-func transformItems(ctx context.Context, q *storegen.Queries, b gen.TransformSelectionJSONBody, walls map[uuid.UUID]uuid.UUID, out *gen.PlanSelection) error {
+func transformItems(ctx context.Context, tx pgx.Tx, q *storegen.Queries, b gen.TransformSelectionJSONBody, walls map[uuid.UUID]uuid.UUID, out *gen.PlanSelection) error {
 	ids := b.ItemIds
 	if b.Action == gen.Copy {
 		// 复制墙时自动包含墙上的设备；框选同时命中两者时只复制一次。
@@ -288,7 +344,7 @@ func transformItems(ctx context.Context, q *storegen.Queries, b gen.TransformSel
 	if len(ids) == 0 {
 		return nil
 	}
-	rooms, err := namedRings(ctx, q)
+	rooms, err := namedRings(ctx, tx)
 	if err != nil {
 		return err
 	}

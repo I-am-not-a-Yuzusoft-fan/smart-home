@@ -420,7 +420,7 @@ func (h *Handler) Handle(ctx context.Context, command Command) (CommandResult, e
 	}
 
 	binding := bindingOf(item.Attrs)
-	if len(binding) > 0 {
+	if len(binding) > 0 && hhID != itemstore.DefaultHouseholdID {
 		if _, hasHH := binding["householdId"]; !hasHH {
 			binding["householdId"] = hhID.String()
 		}
