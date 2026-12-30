@@ -80,14 +80,15 @@ func (h *Handler) permit(ctx context.Context, tx pgx.Tx, c Command, d commandIte
 	}
 	var offAt pgtype.Timestamptz
 	err := tx.QueryRow(ctx, `INSERT INTO control_device(item_id,lease_owner,lease_until,last_attempt_at)
- SELECT i.id,$3,clock_timestamp()+$4*interval '1 millisecond',clock_timestamp()
- FROM item i WHERE i.id=$1 AND i.household_id=$2 AND i.updated_at=$5
+ SELECT i.id,$5,clock_timestamp()+$6*interval '1 millisecond',clock_timestamp()
+ FROM item i WHERE i.id=$1 AND i.household_id=$2 AND i.updated_at=$7
+ AND (NOT $8::boolean OR NOT EXISTS (`+earlierAdjustments+`))
  ON CONFLICT(item_id) DO UPDATE SET lease_owner=excluded.lease_owner,
   lease_until=excluded.lease_until,last_attempt_at=excluded.last_attempt_at
  WHERE control_device.lease_owner IS NULL OR control_device.lease_until<clock_timestamp()
- RETURNING last_off_at`, c.ItemID, hh, t.owner, leaseMS, d.updatedAt).Scan(&offAt)
+ RETURNING last_off_at`, c.ItemID, hh, t.intentAt, t.receiptID, t.owner, leaseMS, d.updatedAt, t.adjustment).Scan(&offAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return conflict("设备正在处理另一项操作或绑定已变更，请先刷新")
+		return errDeviceBusy
 	}
 	if err != nil {
 		return err
@@ -138,7 +139,10 @@ func (h *Handler) checkGuard(ctx context.Context, tx pgx.Tx, c Command, t *dispa
 	if until.Valid && until.Time.After(now) && (c.Source == "automation" || holder != pgUUID(c.CreatedBy)) {
 		return conflict("设备正在使用，保护期至 " + until.Time.Format(time.RFC3339))
 	}
-	if last.Valid && last.Time.After(t.intentAt) {
+	// An uncommitted request may have been invisible to the queue scan.
+	// The guard stores no sequence number: a tie with a finished adjustment
+	// is ambiguous. Scene steps intentionally share their run's timestamp.
+	if last.Valid && (last.Time.After(t.intentAt) || t.adjustment && last.Time.Equal(t.intentAt)) {
 		return conflict("设备已有较新的操作，旧请求已跳过")
 	}
 	if c.Source != "automation" {

@@ -374,6 +374,11 @@ def exercise(report):
         command(blue, lamp, cookie, 43, request_id=request_id)
         green = lab.start("latest")
         green.wait(False)
+        report["images"] = {app.channel: docker("inspect", "--format", "{{.Image}}", app.id)
+                            for app in (blue, green)}
+        for app in (blue_two, isolated):
+            require(docker("inspect", "--format", "{{.Image}}", app.id) == report["images"]["stable"],
+                    "Version drift between stable replicas and the upgrade fixture")
         report["latestColdStartMs"] = green.ready_ms
         expect(green, 503, "/api/agent", cookie=cookie)
         expect(blue, 204, "/api/auth/logout", {}, homes[1][1])

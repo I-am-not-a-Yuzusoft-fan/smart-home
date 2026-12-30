@@ -47,7 +47,7 @@ jobs:
         run: go test -p 1 ./... -count=1
       - name: Race detector on critical concurrency paths
         working-directory: backend
-        run: go test -race -p 1 -count=1 -timeout 12m ./api ./control ./cmd/api -run 'TestVisibleSequence|TestButlerPreviewScope|Test.*Concurrent|Test.*Idempoten|Test.*Across|TestSeparateHomes'
+        run: go test -race -p 1 -count=1 -timeout 12m ./api ./control ./cmd/api -run 'TestVisibleSequence|TestButlerPreviewScope|Test.*Concurrent|Test.*Idempoten|Test.*Across|TestSeparateHomes|TestAdjustment|TestAgentTelemetryScope|TestAgent.*Queue'
       - name: 生成物漂移检查
         run: |
           set -e
