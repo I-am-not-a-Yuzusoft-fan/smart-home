@@ -21,10 +21,13 @@ const releaseChannel = "stable"
 func deploymentOptions() api.DeploymentOptions {
 	local := os.Getenv("K_SERVICE") == "" && os.Getenv("MICRO_GROUP") == ""
 	demo := env("DEMO_MODE", strconv.FormatBool(local)) == "true"
-	return api.DeploymentOptions{Group: os.Getenv("MICRO_GROUP"), Demo: demo, Channel: releaseChannel, RegistrationCode: os.Getenv("HOUSEHOLD_REGISTRATION_CODE"), AllowCloudDevices: os.Getenv("MIJIA_TRANSPORT") == "cloud"}
+	return api.DeploymentOptions{BuildID: env("BUILD_ID", os.Getenv("K_REVISION")), Group: os.Getenv("MICRO_GROUP"), Demo: demo, Channel: releaseChannel, RegistrationCode: os.Getenv("HOUSEHOLD_REGISTRATION_CODE"), AllowCloudDevices: os.Getenv("MIJIA_TRANSPORT") == "cloud"}
 }
 
 func (c config) validate() error {
+	if c.deployment.BuildID != "" && !regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`).MatchString(c.deployment.BuildID) {
+		return errors.New("BUILD_ID 只能使用公开版本号")
+	}
 	if env("RELEASE_CHANNEL", releaseChannel) != releaseChannel {
 		return errors.New("RELEASE_CHANNEL 与构建分支不符")
 	}

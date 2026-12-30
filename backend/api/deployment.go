@@ -65,12 +65,24 @@ func (s *Server) readiness(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 503, gen.INTERNAL, "数据库或迁移尚未就绪")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ready": true, "active": active, "channel": s.options.Channel, "version": s.version})
+	writeJSON(w, 200, map[string]any{"ready": true, "active": active, "channel": s.options.Channel, "version": s.version, "buildId": s.buildID()})
+}
+
+func (s *Server) buildID() string {
+	if s.options.BuildID != "" {
+		return s.options.BuildID
+	}
+	return s.version
 }
 
 func (s *Server) guardDeployment(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
+		w.Header().Set("X-App-Build", s.buildID())
+		if build := r.Header.Get("X-App-Build"); build != "" && build != s.buildID() && strings.HasPrefix(path, "/api/") && path != "/api/auth/logout" && path != "/api/auth/logout-all" && path != "/api/public/config" {
+			writeError(w, 409, gen.CONFLICT, "版本已更新，请刷新页面并核对状态。旧操作不会自动重试。")
+			return
+		}
 		if s.options.Group != "" && (strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/ws/")) && path != "/api/readyz" && path != "/api/healthz" && path != "/api/public/config" && !s.Active(r.Context()) {
 			w.Header().Set("Retry-After", "5")
 			writeError(w, 503, gen.INTERNAL, "服务正在切换或暂时无法确认部署状态，请稍后刷新。")
