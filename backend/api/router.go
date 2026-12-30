@@ -60,6 +60,7 @@ func (s *Server) Router() http.Handler {
 	r.Get("/api/sim/config", s.GetSimConfig)
 	r.Put("/api/sim/config", s.UpdateSimConfig)
 	r.Get("/api/wall/snapshot", s.GetWallSnapshot)
+	s.registerAgent(r)
 	r.Post("/api/auth/register", s.Register)
 	r.Post("/api/household/bind", s.BindHousehold)
 	r.Post("/api/household/invite-token/rotate", s.RotateHouseholdInviteToken)

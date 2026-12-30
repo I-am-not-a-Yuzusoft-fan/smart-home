@@ -1,0 +1,34 @@
+import { describe, expect, it } from 'vitest'
+import { matchesInventory } from './inventory.ts'
+import { toggleGrant } from './AgentPermissions.tsx'
+import { minuteText, type AgentItem, type Tools } from './client.ts'
+
+const lamp: AgentItem = {
+  id: 'fixture', name: '阅读灯', kind: 'device', typeKey: 'lamp', typeName: '床头灯',
+  room: '书房', roomHash: '', status: 'normal', on: null, updated: null,
+  due: false, done: false, lamp: true, memo: { muted: false, note: '换灯泡', minute: null, target: null },
+}
+const grants: Tools = {
+  enabled: true, memory: true, inventory: true, lights: true, reminders: true, learn: true, trace: true,
+}
+
+describe('私人记忆', () => {
+  it('在授权清单本地匹配物品、备注和开关次数问题', () => {
+    expect(matchesInventory(lamp, '请问书房阅读灯过去半小时开了几次？')).toBe(true)
+    expect(matchesInventory(lamp, '查看床头灯的状态')).toBe(true)
+    expect(matchesInventory(lamp, '灯泡')).toBe(true)
+    expect(matchesInventory(lamp, '关掉所有灯')).toBe(false)
+  })
+  it('撤权连带关闭相依工具，再授权必须重新勾选', () => {
+    const revoked = toggleGrant(grants, 'inventory', false)
+    expect(revoked).toEqual({ ...grants, inventory: false, memory: false, lights: false, reminders: false, learn: false })
+    expect(toggleGrant(revoked, 'inventory', true).lights).toBe(false)
+    expect(toggleGrant(grants, 'memory', false).learn).toBe(true)
+    expect(toggleGrant(grants, 'enabled', false)).toEqual({ ...grants, enabled: false })
+  })
+  it('按住宅分钟展示午夜时间', () => {
+    expect(minuteText(0)).toBe('00:00')
+    expect(minuteText(1439)).toBe('23:59')
+    expect(minuteText(null)).toBe('')
+  })
+})

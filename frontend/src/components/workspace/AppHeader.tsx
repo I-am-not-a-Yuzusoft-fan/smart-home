@@ -29,6 +29,7 @@ import { Button } from '../ui/button.tsx'
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover.tsx'
 import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip.tsx'
 import SimEnvPopover from './SimEnvPopover.tsx'
+import { AgentTrigger } from '../../features/agent/AgentProvider.tsx'
 import ThemeCustomizerPopover from './ThemeCustomizerPopover.tsx'
 
 export type WorkspaceMode = 'control' | 'edit'
@@ -203,6 +204,7 @@ export default function AppHeader({
 
       {/* 右段：仿真环境 Popover + 操作日志 + 管理员类型管理（编辑态） + 用户菜单 + 右侧栏开关 */}
       <div className="flex shrink-0 items-center gap-0.5 sm:gap-1.5">
+        <AgentTrigger />
         <SimEnvPopover isAdmin={isAdmin} />
 
         <Tooltip>

@@ -98,7 +98,7 @@ func layoutWrite(r *http.Request) bool {
 		return false
 	}
 	path := r.URL.Path
-	if path == "/api/plan" || path == "/api/plan/underlay" || path == "/api/plan/selection" {
+	if path == "/api/plan" || path == "/api/plan/underlay" || path == "/api/plan/selection" || path == "/api/agent/plan" {
 		return true
 	}
 	for _, prefix := range []string{"/api/walls", "/api/openings", "/api/rooms", "/api/items"} {

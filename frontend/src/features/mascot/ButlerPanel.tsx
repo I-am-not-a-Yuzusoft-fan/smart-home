@@ -1,5 +1,6 @@
 import { randomId } from '../../lib/randomId.ts'
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { AgentTrigger } from '../agent/AgentProvider.tsx'
 import {
   AlertTriangle,
   Bot,
@@ -452,6 +453,7 @@ export default function ButlerPanel({
         </div>
       </div>
 
+      {!settings && <AgentTrigger onSwitch={onClose} />}
       {settings ? (
         <ModelSettings key={storageScope} onBack={() => setSettings(false)} onChange={() => setProbe(null)} />
       ) : <>

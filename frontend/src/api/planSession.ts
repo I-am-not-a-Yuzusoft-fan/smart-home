@@ -24,7 +24,7 @@ const transient = [502, 503, 504]
 export async function fetchApi(path: string, init: RequestInit) {
   const read = !init.method || init.method.toUpperCase() === 'GET'
   const deleteType = init.method?.toUpperCase() === 'DELETE' && path.startsWith('/api/item-types/')
-  const tracked = page && (read ? path === '/api/plan' : layoutWrite.test(path) || deleteType) ? page : undefined
+  const tracked = page && (read ? path === '/api/plan' : layoutWrite.test(path) || path === '/api/agent/plan' || deleteType) ? page : undefined
   const headers = new Headers(init.headers)
   if (tracked) headers.set('X-Plan-Page', tracked.id)
 

@@ -81,7 +81,7 @@ async function requestWithResponse<T>(
   return { body: body as T, res }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await requestWithResponse<T>(path, init)).body
 }
 

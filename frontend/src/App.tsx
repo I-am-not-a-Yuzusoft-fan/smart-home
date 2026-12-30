@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Toaster } from 'sonner'
-import { ApiError, getMe, type SessionUser } from './api/client.ts'
+import { ApiError, getMe, request, type SessionUser } from './api/client.ts'
 import { TooltipProvider } from './components/ui/tooltip.tsx'
 import { applyThemeToDocument, useThemeStore } from './lib/themeStore.ts'
 import BindHouseholdPage from './pages/BindHouseholdPage.tsx'
@@ -21,6 +21,7 @@ export default function App() {
   const [phase, setPhase] = useState<Phase>('booting')
   const [user, setUser] = useState<SessionUser | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const [agentEnabled, enableAgent] = useState(false)
 
   useEffect(() => {
     const state = useThemeStore.getState()
@@ -31,6 +32,9 @@ export default function App() {
   useEffect(() => {
     if (isWallRoute) return
     let cancelled = false
+    void request<{ agentEnabled?: boolean }>('/api/public/config')
+      .then(config => { if (!cancelled) enableAgent(config.agentEnabled === true) })
+      .catch(() => {})
     getMe()
       .then((me) => {
         if (cancelled) return
@@ -75,7 +79,7 @@ export default function App() {
       ) : !user.householdId ? (
         <BindHouseholdPage user={user} onBound={setUser} onSignedOut={onSignedOut} />
       ) : (
-        <PlanPage user={user} onSignedOut={onSignedOut} onUserUpdated={setUser} />
+        <PlanPage user={user} agentEnabled={agentEnabled} onSignedOut={onSignedOut} onUserUpdated={setUser} />
       )}
       <Toaster position="bottom-right" richColors closeButton />
     </TooltipProvider>
