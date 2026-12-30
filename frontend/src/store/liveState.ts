@@ -40,6 +40,14 @@ type LiveStore = {
 
 const keyOf = (itemId: string, capabilityKey: string) => `${itemId}:${capabilityKey}`
 
+// 浏览器会把握手阶段的 401 与普通网络中断都表现为异常关闭。
+// 由当前工作台复核身份，避免对已过期的会话持续建立新连接。
+let verifyAccess: (() => Promise<boolean>) | undefined
+export function guardLiveReconnect(verify: () => Promise<boolean>) {
+  verifyAccess = verify
+  return () => { if (verifyAccess === verify) verifyAccess = undefined }
+}
+
 export const useLiveStore = create<LiveStore>((set, get) => ({
   states: {},
   runSteps: {},
@@ -70,6 +78,8 @@ export const useLiveStore = create<LiveStore>((set, get) => ({
     }),
   applyEnvelope: (envelope) => {
     const { lastSeq } = get()
+    // 服务端在同一连接内按实际可见帧编号，周期性完整快照也在这条序列中。
+    if (lastSeq !== null && envelope.seq <= lastSeq) return
     if (envelope.type === 'snapshot') {
       const payload = envelope.payload as { states?: LiveState[] }
       const states = payload.states ?? []
@@ -84,10 +94,6 @@ export const useLiveStore = create<LiveStore>((set, get) => ({
     // 跳号：漏了消息，丢弃全部本地缓存，交给调用方重连拿新快照与回拉执行详情（§6.3 第 3 条）。
     if (lastSeq !== null && envelope.seq > lastSeq + 1) {
       set({ states: {}, lastChange: undefined, runSteps: {}, runStatuses: {}, latestRunId: null, lastSeq: null })
-      return
-    }
-    // 过期或重复的增量：直接丢弃，绝不回退 lastSeq 也不覆盖更新的值。
-    if (lastSeq !== null && envelope.seq <= lastSeq) {
       return
     }
     if (envelope.type === 'state') {
@@ -150,7 +156,11 @@ export function connectLiveState(
     window.clearTimeout(timer)
     useLiveStore.setState({ connected: false, lastSeq: null })
     const delay = Math.min(20_000, 1000 * 2 ** retries++) * (0.8 + Math.random() * 0.4)
-    timer = window.setTimeout(connect, delay)
+    timer = window.setTimeout(() => {
+      if (stopped) return
+      if (!verifyAccess) { connect(); return }
+      void verifyAccess().then((unchanged) => { if (unchanged) connect() })
+    }, delay)
   }
   function connect() {
     if (stopped) return
@@ -190,6 +200,7 @@ export function connectLiveState(
         return
       }
       const { lastSeq } = useLiveStore.getState()
+      if (lastSeq !== null && envelope.seq <= lastSeq) return
       if (envelope.type === 'snapshot') {
         if (!('states' in envelope.payload) || !Array.isArray(envelope.payload.states) ||
             !envelope.payload.states.every((st) => st && typeof st.itemId === 'string' && typeof st.capabilityKey === 'string')) {
