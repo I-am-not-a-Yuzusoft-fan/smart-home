@@ -35,6 +35,16 @@ func LayoutRevision(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
 	return v, err
 }
 
+// ClaimCheckedLayout joins a page edit to an existing transaction that must
+// also consume its approval. Require the middleware's revision and roll back
+// the whole transaction on error. Do not open a second layout transaction.
+func ClaimCheckedLayout(ctx context.Context, tx pgx.Tx) error {
+	if check, _ := ctx.Value(layoutCheckKey{}).(*LayoutCheck); check == nil {
+		return ErrLayoutChanged
+	}
+	return claimLayout(ctx, tx)
+}
+
 // Claim the revision and the household row lock in one statement, before
 // mutating geometry or item rows. The caller rolls the transaction back on
 // mismatch, and ordinary failed writes never publish a new revision either.

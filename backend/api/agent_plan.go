@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/control"
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 )
 
 // Limit the import vocabulary to orthogonal centimetre geometry. No room
@@ -172,29 +173,31 @@ func validateAgentPlan(walls []agentWall) ([]agentWall, control.Result, error) {
 	return out, result, nil
 }
 
-func (a *agentRequest) checkEmptyPlan(version int64) error {
+// Bind the preview to the full layout revision from the same locked row.
+// The public wall version alone does not track furniture and image edits.
+func (a *agentRequest) checkEmptyPlan(version int64) (int64, error) {
 	if !a.tools.Enabled || !a.tools.Trace || a.account.Role != "admin" {
-		return agentDenied()
+		return 0, agentDenied()
 	}
-	var current int64
-	err := a.tx.QueryRow(a.ctx, `SELECT version FROM plan_meta WHERE household_id=$1 FOR UPDATE`, a.home).Scan(&current)
+	var current, revision int64
+	err := a.tx.QueryRow(a.ctx, `SELECT version,layout_revision FROM plan_meta WHERE household_id=$1 FOR UPDATE`, a.home).Scan(&current, &revision)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && current != version {
-		return agentStale()
+		return 0, agentStale()
 	}
 	if err != nil {
-		return err
+		return 0, err
 	}
 	var used bool
 	err = a.tx.QueryRow(a.ctx, `SELECT EXISTS(SELECT 1 FROM wall WHERE household_id=$1)
         OR EXISTS(SELECT 1 FROM item WHERE household_id=$1)
         OR EXISTS(SELECT 1 FROM room_name WHERE household_id=$1)`, a.home).Scan(&used)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if used {
-		return &agentError{409, "CONFLICT", "仅允许应用到没有墙、物品和房间名称的新户型。现有布局不会被替换。"}
+		return 0, &agentError{409, "CONFLICT", "仅允许应用到没有墙、物品和房间名称的新户型。现有布局不会被替换。"}
 	}
-	return nil
+	return revision, nil
 }
 
 func (a *agentRequest) previewPlan() (any, error) {
@@ -202,14 +205,15 @@ func (a *agentRequest) previewPlan() (any, error) {
 	if err := a.decode(&plan); err != nil {
 		return nil, err
 	}
-	if err := a.checkEmptyPlan(plan.Version); err != nil {
+	revision, err := a.checkEmptyPlan(plan.Version)
+	if err != nil {
 		return nil, err
 	}
 	pieces, result, err := validateAgentPlan(plan.Walls)
 	if err != nil {
 		return nil, err
 	}
-	ticket, err := a.approve("plan", plan, uuid.Nil)
+	ticket, err := a.approve("plan", []any{plan, revision}, uuid.Nil)
 	if err != nil {
 		return nil, err
 	}
@@ -244,19 +248,26 @@ func (a *agentRequest) applyPlan() (any, error) {
 	if body.Token == uuid.Nil || pageKey(a.req) == "" {
 		return nil, agentStale()
 	}
-	if err := a.checkEmptyPlan(body.Version); err != nil {
+	revision, err := a.checkEmptyPlan(body.Version)
+	if err != nil {
 		return nil, err
 	}
 	pieces, _, err := validateAgentPlan(body.Walls)
 	if err != nil {
 		return nil, err
 	}
-	if _, err = a.approve("plan", body.agentPlan, body.Token); err != nil {
+	if err = store.ClaimCheckedLayout(a.ctx, a.tx); err != nil {
+		if errors.Is(err, store.ErrLayoutChanged) {
+			return nil, agentStale()
+		}
+		return nil, err
+	}
+	if _, err = a.approve("plan", []any{body.agentPlan, revision}, body.Token); err != nil {
 		return nil, err
 	}
 
-	// The ticket, walls and every opening share one transaction. No UPDATE or
-	// DELETE against the layout, even if the client sends a stale preview.
+	// The revision claim, ticket, walls and every opening share one transaction.
+	// The import never replaces existing geometry or furniture.
 	var batch pgx.Batch
 	corners := map[[2]int]uuid.UUID{}
 	node := func(x, y int) uuid.UUID {
