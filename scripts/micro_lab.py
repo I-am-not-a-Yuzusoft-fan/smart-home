@@ -176,14 +176,22 @@ class Lab:
                 list(executor.map(migrate, range(parallel)))
         else:
             migrate(0)
-        self.admin_script("grant_runtime.sql", runtime_role="local_app")
+        self.grant_runtime("micro")
+        self.prepared.add(channel)
+
+    def grant_runtime(self, database):
+        self.admin_script("grant_runtime.sql", database=database, group_id=self.group,
+                          target_db=database, runtime_role="local_app")
         require(self.sql("""SELECT NOT has_column_privilege('local_app','deployment_guard','active_channel','update')
               AND NOT has_column_privilege('local_app','deployment_guard','group_id','update')
               AND NOT has_schema_privilege('local_app','public','create')
               AND NOT has_table_privilege('local_app','schema_migrations','update')
-              AND NOT has_table_privilege('local_app','physical_binding_quarantine','select')""") == "t",
-                "Application must not be able to switch channels or issue DDL")
-        self.prepared.add(channel)
+              AND NOT has_table_privilege('local_app','physical_binding_quarantine','select')
+              AND has_table_privilege('local_app','app_user','select')
+              AND (to_regclass('public.agent_profile') IS NULL OR
+                    (has_table_privilege('local_app',to_regclass('public.agent_profile'),'update')
+                     AND has_table_privilege('local_app',to_regclass('public.agent_memo'),'delete')))""", database) == "t",
+                "Invalid runtime permissions for this schema")
 
     def start(self, channel, group=None, failure_rate="0", wait=True, database="micro", image=None, migration=False):
         require(channel in ("stable", "latest"), "Unexpected channel")
@@ -244,7 +252,8 @@ class Lab:
     def activate(self, target, database="micro"):
         require(target in ("stable", "latest", "paused"), "Invalid activation")
         current = self.sql("SELECT active_channel FROM deployment_guard WHERE singleton", database)
-        self.admin_script("switch_channel.sql", database=database, group_id=self.group, **{"from": current, "to": target})
+        self.admin_script("switch_channel.sql", database=database, target_db=database,
+                          group_id=self.group, **{"from": current, "to": target})
 
     def sample(self, pair):
         ids = [app.id for app in pair]

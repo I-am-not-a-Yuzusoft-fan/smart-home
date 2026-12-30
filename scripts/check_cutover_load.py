@@ -246,7 +246,7 @@ def pause_under_load(lab, apps, homes, current, activation):
         for h in homes:
             h.read(active[h.number % len(active)], 1, 200)
         start = time.perf_counter_ns()
-        lab.admin_script("switch_channel.sql", group_id=lab.group, **{"from": current, "to": "paused"})
+        lab.admin_script("switch_channel.sql", target_db="micro", group_id=lab.group, **{"from": current, "to": "paused"})
         paused_ms = elapsed_ms(start)
         blocker.result()
         for job in jobs:
@@ -293,6 +293,8 @@ def check_other_homes(apps, homes, channel):
 
 def exercise(report):
     with Lab() as lab:
+        lab.prepare("stable", parallel=2)
+        lab.prepare("latest")
         apps = [*lab.pair("stable"), lab.start("latest")]
         images = {name: docker("inspect", "--format", "{{.Image}}", app.id) for name, app in zip(NAMES, apps)}
         require(images["blue1"] == images["blue2"] != images["green"], "Unexpected image pairing")
@@ -309,7 +311,7 @@ def exercise(report):
             report["phases"].append(phase)
             if number > 1 and channel != "paused":
                 start = time.perf_counter_ns()
-                lab.admin_script("switch_channel.sql", group_id=lab.group, **{"from": "paused", "to": channel})
+                lab.admin_script("switch_channel.sql", target_db="micro", group_id=lab.group, **{"from": "paused", "to": channel})
                 phase["activateMs"] = elapsed_ms(start)
             for app in apps:
                 app.wait(app.channel == channel)
