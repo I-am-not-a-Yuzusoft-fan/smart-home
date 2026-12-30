@@ -112,6 +112,7 @@ import { liveValuesFor, stateSummary } from '../features/control/live.ts'
 type Props = {
   user: SessionUser
   onSignedOut: () => void
+  onUserUpdated?: (user: SessionUser) => void
 }
 
 /** 网格步长（厘米）。缩得太小时会翻倍，避免一屏几千条线。 */
@@ -194,7 +195,7 @@ type SnapResult = { x: number; y: number; guide: Guide }
  *
  * 坐标一律按厘米与后端对话；屏幕上 1 cm 画 1 px，缩放交给 Stage。
  */
-export default function PlanPage({ user, onSignedOut }: Props) {
+export default function PlanPage({ user, onSignedOut, onUserUpdated }: Props) {
   const hostRef = useRef<HTMLDivElement>(null)
   const stageRef = useRef<Konva.Stage>(null)
   const [history, setHistory] = useState(emptyHistory)
@@ -2025,6 +2026,7 @@ export default function PlanPage({ user, onSignedOut }: Props) {
         onOpenImportExport={() => setShowImportExport(true)}
         onOpenShortcuts={() => setShowShortcuts(true)}
         onLogout={() => void onLogout()}
+        onUserUpdated={onUserUpdated}
       />
 
       <AlertDialog open={cad.confirmDelete} onOpenChange={cad.setConfirmDelete}>

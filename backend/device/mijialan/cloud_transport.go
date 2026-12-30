@@ -141,6 +141,18 @@ func (s *FileCloudSessionStore) SetSession(deviceID string, sess CloudSession) e
 	return restrictCredentialPath(s.Path, 0o600)
 }
 
+const defaultHouseholdUUIDStr = "00000000-0000-4000-8000-000000000001"
+
+// ScopedCredentialKey 构造按家庭组隔离的米家凭据存储键（householdId:deviceId）。
+func ScopedCredentialKey(householdID, deviceID string) string {
+	hh := strings.TrimSpace(householdID)
+	dev := strings.TrimSpace(deviceID)
+	if hh == "" || dev == "" {
+		return dev
+	}
+	return hh + ":" + dev
+}
+
 // CloudRPCClient 抽象米家云端 RPC 调用，便于单元测试注入假实现。
 type CloudRPCClient interface {
 	CallDeviceRPC(ctx context.Context, sess CloudSession, deviceID, method string, params any) (json.RawMessage, error)
@@ -149,9 +161,10 @@ type CloudRPCClient interface {
 // CloudTransport 通过小米云端 RC4 RPC（/app/home/rpc/<did>）远程控制真实米家灯具，
 // 使云端部署在无法直连家庭局域网 UDP 54321 时也能操控家中真实设备。
 type CloudTransport struct {
-	deviceID string
-	client   CloudRPCClient
-	sessions CloudSessionStore
+	deviceID    string
+	householdID string
+	client      CloudRPCClient
+	sessions    CloudSessionStore
 
 	mu     sync.Mutex
 	closed bool
@@ -160,11 +173,30 @@ type CloudTransport struct {
 // NewCloudTransport 构造米家云控传输实现。
 func NewCloudTransport(binding device.Binding, client CloudRPCClient, sessions CloudSessionStore) *CloudTransport {
 	devID, _ := binding["deviceId"].(string)
+	hhID, _ := binding["householdId"].(string)
 	return &CloudTransport{
-		deviceID: strings.TrimSpace(devID),
-		client:   client,
-		sessions: sessions,
+		deviceID:    strings.TrimSpace(devID),
+		householdID: strings.TrimSpace(hhID),
+		client:      client,
+		sessions:    sessions,
 	}
+}
+
+func (t *CloudTransport) lookupSession(hhID, devID string) (CloudSession, bool) {
+	if t.sessions == nil || strings.TrimSpace(devID) == "" {
+		return CloudSession{}, false
+	}
+	hhID = strings.TrimSpace(hhID)
+	if hhID != "" {
+		if sess, ok := t.sessions.Session(ScopedCredentialKey(hhID, devID)); ok {
+			return sess, true
+		}
+		// 仅默认演示家庭兼容迁移前未带 householdId 前缀的旧凭据；新建家庭严格隔离。
+		if hhID != defaultHouseholdUUIDStr {
+			return CloudSession{}, false
+		}
+	}
+	return t.sessions.Session(devID)
 }
 
 func (t *CloudTransport) Probe(ctx context.Context, binding device.Binding) (device.ProbeResult, error) {
@@ -173,13 +205,18 @@ func (t *CloudTransport) Probe(ctx context.Context, binding device.Binding) (dev
 	if devID == "" {
 		devID = t.deviceID
 	}
+	hhID, _ := binding["householdId"].(string)
+	hhID = strings.TrimSpace(hhID)
+	if hhID == "" {
+		hhID = t.householdID
+	}
 	if devID == "" {
 		return device.ProbeResult{OK: false, Code: "VALIDATION_FAILED", Message: "缺少设备 deviceId"}, nil
 	}
 	if t.client == nil || t.sessions == nil {
 		return device.ProbeResult{OK: false, Code: "INTERNAL", Message: "米家云控传输未初始化"}, nil
 	}
-	sess, ok := t.sessions.Session(devID)
+	sess, ok := t.lookupSession(hhID, devID)
 	if !ok {
 		return device.ProbeResult{OK: false, Code: "AUTH_FAILED", Message: "缺少有效米家云会话，请通过米家扫码重新绑定设备"}, nil
 	}
@@ -202,7 +239,7 @@ func (t *CloudTransport) Send(ctx context.Context, command Command) (State, erro
 	if t.client == nil || t.sessions == nil {
 		return State{}, device.ErrUnavailable
 	}
-	sess, ok := t.sessions.Session(t.deviceID)
+	sess, ok := t.lookupSession(t.householdID, t.deviceID)
 	if !ok {
 		return State{}, device.NewValidationError("缺少有效米家云会话，请重新扫码绑定")
 	}

@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/policy"
+	itemstore "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 	storegen "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store/gen"
 )
 
@@ -46,16 +47,17 @@ const (
 
 // RunStepMessage 是经由 WS 广播的单个步骤进度事件，与 04-详细设计说明书 §3.2 对应。
 type RunStepMessage struct {
-	RunID      uuid.UUID
-	NodeID     string
-	Path       string
-	Alias      string
-	Status     string
-	Error      string
-	Note       string
-	RunStatus  string
-	StartedAt  *time.Time
-	FinishedAt *time.Time
+	HouseholdID uuid.UUID
+	RunID       uuid.UUID
+	NodeID      string
+	Path        string
+	Alias       string
+	Status      string
+	Error       string
+	Note        string
+	RunStatus   string
+	StartedAt   *time.Time
+	FinishedAt  *time.Time
 }
 
 type RunStepBroadcaster interface {
@@ -188,11 +190,36 @@ func (r *ModeRunner) lockForMode(modeID uuid.UUID) *sync.Mutex {
 }
 
 func (r *ModeRunner) ListModes(ctx context.Context) ([]storegen.Mode, error) {
-	return storegen.New(r.pool).ListModes(ctx)
+	hh := pgUUID(itemstore.HouseholdFrom(ctx))
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, name, definition, run_mode, enabled, created_by, created_at, updated_at
+		FROM mode
+		WHERE household_id = $1
+		ORDER BY created_at, id
+	`, hh)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]storegen.Mode, 0)
+	for rows.Next() {
+		var m storegen.Mode
+		if err := rows.Scan(&m.ID, &m.Name, &m.Definition, &m.RunMode, &m.Enabled, &m.CreatedBy, &m.CreatedAt, &m.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
 }
 
 func (r *ModeRunner) GetMode(ctx context.Context, id uuid.UUID) (storegen.Mode, error) {
-	m, err := storegen.New(r.pool).GetMode(ctx, pgUUID(id))
+	hh := pgUUID(itemstore.HouseholdFrom(ctx))
+	var m storegen.Mode
+	err := r.pool.QueryRow(ctx, `
+		SELECT id, name, definition, run_mode, enabled, created_by, created_at, updated_at
+		FROM mode
+		WHERE id = $1 AND household_id = $2
+	`, pgUUID(id), hh).Scan(&m.ID, &m.Name, &m.Definition, &m.RunMode, &m.Enabled, &m.CreatedBy, &m.CreatedAt, &m.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return storegen.Mode{}, ErrModeNotFound
 	}
@@ -236,14 +263,16 @@ func (r *ModeRunner) CreateMode(ctx context.Context, in ModeWriteInput) (storege
 	if err := ValidateModeDefinition(ctx, r.pool, in.Definition); err != nil {
 		return storegen.Mode{}, err
 	}
-	m, err := storegen.New(r.pool).InsertMode(ctx, storegen.InsertModeParams{
-		Name:       in.Name,
-		Definition: in.Definition,
-		RunMode:    in.RunMode,
-		Enabled:    in.Enabled,
-		CreatedBy:  pgUUID(in.CreatedBy),
-		CreatedAt:  pgTime(time.Now()),
-	})
+	hh := pgUUID(itemstore.HouseholdFrom(ctx))
+	now := pgTime(time.Now())
+	var m storegen.Mode
+	err = r.pool.QueryRow(ctx, `
+		INSERT INTO mode (household_id, name, definition, run_mode, enabled, created_by, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+		RETURNING id, name, definition, run_mode, enabled, created_by, created_at, updated_at
+	`, hh, in.Name, in.Definition, in.RunMode, in.Enabled, pgUUID(in.CreatedBy), now).Scan(
+		&m.ID, &m.Name, &m.Definition, &m.RunMode, &m.Enabled, &m.CreatedBy, &m.CreatedAt, &m.UpdatedAt,
+	)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return storegen.Mode{}, ErrModeNameConflict
@@ -261,14 +290,16 @@ func (r *ModeRunner) UpdateMode(ctx context.Context, id uuid.UUID, in ModeWriteI
 	if err := ValidateModeDefinition(ctx, r.pool, in.Definition); err != nil {
 		return storegen.Mode{}, err
 	}
-	m, err := storegen.New(r.pool).UpdateMode(ctx, storegen.UpdateModeParams{
-		ID:         pgUUID(id),
-		Name:       in.Name,
-		Definition: in.Definition,
-		RunMode:    in.RunMode,
-		Enabled:    in.Enabled,
-		UpdatedAt:  pgTime(time.Now()),
-	})
+	hh := pgUUID(itemstore.HouseholdFrom(ctx))
+	var m storegen.Mode
+	err = r.pool.QueryRow(ctx, `
+		UPDATE mode
+		SET name = $2, definition = $3, run_mode = $4, enabled = $5, updated_at = $6
+		WHERE id = $1 AND household_id = $7
+		RETURNING id, name, definition, run_mode, enabled, created_by, created_at, updated_at
+	`, pgUUID(id), in.Name, in.Definition, in.RunMode, in.Enabled, pgTime(time.Now()), hh).Scan(
+		&m.ID, &m.Name, &m.Definition, &m.RunMode, &m.Enabled, &m.CreatedBy, &m.CreatedAt, &m.UpdatedAt,
+	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return storegen.Mode{}, ErrModeNotFound
@@ -282,25 +313,35 @@ func (r *ModeRunner) UpdateMode(ctx context.Context, id uuid.UUID, in ModeWriteI
 }
 
 func (r *ModeRunner) DeleteMode(ctx context.Context, id uuid.UUID) error {
+	hh := pgUUID(itemstore.HouseholdFrom(ctx))
 	r.mu.Lock()
 	prevRunID, hasActive := r.activeByMode[id]
 	r.mu.Unlock()
 	if hasActive {
 		_, _ = r.Cancel(ctx, prevRunID)
 	}
-	rows, err := storegen.New(r.pool).DeleteMode(ctx, pgUUID(id))
+	tag, err := r.pool.Exec(ctx, `DELETE FROM mode WHERE id = $1 AND household_id = $2`, pgUUID(id), hh)
 	if err != nil {
 		return err
 	}
-	if rows == 0 {
+	if tag.RowsAffected() == 0 {
 		return ErrModeNotFound
 	}
 	return nil
 }
 
 func (r *ModeRunner) GetRun(ctx context.Context, runID uuid.UUID) (RunDetail, error) {
+	hh := pgUUID(itemstore.HouseholdFrom(ctx))
 	q := storegen.New(r.pool)
-	run, err := q.GetRun(ctx, pgUUID(runID))
+	var run storegen.Run
+	err := r.pool.QueryRow(ctx, `
+		SELECT id, mode_id, status, definition_snapshot, triggered_by, source, started_at, finished_at
+		FROM run
+		WHERE id = $1 AND household_id = $2
+	`, pgUUID(runID), hh).Scan(
+		&run.ID, &run.ModeID, &run.Status, &run.DefinitionSnapshot,
+		&run.TriggeredBy, &run.Source, &run.StartedAt, &run.FinishedAt,
+	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return RunDetail{}, ErrRunNotFound
 	}
@@ -335,11 +376,10 @@ func (r *ModeRunner) Start(ctx context.Context, modeID uuid.UUID, triggeredBy uu
 	if source == "" {
 		source = "manual"
 	}
+	hhID := itemstore.HouseholdFrom(ctx)
+	hhPG := pgUUID(hhID)
 	q := storegen.New(r.pool)
-	mode, err := q.GetMode(ctx, pgUUID(modeID))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return RunDetail{}, ErrModeNotFound
-	}
+	mode, err := r.GetMode(ctx, modeID)
 	if err != nil {
 		return RunDetail{}, err
 	}
@@ -387,15 +427,15 @@ func (r *ModeRunner) Start(ctx context.Context, modeID uuid.UUID, triggeredBy uu
 
 	runID := uuid.New()
 	now := time.Now()
-	run, err := q.InsertRun(ctx, storegen.InsertRunParams{
-		ID:                 pgUUID(runID),
-		ModeID:             pgUUID(modeID),
-		Status:             RunStatusRunning,
-		DefinitionSnapshot: mode.Definition,
-		TriggeredBy:        pgUUID(triggeredBy),
-		Source:             source,
-		StartedAt:          pgTime(now),
-	})
+	var run storegen.Run
+	err = r.pool.QueryRow(ctx, `
+		INSERT INTO run (id, household_id, mode_id, status, definition_snapshot, triggered_by, source, started_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		RETURNING id, mode_id, status, definition_snapshot, triggered_by, source, started_at, finished_at
+	`, pgUUID(runID), hhPG, pgUUID(modeID), RunStatusRunning, mode.Definition, pgUUID(triggeredBy), source, pgTime(now)).Scan(
+		&run.ID, &run.ModeID, &run.Status, &run.DefinitionSnapshot,
+		&run.TriggeredBy, &run.Source, &run.StartedAt, &run.FinishedAt,
+	)
 	if err != nil {
 		return RunDetail{}, err
 	}
@@ -416,7 +456,8 @@ func (r *ModeRunner) Start(ctx context.Context, modeID uuid.UUID, triggeredBy uu
 		steps = append(steps, st)
 	}
 
-	runCtx, cancel := context.WithTimeout(context.Background(), r.maxRunDuration)
+	bgCtx := itemstore.WithHousehold(context.Background(), hhID)
+	runCtx, cancel := context.WithTimeout(bgCtx, r.maxRunDuration)
 	ar := &activeRun{modeID: modeID, cancel: cancel, done: make(chan struct{})}
 	r.mu.Lock()
 	r.active[runID] = ar
@@ -449,18 +490,15 @@ func (r *ModeRunner) recordGuardRejectedRun(
 	source string,
 	reason string,
 ) (RunDetail, error) {
+	hhID := itemstore.HouseholdFrom(ctx)
+	hhPG := pgUUID(hhID)
 	q := storegen.New(r.pool)
 	runID := uuid.New()
 	now := time.Now()
-	_, err := q.InsertRun(ctx, storegen.InsertRunParams{
-		ID:                 pgUUID(runID),
-		ModeID:             pgUUID(modeID),
-		Status:             RunStatusRunning,
-		DefinitionSnapshot: definition,
-		TriggeredBy:        pgUUID(triggeredBy),
-		Source:             source,
-		StartedAt:          pgTime(now),
-	})
+	_, err := r.pool.Exec(ctx, `
+		INSERT INTO run (id, household_id, mode_id, status, definition_snapshot, triggered_by, source, started_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+	`, pgUUID(runID), hhPG, pgUUID(modeID), RunStatusRunning, definition, pgUUID(triggeredBy), source, pgTime(now))
 	if err != nil {
 		return RunDetail{}, err
 	}
@@ -472,15 +510,16 @@ func (r *ModeRunner) recordGuardRejectedRun(
 		return RunDetail{}, err
 	}
 	if err := r.saveAndBroadcast(ctx, RunStepMessage{
-		RunID:      runID,
-		NodeID:     GuardNodeID,
-		Path:       "000",
-		Alias:      "守卫条件检查",
-		Status:     StepStatusSkipped,
-		Error:      reason,
-		RunStatus:  RunStatusCancelled,
-		StartedAt:  &now,
-		FinishedAt: &now,
+		HouseholdID: hhID,
+		RunID:       runID,
+		NodeID:      GuardNodeID,
+		Path:        "000",
+		Alias:       "守卫条件检查",
+		Status:      StepStatusSkipped,
+		Error:       reason,
+		RunStatus:   RunStatusCancelled,
+		StartedAt:   &now,
+		FinishedAt:  &now,
 	}); err != nil {
 		return RunDetail{}, err
 	}
@@ -1112,6 +1151,12 @@ func (r *ModeRunner) saveAndBroadcast(ctx context.Context, msg RunStepMessage) e
 		return err
 	}
 	if r.broadcaster != nil {
+		if msg.HouseholdID == uuid.Nil {
+			var hh pgtype.UUID
+			if err := r.pool.QueryRow(ctx, `SELECT household_id FROM run WHERE id = $1`, pgUUID(msg.RunID)).Scan(&hh); err == nil && hh.Valid {
+				msg.HouseholdID = uuid.UUID(hh.Bytes)
+			}
+		}
 		r.broadcaster.BroadcastRunStep(msg)
 	}
 	return nil

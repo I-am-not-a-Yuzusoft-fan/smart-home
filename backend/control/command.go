@@ -58,6 +58,7 @@ type Broadcaster interface {
 }
 
 type StateMessage struct {
+	HouseholdID   uuid.UUID
 	ItemID        uuid.UUID
 	CapabilityKey string
 	Value         any
@@ -84,15 +85,80 @@ func (h *Handler) SetYields(store *YieldStore) {
 }
 
 func (h *Handler) ListLogs(ctx context.Context, limit int32) ([]storegen.ListCommandLogsRow, error) {
-	return storegen.New(h.pool).ListCommandLogs(ctx, limit)
+	hh := pgUUID(itemstore.HouseholdFrom(ctx))
+	rows, err := h.pool.Query(ctx, `
+		SELECT id, request_id, item_id, capability_key, target, status, error, error_code,
+		       source, created_by, created_at, completed_at, duration_ms
+		FROM command_log
+		WHERE household_id = $1
+		ORDER BY created_at DESC, id DESC
+		LIMIT $2
+	`, hh, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]storegen.ListCommandLogsRow, 0)
+	for rows.Next() {
+		var r storegen.ListCommandLogsRow
+		if err := rows.Scan(
+			&r.ID, &r.RequestID, &r.ItemID, &r.CapabilityKey, &r.Target, &r.Status,
+			&r.Error, &r.ErrorCode, &r.Source, &r.CreatedBy,
+			&r.CreatedAt, &r.CompletedAt, &r.DurationMs,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 func (h *Handler) ListStates(ctx context.Context, itemID uuid.UUID) ([]storegen.CapabilityState, error) {
-	return storegen.New(h.pool).ListStatesByItem(ctx, pgUUID(itemID))
+	hh := pgUUID(itemstore.HouseholdFrom(ctx))
+	rows, err := h.pool.Query(ctx, `
+		SELECT cs.item_id, cs.capability_key, cs.value, cs.source, cs.updated_at
+		FROM capability_state cs
+		JOIN item i ON i.id = cs.item_id
+		WHERE cs.item_id = $1 AND i.household_id = $2
+		ORDER BY cs.capability_key
+	`, pgUUID(itemID), hh)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]storegen.CapabilityState, 0)
+	for rows.Next() {
+		var s storegen.CapabilityState
+		if err := rows.Scan(&s.ItemID, &s.CapabilityKey, &s.Value, &s.Source, &s.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
 }
 
 func (h *Handler) ListAllStates(ctx context.Context) ([]storegen.CapabilityState, error) {
-	return storegen.New(h.pool).ListAllStates(ctx)
+	hh := pgUUID(itemstore.HouseholdFrom(ctx))
+	rows, err := h.pool.Query(ctx, `
+		SELECT cs.item_id, cs.capability_key, cs.value, cs.source, cs.updated_at
+		FROM capability_state cs
+		JOIN item i ON i.id = cs.item_id
+		WHERE i.household_id = $1
+		ORDER BY cs.item_id, cs.capability_key
+	`, hh)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]storegen.CapabilityState, 0)
+	for rows.Next() {
+		var s storegen.CapabilityState
+		if err := rows.Scan(&s.ItemID, &s.CapabilityKey, &s.Value, &s.Source, &s.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
 }
 
 func (h *Handler) ListHistory(ctx context.Context, itemID uuid.UUID, capabilityKey *string, limit int32) ([]storegen.StateHistory, error) {
@@ -139,8 +205,27 @@ func (h *Handler) CleanupRetention(ctx context.Context) (int64, int64, error) {
 	return itemstore.CleanupRetention(ctx, h.pool)
 }
 
+func insertCommandWithHousehold(
+	ctx context.Context,
+	tx pgx.Tx,
+	hh pgtype.UUID,
+	reqID, itemID pgtype.UUID,
+	capKey pgtype.Text,
+	target []byte,
+	status, source string,
+	createdBy pgtype.UUID,
+) error {
+	_, err := tx.Exec(ctx, `
+		INSERT INTO command_log (request_id, household_id, item_id, capability_key, target, status, source, created_by)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+	`, reqID, hh, itemID, capKey, target, status, source, createdBy)
+	return err
+}
+
 func (h *Handler) Handle(ctx context.Context, command Command) (CommandResult, error) {
 	q := storegen.New(h.pool)
+	hhID := itemstore.HouseholdFrom(ctx)
+	hhPG := pgUUID(hhID)
 	requestID := pgUUID(command.RequestID)
 	existing, err := q.GetCommandByRequestID(ctx, requestID)
 	switch {
@@ -153,7 +238,15 @@ func (h *Handler) Handle(ctx context.Context, command Command) (CommandResult, e
 		return CommandResult{}, err
 	}
 
-	item, err := q.GetItem(ctx, pgUUID(command.ItemID))
+	var item storegen.Item
+	err = h.pool.QueryRow(ctx, `
+		SELECT id, type_key, name, room_hash, x, y, rotation, status, attrs, wall_id, wall_offset, updated_at
+		FROM item
+		WHERE id = $1 AND household_id = $2
+	`, pgUUID(command.ItemID), hhPG).Scan(
+		&item.ID, &item.TypeKey, &item.Name, &item.RoomHash, &item.X, &item.Y,
+		&item.Rotation, &item.Status, &item.Attrs, &item.WallID, &item.WallOffset, &item.UpdatedAt,
+	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return CommandResult{}, &CommandError{Code: "NOT_FOUND", Message: "物品不存在"}
 	}
@@ -222,15 +315,7 @@ func (h *Handler) Handle(ctx context.Context, command Command) (CommandResult, e
 		defer func() { _ = tx.Rollback(ctx) }()
 		txq := q.WithTx(tx)
 		now := time.Now()
-		if _, err := txq.InsertCommand(ctx, storegen.InsertCommandParams{
-			RequestID:     pgUUID(command.RequestID),
-			ItemID:        pgUUID(command.ItemID),
-			CapabilityKey: pgText(command.CapabilityKey),
-			Target:        target,
-			Status:        "rejected",
-			Source:        source,
-			CreatedBy:     pgUUID(command.CreatedBy),
-		}); err != nil {
+		if err := insertCommandWithHousehold(ctx, tx, hhPG, requestID, pgUUID(command.ItemID), pgText(command.CapabilityKey), target, "rejected", source, pgUUID(command.CreatedBy)); err != nil {
 			return CommandResult{}, err
 		}
 		if err := txq.CompleteCommand(ctx, storegen.CompleteCommandParams{
@@ -298,15 +383,7 @@ func (h *Handler) Handle(ctx context.Context, command Command) (CommandResult, e
 					}
 					defer func() { _ = tx.Rollback(ctx) }()
 					txq := q.WithTx(tx)
-					if _, err := txq.InsertCommand(ctx, storegen.InsertCommandParams{
-						RequestID:     requestID,
-						ItemID:        pgUUID(command.ItemID),
-						CapabilityKey: pgText(command.CapabilityKey),
-						Target:        target,
-						Status:        "rejected",
-						Source:        source,
-						CreatedBy:     pgUUID(command.CreatedBy),
-					}); err != nil {
+					if err := insertCommandWithHousehold(ctx, tx, hhPG, requestID, pgUUID(command.ItemID), pgText(command.CapabilityKey), target, "rejected", source, pgUUID(command.CreatedBy)); err != nil {
 						return CommandResult{}, err
 					}
 					if err := txq.CompleteCommand(ctx, storegen.CompleteCommandParams{
@@ -338,16 +415,15 @@ func (h *Handler) Handle(ctx context.Context, command Command) (CommandResult, e
 	defer func() { _ = tx.Rollback(ctx) }()
 	txq := q.WithTx(tx)
 	startedAt := time.Now()
-	if _, err := txq.InsertCommand(ctx, storegen.InsertCommandParams{
-		RequestID:     requestID,
-		ItemID:        pgUUID(command.ItemID),
-		CapabilityKey: pgText(command.CapabilityKey),
-		Target:        target,
-		Status:        "failed",
-		Source:        source,
-		CreatedBy:     pgUUID(command.CreatedBy),
-	}); err != nil {
+	if err := insertCommandWithHousehold(ctx, tx, hhPG, requestID, pgUUID(command.ItemID), pgText(command.CapabilityKey), target, "failed", source, pgUUID(command.CreatedBy)); err != nil {
 		return CommandResult{}, err
+	}
+
+	binding := bindingOf(item.Attrs)
+	if len(binding) > 0 {
+		if _, hasHH := binding["householdId"]; !hasHH {
+			binding["householdId"] = hhID.String()
+		}
 	}
 
 	execCtx, cancel := context.WithTimeout(ctx, h.timeout)
@@ -355,7 +431,7 @@ func (h *Handler) Handle(ctx context.Context, command Command) (CommandResult, e
 	value, dispatchErr := h.adapter.Dispatch(execCtx, device.Command{
 		RequestID: command.RequestID, ItemID: command.ItemID,
 		CapabilityKey: command.CapabilityKey, Value: command.Value, Source: source,
-		Driver: typ.Driver.String, Binding: bindingOf(item.Attrs),
+		Driver: typ.Driver.String, Binding: binding,
 	})
 	if dispatchErr != nil {
 		status := "failed"
@@ -426,7 +502,8 @@ func (h *Handler) Handle(ctx context.Context, command Command) (CommandResult, e
 	}
 	if h.broadcaster != nil {
 		h.broadcaster.Broadcast(StateMessage{
-			ItemID: command.ItemID, CapabilityKey: command.CapabilityKey,
+			HouseholdID: hhID,
+			ItemID:      command.ItemID, CapabilityKey: command.CapabilityKey,
 			Value: value, Source: stateSource, UpdatedAt: completedAt,
 		})
 	}

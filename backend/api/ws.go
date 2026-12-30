@@ -10,8 +10,11 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/control"
+	itemstore "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 	storegen "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store/gen"
 )
 
@@ -42,10 +45,11 @@ type snapshotPayload struct {
 // 且连接在读库发送 snapshot 期间收到的增量必须先缓存在 pending 里，
 // 等 snapshot 写出后再按序补发，避免漏消息或误触发 seq 跳号。
 type client struct {
-	conn    *websocket.Conn
-	mu      sync.Mutex
-	ready   bool
-	pending []StateEnvelope
+	conn        *websocket.Conn
+	householdID uuid.UUID
+	mu          sync.Mutex
+	ready       bool
+	pending     []StateEnvelope
 }
 
 func (c *client) writeLocked(env StateEnvelope) error {
@@ -100,6 +104,7 @@ func (c *client) sendError(seq uint64, code, message string) {
 }
 
 type Hub struct {
+	pool    *pgxpool.Pool
 	queries *storegen.Queries
 	conns   sync.Map // *client -> struct{}
 	seq     atomic.Uint64
@@ -112,6 +117,11 @@ type Hub struct {
 
 func NewHub(queries *storegen.Queries) *Hub {
 	return &Hub{queries: queries}
+}
+
+// SetPool 注入数据库连接池以支持按家庭组隔离读取初始 WS 状态快照。
+func (h *Hub) SetPool(pool *pgxpool.Pool) {
+	h.pool = pool
 }
 
 // SetOnConnect 注册新客户端完成快照握手后的回调（例如立即触发一次真实设备状态轮询）。
@@ -134,13 +144,40 @@ func (h *Hub) HasSubscribers() bool {
 	return found
 }
 
+func (h *Hub) listHouseholdStates(ctx context.Context, hhID uuid.UUID) ([]storegen.CapabilityState, error) {
+	if h.pool != nil {
+		rows, err := h.pool.Query(ctx, `
+			SELECT cs.item_id, cs.capability_key, cs.value, cs.source, cs.updated_at
+			FROM capability_state cs
+			JOIN item i ON i.id = cs.item_id
+			WHERE i.household_id = $1
+			ORDER BY cs.item_id, cs.capability_key
+		`, pgtype.UUID{Bytes: hhID, Valid: true})
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		out := make([]storegen.CapabilityState, 0)
+		for rows.Next() {
+			var s storegen.CapabilityState
+			if err := rows.Scan(&s.ItemID, &s.CapabilityKey, &s.Value, &s.Source, &s.UpdatedAt); err != nil {
+				return nil, err
+			}
+			out = append(out, s)
+		}
+		return out, rows.Err()
+	}
+	return h.queries.ListAllStates(ctx)
+}
+
 func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{})
 	if err != nil {
 		return
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "")
-	c := &client{conn: conn}
+	hhID := itemstore.HouseholdFrom(r.Context())
+	c := &client{conn: conn, householdID: hhID}
 
 	// 在 broadcastMu 下先取 seq 并注册连接（此时 c.ready=false，新广播会进入 c.pending），
 	// 再读库拼快照：这样读库期间产生的 seq > snapshot.seq 增量绝不会丢失。
@@ -151,7 +188,7 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	h.broadcastMu.Unlock()
 	defer h.conns.Delete(c)
 
-	states, err := h.queries.ListAllStates(r.Context())
+	states, err := h.listHouseholdStates(r.Context(), hhID)
 	if err != nil {
 		c.sendError(seq, "INTERNAL", "读取快照失败")
 		return
@@ -197,9 +234,13 @@ type RunStepView struct {
 	FinishedAt *time.Time `json:"finishedAt,omitempty"`
 }
 
-// BroadcastRunStep 把场景步骤状态变化推给所有连接，与 state 共用同一单调 seq。
+// BroadcastRunStep 把场景步骤状态变化推给所属家庭的在线连接，与 state 共用同一单调 seq。
 func (h *Hub) BroadcastRunStep(message control.RunStepMessage) {
-	h.broadcast("run_step", RunStepView{
+	hhID := message.HouseholdID
+	if hhID == uuid.Nil {
+		hhID = itemstore.DefaultHouseholdID
+	}
+	h.broadcast(hhID, "run_step", RunStepView{
 		RunID:      message.RunID.String(),
 		NodeID:     message.NodeID,
 		Path:       message.Path,
@@ -213,9 +254,13 @@ func (h *Hub) BroadcastRunStep(message control.RunStepMessage) {
 	})
 }
 
-// Broadcast 把一次落库的结果推给所有连接。seq 在这里取号，保证与写出的顺序一致。
+// Broadcast 把一次落库的结果推给所属家庭的在线连接。seq 在这里取号，保证与写出的顺序一致。
 func (h *Hub) Broadcast(message control.StateMessage) {
-	h.broadcast("state", StateView{
+	hhID := message.HouseholdID
+	if hhID == uuid.Nil {
+		hhID = itemstore.DefaultHouseholdID
+	}
+	h.broadcast(hhID, "state", StateView{
 		ItemID:        message.ItemID.String(),
 		CapabilityKey: message.CapabilityKey,
 		Value:         message.Value,
@@ -224,13 +269,16 @@ func (h *Hub) Broadcast(message control.StateMessage) {
 	})
 }
 
-func (h *Hub) broadcast(msgType string, payload any) {
+func (h *Hub) broadcast(targetHousehold uuid.UUID, msgType string, payload any) {
 	h.broadcastMu.Lock()
 	defer h.broadcastMu.Unlock()
 	seq := h.seq.Add(1)
 	env := StateEnvelope{V: 1, Seq: seq, Type: msgType, Payload: payload}
 	h.conns.Range(func(key, _ any) bool {
 		c := key.(*client)
+		if c.householdID != targetHousehold {
+			return true
+		}
 		if err := c.send(env); err != nil {
 			h.conns.Delete(c)
 			_ = c.conn.Close(websocket.StatusNormalClosure, "")

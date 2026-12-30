@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/api/gen"
+	itemstore "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 )
 
 type accountKey struct{}
@@ -59,6 +60,10 @@ func (s *Server) Router() http.Handler {
 	r.Get("/api/sim/config", s.GetSimConfig)
 	r.Put("/api/sim/config", s.UpdateSimConfig)
 	r.Get("/api/wall/snapshot", s.GetWallSnapshot)
+	r.Post("/api/auth/register", s.Register)
+	r.Post("/api/household/bind", s.BindHousehold)
+	r.Post("/api/household/invite-token/rotate", s.RotateHouseholdInviteToken)
+	r.Get("/api/household/members", s.ListHouseholdMembers)
 	r.Get("/ws/state", func(w http.ResponseWriter, r *http.Request) {
 		if s.ws == nil {
 			writeError(w, http.StatusServiceUnavailable, gen.INTERNAL, "实时推送未就绪")
@@ -120,8 +125,15 @@ func logRequests(log interface {
 var publicPaths = map[string]bool{
 	"/api/healthz":       true,
 	"/api/auth/login":    true,
+	"/api/auth/register": true,
 	"/api/auth/logout":   true,
 	"/api/wall/snapshot": true,
+}
+
+var unboundMemberAllowedPaths = map[string]bool{
+	"/api/auth/me":        true,
+	"/api/auth/logout":    true,
+	"/api/household/bind": true,
 }
 
 func (s *Server) requireSession(next http.Handler) http.Handler {
@@ -156,7 +168,16 @@ func (s *Server) requireSession(next http.Handler) http.Handler {
 			writeError(w, http.StatusInternalServerError, gen.INTERNAL, "服务内部错误")
 			return
 		}
+		// 普通成员尚未绑定家庭时，禁止访问除身份查询/登出/绑定家庭外的任何系统接口
+		if _, multiHousehold := s.accounts.(HouseholdStore); multiHousehold && acct.HouseholdID == nil && !unboundMemberAllowedPaths[r.URL.Path] {
+			writeError(w, http.StatusForbidden, gen.FORBIDDEN, "请先绑定家庭组后再使用系统")
+			return
+		}
 		s.touchUserActivity(r.Context(), uuid.UUID(acct.ID), false)
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), accountKey{}, acct)))
+		ctx := context.WithValue(r.Context(), accountKey{}, acct)
+		if acct.HouseholdID != nil && *acct.HouseholdID != uuid.Nil {
+			ctx = itemstore.WithHousehold(ctx, *acct.HouseholdID)
+		}
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }

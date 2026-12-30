@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	storegen "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store/gen"
@@ -78,24 +79,26 @@ func readLayout(ctx context.Context, q rowReader, previous *LayoutSnapshot) (*La
 	if previous != nil {
 		sha = previous.sha
 	}
-	// 同一条 SQL 取得一致视图；相同底图只保留一份字节。
+	hh := pgtype.UUID{Bytes: HouseholdFrom(ctx), Valid: true}
+	// 同一条 SQL 取得当前家庭的一致视图；相同底图只保留一份字节。
 	err := q.QueryRow(ctx, `
  SELECT jsonb_build_object(
-  'corners',(SELECT COALESCE(jsonb_agg(c ORDER BY id),'[]') FROM corner c),
-  'walls',(SELECT COALESCE(jsonb_agg(w ORDER BY id),'[]') FROM wall w),
-  'openings',(SELECT COALESCE(jsonb_agg(o ORDER BY id),'[]') FROM opening o),
-  'rooms',(SELECT COALESCE(jsonb_agg(r ORDER BY polygon_hash),'[]') FROM room_name r),
+  'corners',(SELECT COALESCE(jsonb_agg(c ORDER BY id),'[]') FROM corner c WHERE c.household_id = $2),
+  'walls',(SELECT COALESCE(jsonb_agg(w ORDER BY id),'[]') FROM wall w WHERE w.household_id = $2),
+  'openings',(SELECT COALESCE(jsonb_agg(o ORDER BY o.id),'[]') FROM opening o JOIN wall w ON w.id = o.wall_id WHERE w.household_id = $2),
+  'rooms',(SELECT COALESCE(jsonb_agg(r ORDER BY polygon_hash),'[]') FROM room_name r WHERE r.household_id = $2),
   'items',(SELECT COALESCE(jsonb_agg((to_jsonb(i) - 'updated_at') ||
-     jsonb_build_object('attrs',i.attrs - 'binding') ORDER BY id),'[]') FROM item i),
-  'underlay',(SELECT to_jsonb(u) FROM (SELECT id,content_type,width_px,height_px,sha256,
-    cm_per_px,offset_x_cm,offset_y_cm,rotation_deg,opacity,visible,updated_at FROM plan_underlay) u)
+     jsonb_build_object('attrs',i.attrs - 'binding') ORDER BY id),'[]') FROM item i WHERE i.household_id = $2),
+  'underlay',(SELECT to_jsonb(u) FROM (SELECT id,household_id,content_type,width_px,height_px,sha256,
+    cm_per_px,offset_x_cm,offset_y_cm,rotation_deg,opacity,visible,updated_at FROM plan_underlay WHERE household_id = $2) u)
  )::text,
  (SELECT COALESCE(jsonb_object_agg(i.id,jsonb_build_object(
    'type_key',i.type_key,'binding',i.attrs->'binding','states',c.states)),'{}')
   FROM item i LEFT JOIN (SELECT item_id,jsonb_agg(cs) AS states FROM capability_state cs GROUP BY item_id) c
-  ON c.item_id=i.id),
- COALESCE((SELECT sha256 FROM plan_underlay),''),
- (SELECT bytes FROM plan_underlay WHERE sha256 <> $1)`, sha).Scan(&s.layout, &s.items, &s.sha, &s.image)
+  ON c.item_id=i.id
+  WHERE i.household_id = $2),
+ COALESCE((SELECT sha256 FROM plan_underlay WHERE household_id = $2),''),
+ (SELECT bytes FROM plan_underlay WHERE household_id = $2 AND sha256 <> $1)`, sha, hh).Scan(&s.layout, &s.items, &s.sha, &s.image)
 	if err != nil {
 		return nil, err
 	}
@@ -108,6 +111,7 @@ func readLayout(ctx context.Context, q rowReader, previous *LayoutSnapshot) (*La
 // RestoreLayout 在锁内校验版本并返回实际替换的快照，供下一步重做使用。
 func RestoreLayout(ctx context.Context, pool *pgxpool.Pool, expected, target *LayoutSnapshot) (*LayoutSnapshot, error) {
 	var current *LayoutSnapshot
+	hh := pgtype.UUID{Bytes: HouseholdFrom(ctx), Valid: true}
 	err := WithLayoutTx(ctx, pool, func(tx pgx.Tx) error {
 		var err error
 		current, err = readLayout(ctx, tx, expected)
@@ -118,7 +122,7 @@ func RestoreLayout(ctx context.Context, pool *pgxpool.Pool, expected, target *La
 			return ErrLayoutChanged
 		}
 
-		// 仅恢复变更的表，拖动家具时无需重建门窗、墙体或再次写入大图。
+		// 仅恢复当前家庭变更的表，拖动家具时无需重建门窗、墙体或再次写入大图。
 		var from, to map[string]json.RawMessage
 		if err := json.Unmarshal(current.layout, &from); err != nil {
 			return err
@@ -131,25 +135,25 @@ func RestoreLayout(ctx context.Context, pool *pgxpool.Pool, expected, target *La
 		rooms := changed("rooms")
 		batch := &pgx.Batch{}
 		if walls {
-			// 解除挂墙关系，避免级联删除仍存在的设备和实时状态。
-			batch.Queue(`UPDATE item SET wall_id=NULL,wall_offset=NULL WHERE wall_id IS NOT NULL`)
-			batch.Queue(`DELETE FROM wall`)
-			batch.Queue(`DELETE FROM corner`)
+			// 解除当前家庭挂墙关系，避免级联删除仍存在的设备和实时状态。
+			batch.Queue(`UPDATE item SET wall_id=NULL,wall_offset=NULL WHERE household_id=$1 AND wall_id IS NOT NULL`, hh)
+			batch.Queue(`DELETE FROM wall WHERE household_id=$1`, hh)
+			batch.Queue(`DELETE FROM corner WHERE household_id=$1`, hh)
 			batch.Queue(`INSERT INTO corner SELECT * FROM jsonb_populate_recordset(NULL::corner,$1)`, to["corners"])
 			batch.Queue(`INSERT INTO wall SELECT * FROM jsonb_populate_recordset(NULL::wall,$1)`, to["walls"])
 		}
 		if walls || changed("openings") {
 			if !walls {
-				batch.Queue(`DELETE FROM opening`)
+				batch.Queue(`DELETE FROM opening WHERE wall_id IN (SELECT id FROM wall WHERE household_id=$1)`, hh)
 			}
 			batch.Queue(`INSERT INTO opening SELECT * FROM jsonb_populate_recordset(NULL::opening,$1)`, to["openings"])
 		}
 		if rooms {
-			batch.Queue(`DELETE FROM room_name`)
+			batch.Queue(`DELETE FROM room_name WHERE household_id=$1`, hh)
 			batch.Queue(`INSERT INTO room_name SELECT * FROM jsonb_populate_recordset(NULL::room_name,$1)`, to["rooms"])
 		}
 		if walls || rooms || changed("items") {
-			batch.Queue(`DELETE FROM item WHERE id NOT IN (SELECT id FROM jsonb_populate_recordset(NULL::item,$1))`, to["items"])
+			batch.Queue(`DELETE FROM item WHERE household_id=$1 AND id NOT IN (SELECT id FROM jsonb_populate_recordset(NULL::item,$2))`, hh, to["items"])
 			batch.Queue(`INSERT INTO item SELECT (jsonb_populate_record(NULL::item,
   row_data || jsonb_build_object('updated_at',now()))).* FROM jsonb_array_elements($1) row_data
  ON CONFLICT (id) DO UPDATE SET name=excluded.name,room_hash=excluded.room_hash,
@@ -159,13 +163,14 @@ func RestoreLayout(ctx context.Context, pool *pgxpool.Pool, expected, target *La
  wall_id=excluded.wall_id,wall_offset=excluded.wall_offset,updated_at=excluded.updated_at`, to["items"])
 		}
 		if changed("underlay") {
-			batch.Queue(`DELETE FROM plan_underlay`)
+			batch.Queue(`DELETE FROM plan_underlay WHERE household_id=$1`, hh)
 			if target.sha != "" {
 				batch.Queue(`INSERT INTO plan_underlay SELECT * FROM jsonb_populate_record(NULL::plan_underlay,
  $1::jsonb || jsonb_build_object('bytes',$2::bytea))`, to["underlay"], target.image)
 			}
 		}
-		batch.Queue(`UPDATE plan_meta SET version=version+1,updated_at=now() WHERE id=1`)
+		batch.Queue(`INSERT INTO plan_meta (id, household_id, version, updated_at) VALUES (1, $1, 2, now())
+ ON CONFLICT (household_id) DO UPDATE SET version = plan_meta.version + 1, updated_at = now()`, hh)
 		if err := tx.SendBatch(ctx, batch).Close(); err != nil {
 			return err
 		}
@@ -176,7 +181,7 @@ func RestoreLayout(ctx context.Context, pool *pgxpool.Pool, expected, target *La
 				continue
 			}
 			if len(item.Binding) > 0 && string(item.Binding) != "null" {
-				if _, err := tx.Exec(ctx, `UPDATE item SET attrs=jsonb_set(attrs,'{binding}',$2::jsonb) WHERE id=$1`, id, item.Binding); err != nil {
+				if _, err := tx.Exec(ctx, `UPDATE item SET attrs=jsonb_set(attrs,'{binding}',$2::jsonb) WHERE id=$1 AND household_id=$3`, id, item.Binding, hh); err != nil {
 					return err
 				}
 			}

@@ -3,8 +3,26 @@ import { fetchApi } from './planSession.ts'
 // 与后端契约对齐的最小客户端。
 // 只用浏览器原生 fetch：Cookie 由浏览器自动携带（同源代理），不碰 localStorage。
 
-/** 会话用户，字段与 openapi.yaml 的 SessionUser 一致。 */
+/** 会话用户，包含所属家庭组与管理员邀请码（仅管理员可见）。 */
 export type SessionUser = {
+  id: string
+  username: string
+  displayName: string
+  role: 'admin' | 'member'
+  householdId?: string | null
+  householdName?: string
+  inviteToken?: string
+}
+
+export type RegisterInput = {
+  username: string
+  password: string
+  displayName?: string
+  role: 'admin' | 'member'
+  householdName?: string
+}
+
+export type HouseholdMember = {
   id: string
   username: string
   displayName: string
@@ -76,6 +94,30 @@ export const login = (username: string, password: string) =>
     method: 'POST',
     body: JSON.stringify({ username, password }),
   })
+
+/** 注册新账号（管理员自动建家庭并生成绑定码；普通成员注册后需先绑定家庭）。 */
+export const register = (input: RegisterInput) =>
+  request<SessionUser>('/api/auth/register', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+
+/** 普通成员通过管理员生成的家庭绑定码加入对应家庭组。 */
+export const bindHousehold = (inviteToken: string) =>
+  request<SessionUser>('/api/household/bind', {
+    method: 'POST',
+    body: JSON.stringify({ inviteToken }),
+  })
+
+/** 管理员刷新家庭绑定码（旧绑定码立即失效）。 */
+export const rotateInviteToken = () =>
+  request<{ inviteToken: string }>('/api/household/invite-token/rotate', {
+    method: 'POST',
+  })
+
+/** 列出当前家庭组内成员。 */
+export const listHouseholdMembers = () =>
+  request<{ members: HouseholdMember[] }>('/api/household/members')
 
 /** 清除会话。 */
 export const logout = () => request<void>('/api/auth/logout', { method: 'POST' })

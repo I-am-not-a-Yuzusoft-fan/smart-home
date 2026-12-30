@@ -34,18 +34,20 @@ func (s *ButlerStore) ListRecentOkCommands(ctx context.Context, days int) ([]But
 	if days <= 0 {
 		days = 30
 	}
+	hh := pgtype.UUID{Bytes: HouseholdFrom(ctx), Valid: true}
 	rows, err := s.pool.Query(ctx, `
 		SELECT cl.item_id, i.name, COALESCE(rn.name, ''), cl.capability_key, cl.target, cl.created_at
 		FROM command_log cl
-		JOIN item i ON i.id = cl.item_id
-		LEFT JOIN room_name rn ON rn.polygon_hash = i.room_hash
-		WHERE cl.status = 'ok'
+		JOIN item i ON i.id = cl.item_id AND i.household_id = $2
+		LEFT JOIN room_name rn ON rn.polygon_hash = i.room_hash AND rn.household_id = i.household_id
+		WHERE cl.household_id = $2
+		  AND cl.status = 'ok'
 		  AND cl.item_id IS NOT NULL
 		  AND cl.capability_key IS NOT NULL
 		  AND cl.created_at >= now() - make_interval(days => $1)
 		ORDER BY cl.created_at DESC
 		LIMIT 1000
-	`, days)
+	`, days, hh)
 	if err != nil {
 		return nil, err
 	}

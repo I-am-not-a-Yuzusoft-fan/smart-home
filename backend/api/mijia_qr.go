@@ -150,10 +150,12 @@ func (s *Server) BindMijiaItem(w http.ResponseWriter, r *http.Request, id openap
 	if len(existing.Attrs) > 0 {
 		_ = json.Unmarshal(existing.Attrs, &attrsMap)
 	}
+	hhID := itemstore.HouseholdFrom(r.Context()).String()
 	binding := map[string]string{
-		"model":    chosen.Model,
-		"deviceId": chosen.DeviceID,
-		"ip":       ip,
+		"model":       chosen.Model,
+		"deviceId":    chosen.DeviceID,
+		"ip":          ip,
+		"householdId": hhID,
 	}
 	attrsMap[control.BindingAttrsKey] = binding
 	attrsJSON, err := json.Marshal(attrsMap)
@@ -171,16 +173,17 @@ func (s *Server) BindMijiaItem(w http.ResponseWriter, r *http.Request, id openap
 		return
 	}
 
-	// 只合并写入选中设备的 32 位十六进制 token 到本地未入库凭据文件（0600 权限），不记日志。
-	if err := s.mijiaTokens.SetToken(chosen.DeviceID, chosen.Token); err != nil {
+	credKey := mijialan.ScopedCredentialKey(hhID, chosen.DeviceID)
+	// 只合并写入选中设备的 32 位十六进制 token 到按家庭隔离的凭据存储（不记日志）。
+	if err := s.mijiaTokens.SetToken(credKey, chosen.Token); err != nil {
 		s.log.ErrorContext(r.Context(), "写入本地米家凭据文件失败", "err", err)
 		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "保存本地设备凭据失败")
 		return
 	}
-	// 若启用了米家云控存储，同时保存该设备对应的云端 RPC 会话（不入库、不返回前端）。
+	// 若启用了米家云控存储，同时保存该设备对应的云端 RPC 会话（按家庭隔离、不返回前端）。
 	if s.mijiaCloudSessions != nil {
 		if cloudSess, ok := s.mijiaQR.PeekCloudSession(body.SessionID, acct.ID.String()); ok {
-			if err := s.mijiaCloudSessions.SetSession(chosen.DeviceID, cloudSess); err != nil {
+			if err := s.mijiaCloudSessions.SetSession(credKey, cloudSess); err != nil {
 				s.log.WarnContext(r.Context(), "保存米家云控会话失败", "err", err)
 			}
 		}
@@ -192,9 +195,10 @@ func (s *Server) BindMijiaItem(w http.ResponseWriter, r *http.Request, id openap
 	probeOut := probeResponse{OK: false, Code: "INTERNAL", Message: "当前设备层不支持连接探测"}
 	if prober, ok := s.commands.(ItemProber); ok {
 		bindingAny := map[string]any{
-			"model":    binding["model"],
-			"deviceId": binding["deviceId"],
-			"ip":       binding["ip"],
+			"model":       binding["model"],
+			"deviceId":    binding["deviceId"],
+			"ip":          binding["ip"],
+			"householdId": hhID,
 		}
 		if outcome, probeErr := prober.Probe(r.Context(), driver, bindingAny); probeErr == nil {
 			probeOut = probeResponse{OK: outcome.OK, Code: outcome.Code, Message: outcome.Message}

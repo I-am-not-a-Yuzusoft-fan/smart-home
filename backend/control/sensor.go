@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	storegen "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store/gen"
@@ -49,28 +50,39 @@ func (r *SensorReporter) now() time.Time {
 func (r *SensorReporter) apply(ctx context.Context, simTime time.Time) error {
 	now := time.Now()
 	q := storegen.New(r.pool)
-	items, err := q.ListItems(ctx, storegen.ListItemsParams{})
+	rows, err := r.pool.Query(ctx, `SELECT id, type_key, household_id FROM item WHERE type_key IN ('sensor_th', 'sensor_lux', 'sensor_pir')`)
 	if err != nil {
 		return err
 	}
+	defer rows.Close()
 
 	updates := make([]sensorUpdate, 0)
-	for _, item := range items {
-		switch item.TypeKey {
+	for rows.Next() {
+		var id, hh pgtype.UUID
+		var typeKey string
+		if err := rows.Scan(&id, &typeKey, &hh); err != nil {
+			return err
+		}
+		itemID := uuid.UUID(id.Bytes)
+		hhID := uuid.UUID(hh.Bytes)
+		switch typeKey {
 		case "sensor_th":
 			// 日内正弦：9 点 25℃，15 点 28℃，凌晨 3 点 22℃；每小时约 0.8℃，
 			// 这样 tick 一小时在任一时段都能看出变化（旧实现按「当天第几分钟」线性衰减，白天会饱和）。
 			temp := math.Round(dailyCurveAt(simTime, 25, 3)*10) / 10
 			humidity := math.Round(dailyCurveAt(simTime, 55, -12)*10) / 10
 			updates = append(updates,
-				sensorUpdate{itemID: uuid.UUID(item.ID.Bytes), key: "temperature", value: temp},
-				sensorUpdate{itemID: uuid.UUID(item.ID.Bytes), key: "humidity", value: humidity},
+				sensorUpdate{householdID: hhID, itemID: itemID, key: "temperature", value: temp},
+				sensorUpdate{householdID: hhID, itemID: itemID, key: "humidity", value: humidity},
 			)
 		case "sensor_lux":
-			updates = append(updates, sensorUpdate{itemID: uuid.UUID(item.ID.Bytes), key: "illuminance", value: illuminanceAt(simTime)})
+			updates = append(updates, sensorUpdate{householdID: hhID, itemID: itemID, key: "illuminance", value: illuminanceAt(simTime)})
 		case "sensor_pir":
-			updates = append(updates, sensorUpdate{itemID: uuid.UUID(item.ID.Bytes), key: "occupied", value: occupiedWindowAt(simTime)})
+			updates = append(updates, sensorUpdate{householdID: hhID, itemID: itemID, key: "occupied", value: occupiedWindowAt(simTime)})
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
 	}
 
 	tx, err := r.pool.Begin(ctx)
@@ -117,7 +129,8 @@ func (r *SensorReporter) apply(ctx context.Context, simTime time.Time) error {
 	if r.broadcaster != nil {
 		for _, update := range updates {
 			r.broadcaster.Broadcast(StateMessage{
-				ItemID: update.itemID, CapabilityKey: update.key,
+				HouseholdID: update.householdID,
+				ItemID:      update.itemID, CapabilityKey: update.key,
 				Value: update.value, Source: "device", UpdatedAt: now,
 			})
 		}
@@ -126,9 +139,10 @@ func (r *SensorReporter) apply(ctx context.Context, simTime time.Time) error {
 }
 
 type sensorUpdate struct {
-	itemID uuid.UUID
-	key    string
-	value  any
+	householdID uuid.UUID
+	itemID      uuid.UUID
+	key         string
+	value       any
 }
 
 func hourOfDayAt(t time.Time) float64 {

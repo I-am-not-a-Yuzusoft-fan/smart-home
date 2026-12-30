@@ -1,24 +1,33 @@
-import { AlertCircle, Home, KeyRound, Loader2, Shield, User } from 'lucide-react'
+import { AlertCircle, Home, KeyRound, Loader2, Shield, User, UserPlus } from 'lucide-react'
 import { useState, type FormEvent } from 'react'
 import { toast } from 'sonner'
-import { ApiError, login, type SessionUser } from '../api/client.ts'
+import { ApiError, login, register, type SessionUser } from '../api/client.ts'
 import { Badge } from '../components/ui/badge.tsx'
 import { Button } from '../components/ui/button.tsx'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card.tsx'
 import { Input } from '../components/ui/input.tsx'
 import { Label } from '../components/ui/label.tsx'
+import { cn } from '../lib/utils.ts'
 
 type Props = {
   onSignedIn: (user: SessionUser) => void
   notice: string | null
 }
 
+type AuthTab = 'login' | 'register'
+
 /**
- * 登录页：使用统一 Design Tokens 与表单原语，并提供演示账号一键填入。
+ * 登录 / 注册页：
+ * - 登录：支持输入任意家庭账号，并提供默认演示家庭（zhang / li）一键填入；
+ * - 注册：可选管理员（自动建新家庭并生成绑定码）或普通成员（注册后需先绑定家庭码）。
  */
 export default function LoginPage({ onSignedIn, notice }: Props) {
+  const [tab, setTab] = useState<AuthTab>('login')
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
+  const [displayName, setDisplayName] = useState('')
+  const [role, setRole] = useState<'admin' | 'member'>('admin')
+  const [householdName, setHouseholdName] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
 
@@ -27,12 +36,28 @@ export default function LoginPage({ onSignedIn, notice }: Props) {
     setError(null)
     setSubmitting(true)
     try {
-      const me = await login(username.trim(), password)
-      toast.success(`欢迎回来，${me.displayName || me.username}`)
-      onSignedIn(me)
+      if (tab === 'login') {
+        const me = await login(username.trim(), password)
+        toast.success(`欢迎回来，${me.displayName || me.username}`)
+        onSignedIn(me)
+      } else {
+        const me = await register({
+          username: username.trim(),
+          password,
+          displayName: displayName.trim() || undefined,
+          role,
+          householdName: role === 'admin' ? householdName.trim() || undefined : undefined,
+        })
+        if (role === 'admin') {
+          toast.success(`管理员账号已创建，家庭绑定码：${me.inviteToken ?? ''}`)
+        } else {
+          toast.success('普通成员账号已创建，请先输入家庭绑定码加入家庭')
+        }
+        onSignedIn(me)
+      }
     } catch (err) {
       if (err instanceof ApiError) {
-        setError(err.status === 401 ? '用户名或口令错误' : err.message)
+        setError(tab === 'login' && err.status === 401 ? '用户名或口令错误' : err.message)
       } else {
         setError('网络异常，请稍后重试')
       }
@@ -42,6 +67,7 @@ export default function LoginPage({ onSignedIn, notice }: Props) {
   }
 
   function fillDemo(user: string, pass: string) {
+    setTab('login')
     setUsername(user)
     setPassword(pass)
     setError(null)
@@ -64,10 +90,45 @@ export default function LoginPage({ onSignedIn, notice }: Props) {
             <Badge variant="accent">智能家居可视化中枢</Badge>
           </div>
           <div>
-            <CardTitle className="text-xl">欢迎登录</CardTitle>
+            <CardTitle className="text-xl">{tab === 'login' ? '欢迎登录' : '注册新账号'}</CardTitle>
             <CardDescription className="mt-1 text-sm">
-              使用家庭账号登录，进入平面图实时控制与场景编排
+              {tab === 'login'
+                ? '使用家庭账号登录，进入所属家庭的平面图与设备控制'
+                : '管理员自动创建独立家庭并生成绑定码；普通成员需先绑定家庭'}
             </CardDescription>
+          </div>
+
+          <div className="grid grid-cols-2 rounded-[var(--radius-md)] border border-border-default bg-bg-subtle p-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                setTab('login')
+                setError(null)
+              }}
+              className={cn(
+                'cursor-pointer rounded-[var(--radius-sm)] py-1.5 text-xs font-medium transition-all',
+                tab === 'login'
+                  ? 'bg-bg-surface text-accent shadow-[var(--shadow-sm)]'
+                  : 'text-text-muted hover:text-text-primary',
+              )}
+            >
+              账号登录
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTab('register')
+                setError(null)
+              }}
+              className={cn(
+                'cursor-pointer rounded-[var(--radius-sm)] py-1.5 text-xs font-medium transition-all',
+                tab === 'register'
+                  ? 'bg-bg-surface text-accent shadow-[var(--shadow-sm)]'
+                  : 'text-text-muted hover:text-text-primary',
+              )}
+            >
+              注册账号
+            </button>
           </div>
         </CardHeader>
 
@@ -83,6 +144,46 @@ export default function LoginPage({ onSignedIn, notice }: Props) {
           )}
 
           <form onSubmit={onSubmit} className="space-y-4">
+            {tab === 'register' && (
+              <div className="space-y-1.5">
+                <Label>账号类型</Label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setRole('admin')}
+                    className={cn(
+                      'flex cursor-pointer flex-col items-start gap-1 rounded-[var(--radius-md)] border p-2.5 text-left transition-all',
+                      role === 'admin'
+                        ? 'border-accent bg-accent-soft/60 text-text-primary'
+                        : 'border-border-default bg-bg-surface text-text-secondary hover:border-border-strong',
+                    )}
+                  >
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
+                      <Shield className="h-3.5 w-3.5 text-accent" />
+                      管理员账号
+                    </span>
+                    <span className="text-[11px] text-text-muted">创建独立家庭并生成绑定码</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRole('member')}
+                    className={cn(
+                      'flex cursor-pointer flex-col items-start gap-1 rounded-[var(--radius-md)] border p-2.5 text-left transition-all',
+                      role === 'member'
+                        ? 'border-accent bg-accent-soft/60 text-text-primary'
+                        : 'border-border-default bg-bg-surface text-text-secondary hover:border-border-strong',
+                    )}
+                  >
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold">
+                      <User className="h-3.5 w-3.5 text-accent" />
+                      普通成员
+                    </span>
+                    <span className="text-[11px] text-text-muted">凭绑定码加入已有家庭</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="space-y-1.5">
               <Label htmlFor="login-username">用户名</Label>
               <div className="relative">
@@ -92,12 +193,36 @@ export default function LoginPage({ onSignedIn, notice }: Props) {
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                   autoComplete="username"
-                  placeholder="请输入家庭账号"
+                  placeholder={tab === 'register' ? '2-32 位字母、数字、下划线' : '请输入家庭账号'}
                   required
                   className="pl-9"
                 />
               </div>
             </div>
+
+            {tab === 'register' && (
+              <div className="space-y-1.5">
+                <Label htmlFor="register-display-name">昵称（可选）</Label>
+                <Input
+                  id="register-display-name"
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  placeholder="例如：张先生 / 小李"
+                />
+              </div>
+            )}
+
+            {tab === 'register' && role === 'admin' && (
+              <div className="space-y-1.5">
+                <Label htmlFor="register-household-name">家庭名称（可选）</Label>
+                <Input
+                  id="register-household-name"
+                  value={householdName}
+                  onChange={(e) => setHouseholdName(e.target.value)}
+                  placeholder="例如：温馨小家（留空自动命名）"
+                />
+              </div>
+            )}
 
             <div className="space-y-1.5">
               <Label htmlFor="login-password">口令</Label>
@@ -108,9 +233,10 @@ export default function LoginPage({ onSignedIn, notice }: Props) {
                   type="password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  autoComplete="current-password"
-                  placeholder="请输入登录口令"
+                  autoComplete={tab === 'login' ? 'current-password' : 'new-password'}
+                  placeholder={tab === 'register' ? '至少 6 位登录口令' : '请输入登录口令'}
                   required
+                  minLength={tab === 'register' ? 6 : undefined}
                   className="pl-9"
                 />
               </div>
@@ -130,16 +256,21 @@ export default function LoginPage({ onSignedIn, notice }: Props) {
               {submitting ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  登录中…
+                  {tab === 'login' ? '登录中…' : '正在创建账号…'}
                 </>
-              ) : (
+              ) : tab === 'login' ? (
                 '进入智能家居工作台'
+              ) : (
+                <>
+                  <UserPlus className="h-4 w-4" />
+                  {role === 'admin' ? '创建管理员账号并建家' : '创建普通成员账号'}
+                </>
               )}
             </Button>
           </form>
 
           <div className="space-y-2 border-t border-border-default pt-4">
-            <p className="text-xs font-medium text-text-muted">演示账号（点击一键填入）</p>
+            <p className="text-xs font-medium text-text-muted">默认演示家庭账号（点击一键填入）</p>
             <div className="grid grid-cols-2 gap-2">
               <Button
                 type="button"
@@ -163,10 +294,7 @@ export default function LoginPage({ onSignedIn, notice }: Props) {
               </Button>
             </div>
             <div className="pt-1 text-center">
-              <a
-                href="/wall"
-                className="text-xs text-accent hover:underline"
-              >
+              <a href="/wall" className="text-xs text-accent hover:underline">
                 免登录进入只读挂墙大屏 (/wall) →
               </a>
             </div>

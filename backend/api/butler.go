@@ -749,17 +749,18 @@ func (s *Server) dismissButlerSuggestionKey(w http.ResponseWriter, r *http.Reque
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// butlerWhitelistCache 缓存当前户型的可控制设备白名单；
+// butlerWhitelistCache 按家庭组隔离缓存当前户型的可控制设备白名单；
 // 任何家具/设备、类型模板或房间名发生变更时自动失效并在下次解析时重建。
 type butlerWhitelistCache struct {
 	mu      sync.RWMutex
-	valid   bool
 	version uint64
-	devices []policy.DeviceSnapshot
+	entries map[uuid.UUID][]policy.DeviceSnapshot
 }
 
 func newButlerWhitelistCache() *butlerWhitelistCache {
-	return &butlerWhitelistCache{}
+	return &butlerWhitelistCache{
+		entries: make(map[uuid.UUID][]policy.DeviceSnapshot),
+	}
 }
 
 func (s *Server) invalidateButlerWhitelist() {
@@ -767,9 +768,8 @@ func (s *Server) invalidateButlerWhitelist() {
 		return
 	}
 	s.butlerWhitelist.mu.Lock()
-	s.butlerWhitelist.valid = false
 	s.butlerWhitelist.version++
-	s.butlerWhitelist.devices = nil
+	s.butlerWhitelist.entries = make(map[uuid.UUID][]policy.DeviceSnapshot)
 	s.butlerWhitelist.mu.Unlock()
 }
 
@@ -777,10 +777,11 @@ func (s *Server) getButlerWhitelist(ctx context.Context) ([]policy.DeviceSnapsho
 	if s.butlerWhitelist == nil {
 		return s.buildDeviceSnapshots(ctx)
 	}
+	hhID := itemstore.HouseholdFrom(ctx)
 	s.butlerWhitelist.mu.RLock()
-	if s.butlerWhitelist.valid {
-		out := make([]policy.DeviceSnapshot, len(s.butlerWhitelist.devices))
-		copy(out, s.butlerWhitelist.devices)
+	if cached, ok := s.butlerWhitelist.entries[hhID]; ok {
+		out := make([]policy.DeviceSnapshot, len(cached))
+		copy(out, cached)
 		s.butlerWhitelist.mu.RUnlock()
 		return out, nil
 	}
@@ -797,8 +798,10 @@ func (s *Server) getButlerWhitelist(ctx context.Context) ([]policy.DeviceSnapsho
 	if s.butlerWhitelist.version == versionBefore {
 		stored := make([]policy.DeviceSnapshot, len(fresh))
 		copy(stored, fresh)
-		s.butlerWhitelist.devices = stored
-		s.butlerWhitelist.valid = true
+		if s.butlerWhitelist.entries == nil {
+			s.butlerWhitelist.entries = make(map[uuid.UUID][]policy.DeviceSnapshot)
+		}
+		s.butlerWhitelist.entries[hhID] = stored
 	}
 	s.butlerWhitelist.mu.Unlock()
 	return fresh, nil

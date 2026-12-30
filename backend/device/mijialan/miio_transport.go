@@ -38,11 +38,12 @@ type MiIOConfig struct {
 // 每次操作直接与设备握手并加解密 JSON-RPC，不依赖小米云；token 仅按 deviceId
 // 从本地 TokenStore 读取，不进入日志或返回体。
 type MiIOTransport struct {
-	ip       string
-	deviceID string
-	tokens   TokenStore
-	port     int
-	timeout  time.Duration
+	ip          string
+	deviceID    string
+	householdID string
+	tokens      TokenStore
+	port        int
+	timeout     time.Duration
 
 	mu     sync.Mutex
 	closed bool
@@ -53,6 +54,7 @@ type MiIOTransport struct {
 func NewMiIOTransport(binding device.Binding, tokens TokenStore, cfg MiIOConfig) *MiIOTransport {
 	ip, _ := binding["ip"].(string)
 	devID, _ := binding["deviceId"].(string)
+	hhID, _ := binding["householdId"].(string)
 	port := cfg.Port
 	if port <= 0 {
 		port = defaultMiIOPort
@@ -62,11 +64,12 @@ func NewMiIOTransport(binding device.Binding, tokens TokenStore, cfg MiIOConfig)
 		timeout = defaultMiIOTimeout
 	}
 	return &MiIOTransport{
-		ip:       strings.TrimSpace(ip),
-		deviceID: strings.TrimSpace(devID),
-		tokens:   tokens,
-		port:     port,
-		timeout:  timeout,
+		ip:          strings.TrimSpace(ip),
+		deviceID:    strings.TrimSpace(devID),
+		householdID: strings.TrimSpace(hhID),
+		tokens:      tokens,
+		port:        port,
+		timeout:     timeout,
 	}
 }
 
@@ -84,7 +87,12 @@ func (t *MiIOTransport) Probe(ctx context.Context, binding device.Binding) (devi
 	if devID == "" {
 		devID = t.deviceID
 	}
-	tokenBytes, ok := t.lookupToken(devID)
+	hhID, _ := binding["householdId"].(string)
+	hhID = strings.TrimSpace(hhID)
+	if hhID == "" {
+		hhID = t.householdID
+	}
+	tokenBytes, ok := t.lookupToken(hhID, devID)
 	if !ok {
 		return device.ProbeResult{OK: false, Code: "AUTH_FAILED", Message: "缺少有效本地 miIO token，请先扫码绑定或检查凭据文件"}, nil
 	}
@@ -109,7 +117,7 @@ func (t *MiIOTransport) Send(ctx context.Context, command Command) (State, error
 	if net.ParseIP(t.ip) == nil {
 		return State{}, device.NewValidationError("IP 格式不正确")
 	}
-	tokenBytes, ok := t.lookupToken(t.deviceID)
+	tokenBytes, ok := t.lookupToken(t.householdID, t.deviceID)
 	if !ok {
 		return State{}, device.NewValidationError("缺少有效本地 miIO token")
 	}
@@ -150,11 +158,21 @@ func (t *MiIOTransport) Close() error {
 	return nil
 }
 
-func (t *MiIOTransport) lookupToken(deviceID string) ([]byte, bool) {
+func (t *MiIOTransport) lookupToken(hhID, deviceID string) ([]byte, bool) {
 	if t.tokens == nil || strings.TrimSpace(deviceID) == "" {
 		return nil, false
 	}
-	raw, ok := t.tokens.Token(deviceID)
+	hhID = strings.TrimSpace(hhID)
+	var raw string
+	var ok bool
+	if hhID != "" {
+		raw, ok = t.tokens.Token(ScopedCredentialKey(hhID, deviceID))
+		if !ok && hhID == defaultHouseholdUUIDStr {
+			raw, ok = t.tokens.Token(deviceID)
+		}
+	} else {
+		raw, ok = t.tokens.Token(deviceID)
+	}
 	if !ok {
 		return nil, false
 	}

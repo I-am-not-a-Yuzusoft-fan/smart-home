@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device"
@@ -50,10 +51,6 @@ func (p *DevicePoller) Poll(ctx context.Context) error {
 	defer p.running.Unlock()
 
 	q := storegen.New(p.pool)
-	items, err := q.ListItems(ctx, storegen.ListItemsParams{})
-	if err != nil {
-		return err
-	}
 	types, err := q.ListItemTypes(ctx)
 	if err != nil {
 		return err
@@ -65,11 +62,38 @@ func (p *DevicePoller) Poll(ctx context.Context) error {
 		}
 	}
 
+	type polledItem struct {
+		id          uuid.UUID
+		householdID uuid.UUID
+		typeKey     string
+		attrs       json.RawMessage
+	}
+	rows, err := p.pool.Query(ctx, `SELECT id, household_id, type_key, attrs FROM item`)
+	if err != nil {
+		return err
+	}
+	var items []polledItem
+	for rows.Next() {
+		var id, hh pgtype.UUID
+		var it polledItem
+		if err := rows.Scan(&id, &hh, &it.typeKey, &it.attrs); err != nil {
+			rows.Close()
+			return err
+		}
+		it.id = uuid.UUID(id.Bytes)
+		it.householdID = uuid.UUID(hh.Bytes)
+		items = append(items, it)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
 	for _, item := range items {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		driverName := driverByType[item.TypeKey]
+		driverName := driverByType[item.typeKey]
 		if driverName == "" || driverName == "simulator" {
 			continue
 		}
@@ -81,9 +105,12 @@ func (p *DevicePoller) Poll(ctx context.Context) error {
 		if !ok {
 			continue
 		}
-		binding := bindingOf(item.Attrs)
+		binding := bindingOf(item.attrs)
 		if len(binding) == 0 {
 			continue
+		}
+		if _, hasHH := binding["householdId"]; !hasHH && item.householdID != uuid.Nil {
+			binding["householdId"] = item.householdID.String()
 		}
 
 		pollCtx, cancel := context.WithTimeout(ctx, p.timeout)
@@ -97,15 +124,14 @@ func (p *DevicePoller) Poll(ctx context.Context) error {
 			continue
 		}
 
-		itemID := uuid.UUID(item.ID.Bytes)
-		if err := p.applyReportedState(ctx, itemID, reported); err != nil && p.log != nil {
-			p.log.WarnContext(ctx, "同步设备轮询状态失败", "itemId", itemID.String(), "err", err)
+		if err := p.applyReportedState(ctx, item.householdID, item.id, reported); err != nil && p.log != nil {
+			p.log.WarnContext(ctx, "同步设备轮询状态失败", "itemId", item.id.String(), "err", err)
 		}
 	}
 	return nil
 }
 
-func (p *DevicePoller) applyReportedState(ctx context.Context, itemID uuid.UUID, reported map[string]any) error {
+func (p *DevicePoller) applyReportedState(ctx context.Context, householdID, itemID uuid.UUID, reported map[string]any) error {
 	now := time.Now()
 	q := storegen.New(p.pool)
 	tx, err := p.pool.Begin(ctx)
@@ -153,6 +179,7 @@ func (p *DevicePoller) applyReportedState(ctx context.Context, itemID uuid.UUID,
 			return err
 		}
 		changed = append(changed, StateMessage{
+			HouseholdID:   householdID,
 			ItemID:        itemID,
 			CapabilityKey: key,
 			Value:         val,

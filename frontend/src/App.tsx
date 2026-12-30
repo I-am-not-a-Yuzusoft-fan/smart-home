@@ -3,6 +3,7 @@ import { Toaster } from 'sonner'
 import { ApiError, getMe, type SessionUser } from './api/client.ts'
 import { TooltipProvider } from './components/ui/tooltip.tsx'
 import { applyThemeToDocument, useThemeStore } from './lib/themeStore.ts'
+import BindHouseholdPage from './pages/BindHouseholdPage.tsx'
 import LoginPage from './pages/LoginPage.tsx'
 import PlanPage from './pages/PlanPage.tsx'
 import WallPage from './pages/WallPage.tsx'
@@ -12,7 +13,8 @@ type Phase = 'booting' | 'anonymous' | 'authenticated'
 /**
  * 应用外壳：
  * - /wall 走免登录只读挂墙屏（FR-4.7），不触碰会话接口；
- * - 其余路径启动时问一次「我是谁」，401 进登录页。
+ * - 其余路径启动时问一次「我是谁」，401 进登录页；
+ * - 普通成员未绑定家庭组时拦截在 BindHouseholdPage，绑定后才进入主界面。
  */
 export default function App() {
   const isWallRoute = typeof window !== 'undefined' && window.location.pathname === '/wall'
@@ -70,8 +72,10 @@ export default function App() {
         </main>
       ) : phase === 'anonymous' || !user ? (
         <LoginPage onSignedIn={onSignedIn} notice={notice} />
+      ) : !user.householdId ? (
+        <BindHouseholdPage user={user} onBound={setUser} onSignedOut={onSignedOut} />
       ) : (
-        <PlanPage user={user} onSignedOut={onSignedOut} />
+        <PlanPage user={user} onSignedOut={onSignedOut} onUserUpdated={setUser} />
       )}
       <Toaster position="bottom-right" richColors closeButton />
     </TooltipProvider>

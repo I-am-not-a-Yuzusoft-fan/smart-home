@@ -1,13 +1,17 @@
 import {
+  Check,
   ChevronDown,
+  Copy,
   FileSpreadsheet,
   Home,
+  KeyRound,
   Keyboard,
   LogOut,
   Monitor,
   PanelLeft,
   PanelRight,
   PencilRuler,
+  RefreshCw,
   ScrollText,
   Settings2,
   Shield,
@@ -16,7 +20,9 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react'
-import type { SessionUser } from '../../api/client.ts'
+import { useState } from 'react'
+import { toast } from 'sonner'
+import { ApiError, rotateInviteToken, type SessionUser } from '../../api/client.ts'
 import { cn } from '../../lib/utils.ts'
 import { Badge } from '../ui/badge.tsx'
 import { Button } from '../ui/button.tsx'
@@ -44,13 +50,14 @@ type Props = {
   onOpenImportExport: () => void
   onOpenShortcuts: () => void
   onLogout: () => void
+  onUserUpdated?: (user: SessionUser) => void
 }
 
 /**
  * 52px 三段式顶栏：
  * 左：侧栏开关 + 品牌与状态 + WS 实时灯
  * 中：「运行控制 / 户型编辑」双模式切换胶囊（member 隐藏）
- * 右：仿真环境 Popover + 用户菜单（含角色徽章、快捷键速查、退出；预留 Phase B 主题切换槽位）
+ * 右：仿真环境 Popover + 用户菜单（含角色徽章、家庭绑定码复制/刷新、切换账号）
  */
 export default function AppHeader({
   user,
@@ -69,8 +76,37 @@ export default function AppHeader({
   onOpenImportExport,
   onOpenShortcuts,
   onLogout,
+  onUserUpdated,
 }: Props) {
   const isAdmin = user.role === 'admin'
+  const [copiedToken, setCopiedToken] = useState(false)
+  const [rotatingToken, setRotatingToken] = useState(false)
+
+  async function handleCopyToken() {
+    if (!user.inviteToken) return
+    try {
+      await navigator.clipboard.writeText(user.inviteToken)
+      setCopiedToken(true)
+      toast.success('已复制家庭绑定码，可发给普通成员绑定家庭')
+      window.setTimeout(() => setCopiedToken(false), 2000)
+    } catch {
+      toast.error('复制失败，请手动选中复制')
+    }
+  }
+
+  async function handleRotateToken() {
+    if (rotatingToken) return
+    setRotatingToken(true)
+    try {
+      const res = await rotateInviteToken()
+      onUserUpdated?.({ ...user, inviteToken: res.inviteToken })
+      toast.success(`已刷新家庭绑定码：${res.inviteToken}`)
+    } catch (err) {
+      toast.error(err instanceof ApiError ? err.message : '刷新绑定码失败')
+    } finally {
+      setRotatingToken(false)
+    }
+  }
 
   return (
     <header className="z-30 flex min-h-[52px] shrink-0 flex-wrap items-center justify-between gap-1 border-b border-border-default bg-bg-surface px-2 py-1.5 md:flex-nowrap md:gap-3 md:px-3">
@@ -95,7 +131,9 @@ export default function AppHeader({
             <Home className="h-4 w-4" />
           </div>
           <div className="min-w-0 leading-tight">
-            <h1 className="truncate text-sm font-semibold text-text-primary">智能家居中枢</h1>
+            <h1 className="truncate text-sm font-semibold text-text-primary">
+              {user.householdName || '智能家居中枢'}
+            </h1>
             <p className="hidden truncate text-[11px] text-text-muted sm:block">
               {loading ? '读取户型中…' : `${roomCount} 间房 · ${deviceCount} 台设备`}
             </p>
@@ -197,7 +235,7 @@ export default function AppHeader({
               <ChevronDown className="h-3.5 w-3.5 text-text-muted" />
             </Button>
           </PopoverTrigger>
-          <PopoverContent className="w-56 p-2">
+          <PopoverContent className="w-64 p-2">
             <div className="mb-2 border-b border-border-default px-2.5 pb-2.5 pt-1">
               <div className="flex items-center justify-between gap-2">
                 <span className="truncate text-sm font-semibold text-text-primary">
@@ -207,7 +245,44 @@ export default function AppHeader({
                   {isAdmin ? '管理员' : '家庭成员'}
                 </Badge>
               </div>
-              <p className="mt-0.5 text-[11px] text-text-muted">@{user.username}</p>
+              <p className="mt-0.5 text-[11px] text-text-muted">
+                @{user.username}
+                {user.householdName ? ` · ${user.householdName}` : ''}
+              </p>
+
+              {isAdmin && user.inviteToken ? (
+                <div className="mt-2.5 rounded-[var(--radius-sm)] border border-border-default bg-bg-subtle p-2">
+                  <div className="flex items-center justify-between gap-1 text-[11px] text-text-muted">
+                    <span className="inline-flex items-center gap-1 font-medium">
+                      <KeyRound className="h-3 w-3 text-accent" />
+                      家庭绑定码
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleRotateToken}
+                      disabled={rotatingToken}
+                      className="inline-flex cursor-pointer items-center gap-0.5 text-[10px] text-accent hover:underline disabled:opacity-50"
+                      title="重新生成家庭绑定码（旧码立即失效）"
+                    >
+                      <RefreshCw className={cn('h-2.5 w-2.5', rotatingToken && 'animate-spin')} />
+                      刷新
+                    </button>
+                  </div>
+                  <div className="mt-1 flex items-center justify-between gap-1.5">
+                    <code className="truncate font-mono text-xs font-semibold text-text-primary select-all">
+                      {user.inviteToken}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={handleCopyToken}
+                      className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded bg-bg-surface px-1.5 py-0.5 text-[11px] text-text-secondary hover:text-accent"
+                    >
+                      {copiedToken ? <Check className="h-3 w-3 text-status-success" /> : <Copy className="h-3 w-3" />}
+                      {copiedToken ? '已复制' : '复制'}
+                    </button>
+                  </div>
+                </div>
+              ) : null}
             </div>
             <div className="flex flex-col gap-0.5">
               {isAdmin ? (
@@ -256,7 +331,7 @@ export default function AppHeader({
                 className="flex w-full cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-xs text-status-danger hover:bg-status-danger-soft"
               >
                 <LogOut className="h-3.5 w-3.5" />
-                退出登录
+                切换账号 / 退出登录
               </button>
             </div>
           </PopoverContent>

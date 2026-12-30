@@ -138,10 +138,11 @@ func main() {
 		cfg.commandTimeout,
 	)
 	hub := api.NewHub(storegen.New(pool))
+	hub.SetPool(pool)
 	commandHandler.SetBroadcaster(hub)
 
 	srv := api.New(
-		api.NewPGAccounts(storegen.New(pool)),
+		api.NewPGAccountsWithPool(pool),
 		api.NewPGPlan(pool),
 		api.NewPGItemTypes(pool),
 		itemstore.NewItems(pool),

@@ -27,11 +27,14 @@ type Username = string
 
 // Account 是鉴权需要的最小用户投影，避免接口层依赖生成代码的行结构。
 type Account struct {
-	ID           openapi_types.UUID
-	Username     string
-	DisplayName  string
-	PasswordHash string
-	Role         string
+	ID            openapi_types.UUID
+	Username      string
+	DisplayName   string
+	PasswordHash  string
+	Role          string
+	HouseholdID   *uuid.UUID
+	HouseholdName string
+	InviteToken   string
 }
 
 // AccountStore 读取账号。接口层只依赖这一个方法，方便换成任意实现。
@@ -221,7 +224,7 @@ func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(s.session.TTL() / time.Second),
 	})
-	writeJSON(w, http.StatusOK, sessionUser(acct))
+	writeJSON(w, http.StatusOK, sessionUserPayload(acct))
 }
 
 // Logout 让浏览器丢弃会话 Cookie；重复调用无副作用。
@@ -245,7 +248,7 @@ func (s *Server) Me(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, gen.UNAUTHENTICATED, "未登录")
 		return
 	}
-	writeJSON(w, http.StatusOK, sessionUser(acct))
+	writeJSON(w, http.StatusOK, sessionUserPayload(acct))
 }
 
 func sessionUser(a Account) gen.SessionUser {
