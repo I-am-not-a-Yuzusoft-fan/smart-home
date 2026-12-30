@@ -49,7 +49,7 @@ func (s *Server) previewState(ctx context.Context, a Account, actions []butlerEx
 		}
 		row.UpdatedAt = row.UpdatedAt.UTC()
 	}
-	data, err := json.Marshal([]any{conversation, s.options.Channel, rows})
+	data, err := json.Marshal([]any{conversation, s.options.Channel, s.buildID(), ctx.Value(activationKey{}), rows})
 	if err != nil {
 		return nil, nil, err
 	}

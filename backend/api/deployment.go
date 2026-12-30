@@ -29,20 +29,29 @@ func (s *Server) BindDeployment(ctx context.Context) error {
 	return err
 }
 
+type activationKey struct{}
+
 func (s *Server) deploymentStatus(ctx context.Context) (bool, error) {
+	active, stamp, err := s.deploymentPeriod(ctx)
+	original, ok := ctx.Value(activationKey{}).(int64)
+	return active && (!ok || original == stamp), err
+}
+
+func (s *Server) deploymentPeriod(ctx context.Context) (bool, int64, error) {
 	if s.options.Group == "" {
-		return s.options.Demo, nil
+		return s.options.Demo, 0, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	var matches, active bool
-	if err := s.db().QueryRow(ctx, `SELECT group_id=$1,active_channel=$2 FROM deployment_guard WHERE singleton`, s.options.Group, s.options.Channel).Scan(&matches, &active); err != nil {
-		return false, err
+	var stamp int64
+	if err := s.db().QueryRow(ctx, `SELECT group_id=$1,active_channel=$2,activation FROM deployment_guard WHERE singleton`, s.options.Group, s.options.Channel).Scan(&matches, &active, &stamp); err != nil {
+		return false, 0, err
 	}
 	if !matches {
-		return false, errors.New("部署组与数据库不匹配")
+		return false, 0, errors.New("部署组与数据库不匹配")
 	}
-	return active, nil
+	return active, stamp, nil
 }
 
 // Active also gates device dispatch, background sampling and existing sockets.
@@ -83,10 +92,14 @@ func (s *Server) guardDeployment(next http.Handler) http.Handler {
 			writeError(w, 409, gen.CONFLICT, "版本已更新，请刷新页面并核对状态。旧操作不会自动重试。")
 			return
 		}
-		if s.options.Group != "" && (strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/ws/")) && path != "/api/readyz" && path != "/api/healthz" && path != "/api/public/config" && !s.Active(r.Context()) {
-			w.Header().Set("Retry-After", "5")
-			writeError(w, 503, gen.INTERNAL, "服务正在切换或暂时无法确认部署状态，请稍后刷新。")
-			return
+		if s.options.Group != "" && (strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/ws/")) && path != "/api/readyz" && path != "/api/healthz" && path != "/api/public/config" {
+			active, stamp, e := s.deploymentPeriod(r.Context())
+			if !active || e != nil {
+				w.Header().Set("Retry-After", "5")
+				writeError(w, 503, gen.INTERNAL, "服务正在切换或暂时无法确认部署状态，请稍后刷新。")
+				return
+			}
+			r = r.WithContext(context.WithValue(r.Context(), activationKey{}, stamp))
 		}
 		next.ServeHTTP(w, r)
 	})

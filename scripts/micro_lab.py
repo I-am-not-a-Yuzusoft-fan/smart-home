@@ -54,9 +54,12 @@ class Instance:
     channel: str
     ready_ms: float = 0
 
-    def request(self, path, payload=None, cookie="", method=None, csrf=True, timeout=8, build=None):
+    def request(self, path, payload=None, cookie="", method=None, csrf=True, timeout=8, build=None, agent=None):
         conn = HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         headers = {"Content-Type": "application/json"}
+        if agent:
+            headers.update({"X-Agent-User": agent["id"], "X-Agent-Home": agent["householdId"],
+                            "X-Agent-Access": agent["accessRevision"], "X-Agent-Revision": str(agent.get("agentRevision", -1))})
         if build:
             headers["X-App-Build"] = build
         if csrf:

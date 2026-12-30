@@ -21,10 +21,12 @@ type Props = {
 export default function BindHouseholdPage({ user, onBound, onSignedOut }: Props) {
   const [token, setToken] = useState('')
   const [error, setError] = useState<string | null>(null)
+  const [leaving, setLeaving] = useState(false)
   const [submitting, setSubmitting] = useState(false)
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault()
+    if (leaving || submitting) return
     const trimmed = token.trim()
     if (!trimmed) {
       setError('请输入管理员提供的家庭绑定码')
@@ -48,12 +50,14 @@ export default function BindHouseholdPage({ user, onBound, onSignedOut }: Props)
   }
 
   async function handleSwitchAccount() {
+    if (leaving || submitting) return
+    setLeaving(true)
     try {
       await logout()
+      onSignedOut()
     } catch {
-      // 忽略网络错误，直接切回登录页
-    }
-    onSignedOut()
+      setError('退出未确认，请检查网络后重试。在共享终端上请先锁定系统。')
+    } finally { setLeaving(false) }
   }
 
   return (
@@ -74,7 +78,7 @@ export default function BindHouseholdPage({ user, onBound, onSignedOut }: Props)
           <div>
             <CardTitle className="text-xl">绑定家庭组</CardTitle>
             <CardDescription className="mt-1 text-sm">
-              你好，{user.displayName || user.username}（@{user.username}）。请输入家庭管理员提供的绑定码加入家庭，绑定后即可查看户型并智能控制家具设备。
+              你好，{user.displayName || user.username}（@{user.username}）。请输入管理员提供的家庭绑定码或一次性访客码。加入后仅可访问对你开放的设备。
             </CardDescription>
           </div>
         </CardHeader>
@@ -82,17 +86,21 @@ export default function BindHouseholdPage({ user, onBound, onSignedOut }: Props)
         <CardContent className="space-y-5">
           <form onSubmit={onSubmit} className="space-y-4">
             <div className="space-y-1.5">
-              <Label htmlFor="bind-invite-token">家庭绑定码（Invite Token）</Label>
+              <Label htmlFor="bind-invite-token">家庭绑定码或访客码</Label>
               <div className="relative">
                 <KeyRound className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-text-muted" />
                 <Input
                   id="bind-invite-token"
                   value={token}
                   onChange={(e) => setToken(e.target.value)}
-                  placeholder="例如：HOME-XXXX-XXXX"
+                  placeholder="输入管理员提供的绑定码"
+                  type="password"
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
                   autoFocus
                   required
-                  className="pl-9 font-mono uppercase tracking-wider"
+                  className="pl-9 font-mono tracking-wider"
                 />
               </div>
               <p className="text-[11px] text-text-muted">
@@ -110,7 +118,7 @@ export default function BindHouseholdPage({ user, onBound, onSignedOut }: Props)
               </div>
             )}
 
-            <Button type="submit" variant="default" size="lg" className="w-full" disabled={submitting}>
+            <Button type="submit" variant="default" size="lg" className="w-full" disabled={submitting || leaving}>
               {submitting ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
@@ -128,6 +136,7 @@ export default function BindHouseholdPage({ user, onBound, onSignedOut }: Props)
               variant="outline"
               size="sm"
               className="w-full"
+              disabled={submitting || leaving}
               onClick={handleSwitchAccount}
             >
               <LogOut className="h-3.5 w-3.5" />
