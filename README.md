@@ -1,6 +1,20 @@
 # 智能家居系统（Smart Home）
 
-> 2026 软件工程课程设计项目：集 **2D 建筑制图级平面图建模 + 3D 同源实时视图 + 设备控制与场景编排 + 智能管家/习惯挖掘 + 真实 HomeKit/米家硬件双协议** 于一体的前后端分离 Web 系统。
+> 2026 软件工程课程设计。支持 2D 建图、3D 预览、家庭协作、设备控制和智能管家。首次体验请使用本机仿真。
+
+## 1–3 户试用版本
+
+同一组最多 3 户。各户独立建模和授权。第二组使用独立的 Google Cloud 项目、数据库和密钥。稳定版分支 `feature/micro-stable` 基于 #95，最新版分支 `feature/micro-agent` 在此基础上增加实验能力。建议先用稳定版，按需在同一服务内切换到最新版。
+
+| 使用者 | 从这里开始 |
+| --- | --- |
+| 家庭管理员和成员 | [家庭使用与验收指南](docs/notes/18-家庭使用与验收指南.md) |
+| 开发、验收与产品评审 | [原始 66 项场景](docs/notes/16-家庭场景缺陷与改进验收清单.md) · [工程门槛](docs/notes/17-微型部署工程验收表.md) · [逐项修复与剩余风险](docs/notes/17-逐项修复与剩余风险.md) |
+| 项目部署者 | [微型部署与蓝绿回滚](docs/notes/19-微型部署与蓝绿回滚.md) · [双版本软件工程实测报告](docs/notes/20-双版本软件工程实测报告.md) |
+
+本机测试可从[离线对照页](docs/verification/index.html)选择户数和负载，或查看[完整数据](docs/verification/measurements.json)。在仓库根目录执行 `python -B scripts/check_micro_evidence.py` 可复核样本与版本的一致性。
+
+正式部署不启用演示数据，默认不接真机。GitHub 访问权限和家庭管理员权限均不包含 Google Cloud 部署权限。发布、切换和回滚须由相应云项目的获权人员执行。
 
 ---
 
@@ -18,18 +32,19 @@
    - 服务端通过半边结构自动从闭合墙体推导房间轮廓与面积，支持房间命名、家具/设备挂墙/吸顶与中心坐标落库，以及 JSON / UTF-8 BOM CSV 原子导入导出。
 2. **元数据驱动的家具/设备类型库与实时控制（F2 / F4）**
    - 预置 6 大类 24 项家具与设备模板（含米家台灯与 HomeKit 台灯），前端控制面板与设备库由 `item_type.capabilities` 元数据自动生成，新增设备类型无需修改前端代码。
-   - **单一写入点**架构：控制层落库（`capability_state` + `state_history` + `command_log`）并经 WebSocket（`/ws/state`）推送给平面图、设备列表、控制面板三处视图，保证状态一致与毫秒级同步；命令失败或超时时提供前端一键「重试」（生成新 `requestId`）。
+   - 设备命令经统一控制层，回执与状态写入 PostgreSQL。WebSocket 按可见范围推送，并用快照校正。结果未明时先查记录与现场，避免为同一操作分配新请求号重复下发。
 3. **动态温控与可编排一键场景（F5）**
    - 预置回家、离家、睡眠、夜起、补眠 5 套场景，支持在界面现场新建/修改步骤树（`action` / `delay` / `choose` 嵌套分支）。
    - 按季节、室内外温湿度自动计算目标温度，带 **1℃ 滞回防抖**、60 秒最小切换间隔与中文调节依据说明；手动调节后自动进入 30 分钟让位期（环境突变可提前解除）。
 4. **3D 同源只读三维视图**
    - 基于 Three.js / React Three Fiber 与 Konva 共享同一份平面图与 `liveState` 数据源，支持双视图一键切换、CC0 PBR 贴图与低模 GLB 家具资产、灯光/窗帘/空调实时状态联动与智能避墙渲染。
 5. **DeepSeek 智能管家、多轮指代与习惯挖掘（E3 / E4）**
-   - 支持自然语言多指令解析与指代消解（`__IT__` / `__THIS_ROOM__`），外部大模型不可用时自动降级本地关键词解析；危险操作强制二次确认。
+   - 优先使用本地解析，歧义、排除或否定需澄清。明确核对范围后单次授权。门锁、插座只允许管理员在设备面板单独确认。
    - 基于真实 `command_log` 按 2 小时时间桶挖掘高频操作习惯并生成可解释建议；搭配三套可切换主题（`studio` / `sakura-glass` / `ark-hud`）与可交互看板娘。
-6. **多角色权限、免登录挂墙大屏与真实硬件双协议**
-   - 区分家庭管理员（`admin`）、家庭成员（`member`）与免登录只读访客大屏（`/wall`）。
-   - 支持 **HomeKit HAP（`homekit-lan`）** 局域网配对与加密控制（含单播 mDNS 代理）；支持 **米家局域网 miIO UDP `54321`（`mijia-lan`）** 加密控制与**应用内米家扫码登录**获取设备列表与单设备 token。
+6. **家庭权限与终端**
+   - 管理员按设备、房间、能力和住宅时段授权，支持限期来客、儿童照明屏、撤销和移交。正式环境的挂墙屏需要认证。免登录入口只用于显式开启的本地演示。
+   - 离家先核对是否有人留在家中。可只关选定的仿真灯。使用保护、安静时段、报平安与接手提醒均保留人工确认。设备没有机身温度测点时只显示已知信息。
+   - 最新版另有本机图片描图、个人记忆和提醒，需部署者和用户分别启用。所有建议均需本人核对，不支持无人值守控制。
 
 ---
 
@@ -53,7 +68,7 @@
 
 - Docker（含 Docker Compose，用于运行 PostgreSQL 17）
 - Go `1.27+`
-- Node.js `20+` 与 `npm`
+- Node.js `22.12+` 或 `24` 与 `npm`
 - 可选：`psql`（未安装时脚本会自动通过 `docker compose exec` 调用容器内 `psql`）
 
 ### 2. 一键启动
@@ -83,7 +98,7 @@
 
 ### 4. 双演示数据集重置
 
-项目内置两套一键数据库重置脚本（均保留可随时 10 秒恢复）：
+下面的命令会丢弃本机演示库的既有数据。只对可以重建的独立演示环境执行。正式库请使用迁移作业和备份恢复流程。
 
 ```bash
 # 恢复完整 6 房间 + 24 模板 + 5 场景演示数据（日常演示默认）
@@ -99,9 +114,9 @@ bash scripts/reset-empty.sh
 
 ### 智能管家模型设置
 
-打开右下角智能管家，点击顶部「模型」，选择 DeepSeek V4.1 Flash 或 V4 Pro，填入 API Key 后点击「保存设置」。保存立即生效。「测速」检查当前已保存的配置。返回对话后勾选「允许外部模型」即可使用，会话授权和密钥分开保存。
+不受限成员可打开智能管家中的「模型」保存个人设置。测速会单独请求外部服务。每次外发前检查当前句子和设备清单，在「外发预览」核对后再授权。
 
-个人配置按登录账号保存在后端 `.cache/butler-models/`，刷新和重启后仍有效。Windows 使用运行后端的系统账号通过 DPAPI 加密，其他平台使用权限为 `0600` 的本地文件。密钥不会回显。切换模型可留空沿用个人密钥。「清除配置」恢复服务端默认设置。个人配置仅使用 DeepSeek 官方接口。
+正式组将个人模型密钥和家庭设备凭据按用途隔离，加密保存在本组数据库中。蓝绿共享该组的密钥和配置代次。默认连续 7 天未续期后过期。清除个人配置会恢复服务端默认设置，密钥不会回显。
 
 ### 3D 日夜预览
 
@@ -119,24 +134,21 @@ bash scripts/reset-empty.sh
 
   默认使用 [DeepSeek V4.1 Flash](https://api-docs.deepseek.com/quick_start/pricing/) 的非思考模式。也可仅设置后端环境变量 `DEEPSEEK_API_KEY`。Windows 直接启动后端时需在同一 PowerShell 会话设置环境变量，`.env` 由 `start.sh` 加载。
 
-  重启后端，在智能管家中点击「测速」检查连接，再勾选「允许外部模型」。`POST /api/butler/probe` 只发送固定测试消息，`POST /api/butler/parse` 需显式传入 `allowExternalLLM: true` 才会外发当前指令和最多四条历史输入。未授权或连接失败时使用本地解析。
+  `POST /api/butler/probe` 仅发测速消息。经本句授权后，`POST /api/butler/parse` 可发送本句和可见范围内的设备名、房间、类型及临时编号，不附永久设备 ID、状态、图纸或对话历史。请勿将私密信息写进名称或本句。
 
-- **真实硬件本地凭据（均已 `.gitignore`，不入库/不进日志）**：
-  - **HomeKit 台灯**：管理员在右侧「设备接入」输入设备 IP 与一次性 8 位设置码完成配对，配对密钥保存在 `.cache/homekit-pairings/`。
-  - **米家台灯**：管理员在右侧「设备接入 → 米家扫码导入」用手机米家 App 扫码选定台灯后，后端仅将选中设备的 32 位 miIO token 写入 `.cache/mijia-credentials.json`（`0600` 权限），日常开关与调光全走纯局域网 UDP `54321`。
-  - 如需纯离线测试 `mijia-lan` 进程内替身，可设置 `MIJIA_TRANSPORT=test`。
+- `start.sh` 默认采用 `MIJIA_TRANSPORT=test`。正式镜像默认 `disabled`，测试环境设为 `test`。仅在另外验证并授权后使用 `cloud`。本地开发的 `miio` 与 HomeKit 局域网插件需要单独接入，不随微型云组启用。不得上传本机配对文件或密钥。
 
 ---
 
 ## 测试与校验
 
-后端集成测试和户型浏览器回归会写数据库。请在独立数据库中按顺序执行 `sql/000*.sql`、`sql/0010_butler.sql` 和 `sql/seed.sql`，将测试 API 的 `DATABASE_URL` 和测试进程的 `TEST_DATABASE_URL` 指向该库。两套测试分开运行，浏览器回归以全新演示数据为基准。
+后端集成测试和户型浏览器回归会写数据库。请在独立数据库中按顺序执行 `sql/0*.sql`（按文件名排序）及 `sql/seed.sql`，将测试 API 的 `DATABASE_URL` 和测试进程的 `TEST_DATABASE_URL` 指向该库。两套测试分开运行，浏览器回归以全新演示数据为基准。
 
 户型回归使用 Python Playwright 和 Chrome。在 `frontend` 构建后，将 `API_PORT` 设为测试 API 端口并执行 `npm run preview -- --host 127.0.0.1 --port 15174 --strictPort`。在仓库根目录运行 `python scripts/check_plan_editor.py --disposable-demo`，后面可追加用例名，如 `walls placement lost_write`。脚本只连接本机 15174，会增删测试物品并验证重置结果。失败截图在 `.cache/` 下。
 
 ```bash
 # 后端全量单测与集成测试（需数据库容器运行）
-(cd backend && go vet ./... && TEST_DATABASE_URL="${TEST_DATABASE_URL:?请先指定独立测试库}" go test ./... -count=1)
+(cd backend && go vet ./... && TEST_DATABASE_URL="${TEST_DATABASE_URL:?请先指定独立测试库}" go test -p 1 ./... -count=1)
 
 # 前端单元测试、类型检查与生产构建
 (cd frontend && npm test && npm run build)
@@ -151,9 +163,9 @@ python3 scripts/check-docs.py
 
 - `backend/` — Go 接口层、策略层、控制层、设备插件（含 HomeKit/米家）与数据层
 - `frontend/` — React + TypeScript + Konva 2D + React Three Fiber 3D 前端应用
-- `sql/` — 增量迁移脚本（`0001`–`0010`）、`sqlc` 查询与完整演示种子 `seed.sql`
+- `sql/` — 按文件名和校验值跟踪的增量迁移脚本、`sqlc` 查询与完整演示种子 `seed.sql`
 - `scripts/` — 数据重置脚本（`reset.sh` / `reset-empty.sh`）、图表生成与文档自检脚本
-- `openapi.yaml` — 前后端共享的 OpenAPI 接口契约
+- `openapi.yaml` — 前后端共享的基础 API 契约。家庭权限、终端、状态与实验接口的补充路由见 `backend/api/router.go`
 - `docs/` — 全部课程设计交付文档与过程研究笔记，导航见 [docs/README.md](docs/README.md)：
   - [01-可行性报告](docs/deliverables/01-可行性报告.md)
   - [02-需求规格说明书](docs/deliverables/02-需求规格说明书.md)
