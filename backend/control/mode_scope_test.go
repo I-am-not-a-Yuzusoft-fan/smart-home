@@ -293,3 +293,66 @@ func TestFinalAuthorizationGateFailsClosedWithoutHoldingDBConnection(t *testing.
 		t.Fatalf("failed gate did not release device: %v", err)
 	}
 }
+
+func TestExpiredProtectionDoesNotReplayEarlierAutomation(t *testing.T) {
+	pool := openTestPool(t)
+	a := addHome(t, pool)
+	h := control.NewCommandHandler(pool, device.NewSimulatorAdapter(0, 0), time.Second)
+	r := control.NewModeRunner(pool, h, nil)
+	if err := h.UpdateSafety(a.ctx, a.member, a.lamp, control.SafetyChange{CapabilityKey: "on", Minutes: 1}); err != nil {
+		t.Fatal(err)
+	}
+	mode := createScene(t, r, a, control.ModeNode{NodeID: "wait", Type: "delay", Ms: 500}, control.ModeNode{NodeID: "off", Type: "action", ItemID: &a.lamp, Capability: "on", Value: false})
+	started, err := r.Start(a.ctx, mode, a.admin, "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate protection expiring between the start and the delayed step.
+	if _, err = pool.Exec(a.ctx, `UPDATE control_guard SET hold_until=$2::timestamptz+interval '1 millisecond' WHERE item_id=$1`, a.lamp, started.Run.StartedAt); err != nil {
+		t.Fatal(err)
+	}
+	final := awaitScene(t, r, a.ctx, uuid.UUID(started.Run.ID.Bytes))
+	if final.Steps[1].Status != "skipped" || !strings.Contains(final.Steps[1].Error.String, "保护") {
+		t.Fatalf("expired protection allowed a retroactive operation: %+v", final)
+	}
+	states, err := h.ListStates(a.ctx, a.lamp)
+	if err != nil || len(states) > 0 {
+		t.Fatalf("unexpected stale dispatch: %+v %v", states, err)
+	}
+	if _, err := h.Handle(a.ctx, a.light(true)); err != nil {
+		t.Fatalf("fresh intent must be possible after expiry: %v", err)
+	}
+}
+
+func TestOrphanedRunFailsClosedAndReleasesSingleMode(t *testing.T) {
+	pool := openTestPool(t)
+	a := addHome(t, pool)
+	h := control.NewCommandHandler(pool, device.NewSimulatorAdapter(0, 0), time.Second)
+	r := control.NewModeRunner(pool, h, nil)
+	id := createScene(t, r, a, control.ModeNode{NodeID: "off", Type: "action", ItemID: &a.lamp, Capability: "on", Value: false})
+	run := uuid.New()
+	if _, err := pool.Exec(a.ctx, `INSERT INTO run(id,household_id,mode_id,status,definition_snapshot,triggered_by,source,executor_id,started_at,deadline_at)
+ SELECT $1,household_id,id,'running',definition,$3,'manual',$4,now()-interval '10 minutes',now()-interval '5 minutes'
+ FROM mode WHERE id=$2`, run, id, a.admin, uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(a.ctx, `INSERT INTO run_step(run_id,node_id,path,status) VALUES($1,'off','000','running')`, run); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Advance(a.ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	if final := awaitScene(t, r, a.ctx, run); final.Run.Status != "failed" || len(final.Steps) != 1 || final.Steps[0].Status != "skipped" {
+		t.Fatalf("orphan cleanup failed %+v", final)
+	}
+	if logs, err := h.ListLogs(a.ctx, 10); err != nil || len(logs) > 0 {
+		t.Fatal("interrupted command was replayed")
+	}
+	started, err := r.Start(a.ctx, id, a.admin, "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final := awaitScene(t, r, a.ctx, uuid.UUID(started.Run.ID.Bytes)); final.Run.Status != "ok" {
+		t.Fatalf("fresh start blocked after orphan cleanup: %+v", final)
+	}
+}

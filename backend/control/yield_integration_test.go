@@ -40,8 +40,8 @@ func TestManualYieldWindowEnvJumpAndModeClear(t *testing.T) {
 
 	// 2. 10 分钟后自动策略尝试关同一盏灯的 on → 必须被抑制且返回「手动接管中」
 	now = now.Add(10 * time.Minute)
-	if status,err:=cmdHandler.Safety(context.Background(),adminID,lightID);err!=nil||len(status.ManualOverrides)!=1||status.ManualOverrides[0].CapabilityKey!="on"||!status.ManualOverrides[0].Until.Equal(now.Add(20*time.Minute)){
-		t.Fatalf("手动接管预计到期时间错误 %+v %v",status.ManualOverrides,err)
+	if status, err := cmdHandler.Safety(context.Background(), adminID, lightID); err != nil || len(status.ManualOverrides) != 1 || status.ManualOverrides[0].CapabilityKey != "on" || !status.ManualOverrides[0].Until.Equal(now.Add(20*time.Minute)) {
+		t.Fatalf("手动接管预计到期时间错误 %+v %v", status.ManualOverrides, err)
 	}
 	_, err := cmdHandler.Handle(context.Background(), control.Command{
 		RequestID: uuid.New(), ItemID: lightID, CapabilityKey: "on", Value: false, Source: "automation", CreatedBy: adminID,
@@ -65,8 +65,8 @@ func TestManualYieldWindowEnvJumpAndModeClear(t *testing.T) {
 
 	// 4. 环境温度突变 +3.5℃（25.0 -> 28.5）→ 立即解除让位，自动策略成功放行
 	setStateForTest(t, pool, thID, "temperature", 28.5)
-	if status,err:=cmdHandler.Safety(context.Background(),adminID,lightID);err!=nil||len(status.ManualOverrides)!=0{
-		t.Fatalf("环境变化后不应显示已失效的接管 %+v %v",status.ManualOverrides,err)
+	if status, err := cmdHandler.Safety(context.Background(), adminID, lightID); err != nil || len(status.ManualOverrides) != 0 {
+		t.Fatalf("环境变化后不应显示已失效的接管 %+v %v", status.ManualOverrides, err)
 	}
 	if _, err := cmdHandler.Handle(context.Background(), control.Command{
 		RequestID: uuid.New(), ItemID: lightID, CapabilityKey: "on", Value: false, Source: "automation", CreatedBy: adminID,

@@ -54,9 +54,11 @@ class Instance:
     channel: str
     ready_ms: float = 0
 
-    def request(self, path, payload=None, cookie="", method=None, csrf=True, timeout=8):
+    def request(self, path, payload=None, cookie="", method=None, csrf=True, timeout=8, build=None):
         conn = HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         headers = {"Content-Type": "application/json"}
+        if build:
+            headers["X-App-Build"] = build
         if csrf:
             headers["X-Requested-With"] = "fetch"
         if cookie:
@@ -156,7 +158,7 @@ class Lab:
           "MIJIA_TRANSPORT": "test", "SIMULATOR_DELAY": "15ms",
           "SIMULATOR_FAILURE_RATE": failure_rate, "DB_MAX_CONNS": "10",
           "AGENT_ENABLED": str(channel == "latest").lower(),
-          "K_SERVICE": "local-simulation", "K_REVISION": channel + secrets.token_hex(4),
+          "K_SERVICE": "local-simulation", "K_REVISION": channel + "-" + self.group,
         }
         start = time.monotonic()
         cid = self.run(["--pull", "never", "--publish", "127.0.0.1::8080",

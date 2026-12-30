@@ -1,6 +1,6 @@
-import { Component, lazy, Suspense, useEffect, useState, type ReactNode } from 'react'
+import { Component, lazy, Suspense, useEffect, type ReactNode } from 'react'
 import { Toaster } from 'sonner'
-import { publicConfig, type PublicConfig } from './api/client.ts'
+import { usePublicConfig } from './features/access/usePublicConfig.ts'
 import { Button } from './components/ui/button.tsx'
 import { TooltipProvider } from './components/ui/tooltip.tsx'
 import { scopeOf, useSession } from './features/access/session.ts'
@@ -39,17 +39,20 @@ class WorkspaceBoundary extends Component<{ children: ReactNode }, { failed: boo
 export default function App() {
   const wall = window.location.pathname === '/wall'
   const { user, phase, notice, revision, signedIn, signedOut, update, retry, checking } = useSession()
-  const [config, setConfig] = useState<PublicConfig>()
+  const { config, changed, refresh } = usePublicConfig()
   useEffect(() => {
     const state = useThemeStore.getState()
     applyThemeToDocument(state.theme, state.overrides)
     void state.hydrateWallpaper()
-    let cancelled = false
-    void publicConfig().then((result) => {
-      if (!cancelled) setConfig(result)
-    }).catch(() => { /* 未确认演示模式时只提供普通登录 */ })
-    return () => { cancelled = true }
   }, [])
+
+  if (changed) return (
+    <main role="alert" className="flex h-dvh flex-col items-center justify-center gap-4 px-6 text-center">
+      <h1 className="font-semibold">服务版本已切换</h1>
+      <p className="max-w-md text-sm text-text-secondary">当前页面已暂停操作。重新载入后请核对设备状态和运行进度，系统不会自动重发之前的指令。</p>
+      <Button onClick={() => window.location.reload()}>重新载入并核对</Button>
+    </main>
+  )
 
   return (
     <TooltipProvider delayDuration={250}>
@@ -58,7 +61,7 @@ export default function App() {
           {phase === 'checking' ? <Connecting /> : phase === 'offline' ? (
             <main role="alert" className="flex h-dvh flex-col items-center justify-center gap-4 px-4">
               <p>{notice}</p>
-              <Button disabled={checking} onClick={() => void retry()}>{checking ? '核验中…' : '重新连接'}</Button>
+              <Button disabled={checking} onClick={() => { void refresh(); void retry() }}>{checking ? '核验中…' : '重新连接'}</Button>
             </main>
           ) : wall && (config?.demo || (user?.householdId && !user.policy?.restricted)) ? (
             <WallPage demo={!!config?.demo} onSignedOut={user ? signedOut : undefined} />
