@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react'
-import { ArrowLeft, KeyRound } from 'lucide-react'
-import { clearButlerModel, getButlerModel, saveButlerModel, type ButlerModelStatus } from '../../api/client.ts'
+import { ArrowLeft, KeyRound, PlugZap } from 'lucide-react'
+import { clearButlerModel, getButlerModel, probeButler, saveButlerModel, type ButlerModelStatus } from '../../api/client.ts'
 
 const flash = 'deepseek-flash'
 const field = 'mt-1 w-full rounded-md border border-border-default bg-bg-app px-2.5 py-2 text-text-primary focus:outline-accent'
 
-export default function ModelSettings({ onBack, onChange }: { onBack: () => void; onChange: () => void }) {
+export default function ModelSettings({ onBack }: { onBack: () => void }) {
   const [status, setStatus] = useState<ButlerModelStatus>()
   const [model, setModel] = useState(flash)
   const [key, setKey] = useState('')
@@ -35,10 +35,23 @@ export default function ModelSettings({ onBack, onChange }: { onBack: () => void
       setStatus(result)
       setModel(result.personal ? result.model : flash)
       setKey('')
-      setNotice(clear ? '已恢复默认设置。' : '已保存。可点上方「测速」验证连接。')
-      onChange()
+      setNotice(clear ? '已恢复默认设置。' : '已保存。仍需在对话中逐次确认外发。')
     } catch (error) {
       setNotice(error instanceof Error ? error.message : '操作失败，请重试。')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function testConnection() {
+    if (busy || !status?.configured) return
+    setBusy(true)
+    setNotice('正在测试已保存的模型连接…')
+    try {
+      const result = await probeButler()
+      setNotice(result.ok ? `${result.model} · ${result.milliseconds} ms · ${result.detail}` : result.detail)
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : '连接测试失败。')
     } finally {
       setBusy(false)
     }
@@ -73,7 +86,7 @@ export default function ModelSettings({ onBack, onChange }: { onBack: () => void
           onChange={(e) => setKey(e.target.value)} />
       </label>
       <p className="text-[11px] leading-relaxed text-text-muted">
-        设置保存在本机服务端，仅当前账号使用，重启后仍有效。回到对话勾选「允许外部模型」后才会发送指令。
+        个人设置保存在本组应用服务端，仅供当前账号使用。默认由应用服务解析。若需外发，请在对话中输入提问，点「外发预览」并逐次确认。
       </p>
       <div role="status" className="text-[11px] text-text-primary">{notice}</div>
       <div className="mt-auto flex items-center gap-3">
@@ -82,6 +95,13 @@ export default function ModelSettings({ onBack, onChange }: { onBack: () => void
         {(status?.personal || !status) && <button type="button" disabled={busy} onClick={() => void update(true)}
           className="rounded-lg border border-border-default px-3 py-2 hover:bg-bg-subtle">清除配置</button>}
       </div>
+      {status?.configured && <div className="flex items-center gap-2 border-t border-border-default pt-2">
+        <p className="text-[11px] leading-relaxed">测速会向已保存的外部模型发送固定测试语句，可能产生费用。不会附加提问或设备信息。</p>
+        <button type="button" disabled={busy} onClick={() => void testConnection()}
+          className="flex min-h-9 shrink-0 items-center gap-1 rounded-lg border border-border-default px-2 hover:bg-bg-subtle disabled:opacity-45">
+          <PlugZap size={13} />测速
+        </button>
+      </div>}
     </form>
   )
 }

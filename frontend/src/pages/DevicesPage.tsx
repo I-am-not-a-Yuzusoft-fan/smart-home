@@ -8,6 +8,7 @@ import { Button } from '../components/ui/button.tsx'
 import RoomDeviceList from '../components/workspace/RoomDeviceList.tsx'
 import AccessDialog from '../features/access/AccessDialog.tsx'
 import FamilyCenter from '../features/family/FamilyCenter.tsx'
+import LightScreen from '../features/access/LightScreen.tsx'
 import { scopeOf } from '../features/access/session.ts'
 import { cn } from '../lib/utils.ts'
 import { connectLiveState, useLiveStore } from '../store/liveState.ts'
@@ -15,7 +16,13 @@ import { connectLiveState, useLiveStore } from '../store/liveState.ts'
 const MascotLayer = lazy(() => import('../features/mascot/MascotLayer.tsx'))
 
 /** 仅拉取授权设备，不加载户型、家庭日志、模拟环境或全屋场景。 */
-export default function DevicesPage({ user, onSignedOut }: { user: SessionUser; onSignedOut: () => void }) {
+type Props = { user: SessionUser; onSignedOut: () => void }
+
+export default function DevicesPage(props: Props) {
+  return props.user.panel ? <LightScreen {...props} /> : <GrantedDevices {...props} />
+}
+
+function GrantedDevices({ user, onSignedOut }: Props) {
   const [data, setData] = useState<{ items: Item[]; types: ItemType[] }>()
   const [selected, setSelected] = useState<string | null>(null)
   const [revision, setRevision] = useState(0)

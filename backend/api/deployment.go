@@ -79,7 +79,10 @@ func (s *Server) readiness(w http.ResponseWriter, r *http.Request) {
 	ready := s.db() != nil
 	if ready {
 		var ok bool
-		e := s.db().QueryRow(ctx, `SELECT to_regclass('login_session') IS NOT NULL AND to_regclass('action_preview') IS NOT NULL AND to_regclass('control_device') IS NOT NULL AND to_regclass('household_event') IS NOT NULL`).Scan(&ok)
+		e := s.db().QueryRow(ctx, `SELECT to_regclass('login_session') IS NOT NULL AND to_regclass('action_preview') IS NOT NULL AND to_regclass('control_device') IS NOT NULL AND to_regclass('household_event') IS NOT NULL
+            AND to_regclass('request_window') IS NOT NULL
+            AND EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='plan_meta'::regclass AND attname='layout_revision' AND NOT attisdropped)
+            AND EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='app_user'::regclass AND attname='panel' AND NOT attisdropped)`).Scan(&ok)
 		ready = e == nil && ok
 	}
 	active, e := s.deploymentStatus(ctx)

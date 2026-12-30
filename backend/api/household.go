@@ -17,6 +17,7 @@ import (
 var reValidUsername = regexp.MustCompile(`^[a-zA-Z0-9_.-]{2,32}$`)
 
 type sessionUserResponse struct {
+	Panel          bool                   `json:"panel,omitempty"`
 	Id             openapi_types.UUID     `json:"id"`
 	Username       string                 `json:"username"`
 	DisplayName    string                 `json:"displayName"`
@@ -40,6 +41,16 @@ func sessionUserPayload(a Account) sessionUserResponse {
 	if a.HouseholdID != nil && *a.HouseholdID != uuid.Nil {
 		s := a.HouseholdID.String()
 		resp.HouseholdId = &s
+	}
+	if a.Panel {
+		// A shared terminal needs a signed-in scope, never the real family identifier or device grant list.
+		scope := "panel"
+		resp.Panel = true
+		resp.HouseholdId = &scope
+		resp.HouseholdName = ""
+		resp.Username = "panel"
+		resp.Policy.Grants = []itemstore.Grant{}
+		return resp
 	}
 	if a.Role == "admin" && a.InviteToken != "" {
 		resp.InviteToken = a.InviteToken
@@ -101,7 +112,11 @@ func (s *Server) Register(w http.ResponseWriter, r *http.Request) {
 
 	acct, err := hs.RegisterUser(r.Context(), username, displayName, string(hash), role, req.HouseholdName)
 	if err != nil {
-		if errors.Is(err, ErrUsernameExists) || errors.Is(err, ErrHouseholdLimit) {
+		if errors.Is(err, ErrHouseholdLimit) {
+			writeError(w, 409, gen.CONFLICT, ErrHouseholdLimit.Error())
+			return
+		}
+		if errors.Is(err, ErrUsernameExists) {
 			writeError(w, http.StatusConflict, gen.CONFLICT, "该用户名已被注册")
 			return
 		}

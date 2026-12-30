@@ -121,7 +121,7 @@ type ItemTypeStore interface {
 
 var capabilityKeyPattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 
-// ListItemTypes 返回全部类型模板。成员也能读：前端只读渲染家具库。
+// ListItemTypes 只向受限成员返回其可见物品正在使用的类型。
 func (s *Server) ListItemTypes(w http.ResponseWriter, r *http.Request) {
 	types, err := s.itemTypes.ListItemTypes(r.Context())
 	if err != nil {
@@ -129,13 +129,29 @@ func (s *Server) ListItemTypes(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "读取类型模板失败")
 		return
 	}
+	var visible map[string]bool
+	if store.Restricted(r.Context()) {
+		items, err := s.items.ListItems(r.Context(), store.ItemFilter{})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, gen.INTERNAL, "无法核对物品权限")
+			return
+		}
+		visible = make(map[string]bool, len(items))
+		for _, item := range items {
+			if store.CanViewItem(r.Context(), item.ID) {
+				visible[item.TypeKey] = true
+			}
+		}
+	}
 	type catalogueEntry struct {
 		gen.ItemType
 		Builtin bool `json:"builtin"`
 	}
 	out := make([]catalogueEntry, 0, len(types))
 	for _, typ := range types {
-		out = append(out, catalogueEntry{toGenItemType(typ), store.SharedType(typ.Key)})
+		if visible == nil || visible[typ.Key] {
+			out = append(out, catalogueEntry{toGenItemType(typ), store.SharedType(typ.Key)})
+		}
 	}
 	writeJSON(w, http.StatusOK, out)
 }

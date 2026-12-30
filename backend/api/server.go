@@ -28,6 +28,7 @@ type Username = string
 
 // Account 是鉴权需要的最小用户投影，避免接口层依赖生成代码的行结构。
 type Account struct {
+	Panel          bool
 	ID             openapi_types.UUID
 	Username       string
 	DisplayName    string
@@ -197,10 +198,8 @@ func (s *Server) Healthz(w http.ResponseWriter, _ *http.Request) {
 // Login 校验口令并设置会话 Cookie。用户不存在与口令错误返回同一个 401，避免枚举账号。
 func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
 	var req gen.LoginRequest
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "请求体解析失败")
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 	if req.Username == "" || req.Password == "" {
@@ -220,7 +219,7 @@ func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "服务内部错误")
 		return
 	}
-	if bcrypt.CompareHashAndPassword([]byte(acct.PasswordHash), []byte(req.Password)) != nil {
+	if acct.Panel || bcrypt.CompareHashAndPassword([]byte(acct.PasswordHash), []byte(req.Password)) != nil {
 		writeError(w, http.StatusUnauthorized, gen.UNAUTHENTICATED, "用户名或口令错误")
 		return
 	}

@@ -42,6 +42,7 @@ func (s *Server) Router() http.Handler {
 	r.Use(s.guardDeployment)
 	r.Use(requireCsrfHeader)
 	r.Use(s.requireSession)
+	r.Use(s.sharedBudget)
 	r.Use(s.trackEdits)
 
 	// 默认的 ErrorHandlerFunc 会 http.Error 出纯文本，前端 JSON.parse 直接抛
@@ -57,6 +58,10 @@ func (s *Server) Router() http.Handler {
 	// 契约里写出来只会让 codegen 生成难用的 union。鉴权链是同一个。
 	r.Get("/api/public/config", s.PublicConfig)
 	r.Get("/api/readyz", s.readiness)
+	r.Post("/api/household/panels", s.createPanel)
+	r.Post("/api/auth/panel", s.pairPanel)
+	r.Get("/api/panel", s.panelLamps)
+	r.Post("/api/panel", s.panelLamps)
 	r.Post("/api/auth/logout-all", s.logoutAll)
 	s.accessRoutes(r)
 	r.Get("/api/household/quiet", s.quiet)
@@ -150,6 +155,7 @@ var publicPaths = map[string]bool{
 	"/api/readyz":        true,
 	"/api/auth/login":    true,
 	"/api/auth/register": true,
+	"/api/auth/panel":    true,
 	"/api/auth/logout":   true,
 	"/api/public/config": true,
 }

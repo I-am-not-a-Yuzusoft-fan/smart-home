@@ -1,7 +1,7 @@
 import { AlertCircle, Home, KeyRound, Loader2, Shield, User, UserPlus } from 'lucide-react'
 import { useState, type FormEvent } from 'react'
 import { toast } from 'sonner'
-import { ApiError, login, register, type PublicConfig, type SessionUser } from '../api/client.ts'
+import { ApiError, getMe, login, register, request, type PublicConfig, type SessionUser } from '../api/client.ts'
 import { Badge } from '../components/ui/badge.tsx'
 import { Button } from '../components/ui/button.tsx'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card.tsx'
@@ -24,6 +24,8 @@ type AuthTab = 'login' | 'register'
  */
 export default function LoginPage({ onSignedIn, notice, config }: Props) {
   const [tab, setTab] = useState<AuthTab>('login')
+  const [panelCode, setPanelCode] = useState('')
+  const [pairError, setPairError] = useState('')
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [displayName, setDisplayName] = useState('')
@@ -69,6 +71,24 @@ export default function LoginPage({ onSignedIn, notice, config }: Props) {
         setError('网络异常，请稍后重试')
       }
     } finally {
+      setSubmitting(false)
+    }
+  }
+
+  async function pair(e: FormEvent) {
+    e.preventDefault()
+    if (submitting) return
+    setPairError('')
+    setSubmitting(true)
+    try {
+      await request('/api/auth/panel', { method: 'POST', body: JSON.stringify({ code: panelCode.trim() }), signal: AbortSignal.timeout(10_000) })
+      const panel = await getMe()
+      if (!panel.panel) throw new Error('登录身份已变化，请刷新核对。')
+      onSignedIn(panel)
+    } catch (e) {
+      setPairError(e instanceof ApiError ? e.message : '配对结果未知，请刷新核对。配对码只可使用一次。')
+    } finally {
+      setPanelCode('')
       setSubmitting(false)
     }
   }
@@ -291,6 +311,16 @@ export default function LoginPage({ onSignedIn, notice, config }: Props) {
             </Button>
           </form>
 
+          {tab === 'login' && <details className="text-sm text-text-secondary">
+            <summary className="cursor-pointer text-center text-accent">配对来客屏</summary>
+            <form onSubmit={pair} className="mt-3 space-y-2 rounded-md bg-bg-subtle p-3">
+              <Label htmlFor="panel-code">一次性配对码</Label>
+              <Input id="panel-code" required autoComplete="off" maxLength={24} spellCheck={false} autoCapitalize="characters"
+                value={panelCode} onChange={(event) => setPanelCode(event.target.value)} placeholder="请向家庭管理员索取 16 位代码" />
+              {pairError && <p role="alert" className="text-xs text-status-danger">{pairError}</p>}
+              <Button disabled={submitting} type="submit" variant="outline" className="w-full">配对并查看灯光</Button>
+            </form>
+          </details>}
           {config?.demo && <div className="space-y-2 border-t border-border-default pt-4">
             <p className="text-xs font-medium text-text-muted">默认演示家庭账号（点击一键填入）</p>
             <div className="grid grid-cols-2 gap-2">

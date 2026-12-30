@@ -232,7 +232,9 @@ func main() {
 		}
 		_, err = pool.Exec(c, `DELETE FROM action_preview WHERE expires_at<=now();
      DELETE FROM login_session WHERE expires_at<=now();
+     DELETE FROM request_window WHERE renew_at<=now();
      DELETE FROM guest_invite WHERE expires_at<=now();
+     DELETE FROM app_user u WHERE panel AND NOT EXISTS(SELECT 1 FROM login_session s WHERE s.user_id=u.id AND s.expires_at>now());
      DELETE FROM household_event WHERE created_at<now()-interval '30 days' AND (kind<>'warning' OR status='resolved')`)
 		return err
 	})

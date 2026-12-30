@@ -268,6 +268,7 @@ export default function MascotLayer({ userId, restricted, reserveRight, onInspec
         </PopoverTrigger>
       </div>}
       <ButlerPanel
+        key={JSON.stringify([userId, !!restricted])}
         layout={restricted ? { ...layout.panel, side: 'bottom', sideOffset: 6 } : layout.panel}
         live2d={live2d}
         modelName={cubism?.name}
