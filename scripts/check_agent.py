@@ -43,6 +43,7 @@ def trace(page, panel, writes):
     def button(name):
         return panel.get_by_role("button", name=name, exact=True)
 
+    panel.get_by_role("checkbox", name=re.compile("读取物品与状态")).check()
     panel.get_by_role("checkbox", name=re.compile("识图建户")).check()
     button("保存授权").click()
     button("识图建户").click()
@@ -108,6 +109,10 @@ def trace(page, panel, writes):
     expect(button("发送几何数据校验")).to_be_enabled()
     page.screenshot(path=".cache/agent-trace-desktop.png")
     page.set_viewport_size({"width": 390, "height": 844})
+    # A foreground session recheck for the same account should keep this draft.
+    with page.expect_response("**/api/auth/me"):
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    expect(panel.get_by_role("img", name="自动描图预览")).to_be_visible()
     page.screenshot(path=".cache/agent-trace-mobile.png")
     assert panel.evaluate("(el) => el.scrollWidth <= el.clientWidth")
     page.set_viewport_size({"width": 1366, "height": 840})
