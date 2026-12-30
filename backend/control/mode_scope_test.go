@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +13,7 @@ import (
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/control"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func createScene(t *testing.T, r *control.ModeRunner, h testHome, steps ...control.ModeNode) uuid.UUID {
@@ -92,12 +93,29 @@ func insertTempModeForHousehold(t *testing.T, pool *pgxpool.Pool, a testHome, d 
 	return mode
 }
 
+// Stop just after the first step commits. The executor holds no connection
+// or row lock here, so other services can replay and cancel the run normally.
+type sceneStepBarrier struct {
+	reached chan uuid.UUID
+	release chan struct{}
+}
+
+func (b *sceneStepBarrier) BroadcastRunStep(msg control.RunStepMessage) {
+	if msg.NodeID == "wait" && msg.Status == control.StepStatusRunning {
+		b.reached <- msg.RunID
+		<-b.release
+	}
+}
+
 func TestSceneReplayAndCancellationAcrossRevisions(t *testing.T) {
 	pool := openTestPool(t)
 	a := addHome(t, pool)
 	cmd := control.NewCommandHandler(pool, device.NewSimulatorAdapter(0, 0), time.Second)
-	left, right := control.NewModeRunner(pool, cmd, nil), control.NewModeRunner(pool, cmd, nil)
-	mode := createScene(t, left, a, control.ModeNode{NodeID: "wait", Type: "delay", Ms: 500}, control.ModeNode{NodeID: "after", Type: "action", ItemID: &a.lamp, Capability: "on", Value: true})
+	barrier := &sceneStepBarrier{reached: make(chan uuid.UUID, 12), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(barrier.release) })
+	defer release()
+	left, right := control.NewModeRunner(pool, cmd, barrier), control.NewModeRunner(pool, cmd, barrier)
+	mode := createScene(t, left, a, control.ModeNode{NodeID: "wait", Type: "delay", Ms: 50}, control.ModeNode{NodeID: "after", Type: "action", ItemID: &a.lamp, Capability: "on", Value: true})
 	req := control.StartRequest{RequestID: uuid.New()}
 	type result struct {
 		run control.RunDetail
@@ -119,21 +137,61 @@ func TestSceneReplayAndCancellationAcrossRevisions(t *testing.T) {
 		}
 		if id == uuid.Nil {
 			id = uuid.UUID(result.run.Run.ID.Bytes)
-			if _, err := control.NewModeRunner(pool, cmd, nil).Cancel(a.ctx, id); err != nil {
-				t.Fatal(err)
-			}
 		}
 		if id != uuid.UUID(result.run.Run.ID.Bytes) {
 			t.Fatalf("another run created for same idempotency key")
 		}
 	}
-	time.Sleep(560 * time.Millisecond)
+	select {
+	case running := <-barrier.reached:
+		if running != id {
+			t.Fatal("different run reached the delay")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("executor did not start")
+	}
+	resultAtCancel, err := control.NewModeRunner(pool, cmd, nil).Cancel(a.ctx, id)
+	if err != nil || resultAtCancel.Run.Status != control.RunStatusCancelled {
+		t.Fatalf("cancel during in-flight step: %s, %v", resultAtCancel.Run.Status, err)
+	}
+	release()
+	deadline := time.Now().Add(10 * time.Second)
+	for left.ExecutingForTest(id) || right.ExecutingForTest(id) {
+		if time.Now().After(deadline) {
+			t.Fatal("cancelled executor did not exit")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	cancelled := awaitScene(t, left, a.ctx, id)
-	if cancelled.Run.Status != "cancelled" {
+	if cancelled.Run.Status != control.RunStatusCancelled || len(cancelled.Steps) != 2 ||
+		cancelled.Steps[0].Status != control.StepStatusSkipped || cancelled.Steps[1].Status != control.StepStatusSkipped {
 		t.Fatalf("cancel overwritten by another revision: %+v", cancelled)
 	}
 	if logs, err := cmd.ListLogs(a.ctx, 10); err != nil || len(logs) > 0 {
 		t.Fatalf("cancelled commands reached driver: %+v %v", logs, err)
+	}
+}
+
+func TestSceneLateCancellationAcrossRevisionsPreservesCompletedAction(t *testing.T) {
+	pool := openTestPool(t)
+	a := addHome(t, pool)
+	cmd := control.NewCommandHandler(pool, device.NewSimulatorAdapter(0, 0), time.Second)
+	owner := control.NewModeRunner(pool, cmd, nil)
+	mode := createScene(t, owner, a, control.ModeNode{NodeID: "done", Type: "action", ItemID: &a.lamp, Capability: "on", Value: true})
+	run, err := owner.Start(a.ctx, mode, a.admin, "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := uuid.UUID(run.Run.ID.Bytes)
+	if final := awaitScene(t, owner, a.ctx, id); final.Run.Status != control.RunStatusOK {
+		t.Fatalf("scene did not complete: %+v", final)
+	}
+	late, err := control.NewModeRunner(pool, cmd, nil).Cancel(a.ctx, id)
+	if err != nil || late.Run.Status != control.RunStatusOK || len(late.Steps) != 1 || late.Steps[0].Status != control.StepStatusOK {
+		t.Fatalf("late cancellation rewrote the actual outcome: %+v, %v", late, err)
+	}
+	if logs, err := cmd.ListLogs(a.ctx, 10); err != nil || len(logs) != 1 {
+		t.Fatalf("completed action should have just one receipt, got %d, %v", len(logs), err)
 	}
 }
 
