@@ -1,6 +1,23 @@
 @import "tailwindcss";
 @import "./styles/tokens.css";
 
+/* 页面从后台恢复之前遮住户型、对话和所有 portal，直到服务端确认当前身份。 */
+html[data-checking-access] body > * {
+  opacity: 0 !important;
+  pointer-events: none !important;
+  visibility: hidden !important;
+}
+html[data-checking-access] body::before {
+  content: '正在核验家庭访问权限…';
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  z-index: 2147483647;
+  background: var(--bg-app);
+  color: var(--text-primary);
+}
+
 html,
 body,
 #root {

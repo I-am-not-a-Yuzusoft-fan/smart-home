@@ -34,6 +34,19 @@ const lightType: ItemType = {
 }
 
 describe('实时状态格式化与过期一致性（F4 三处一致）', () => {
+  it('门锁与缺失读数用人能看懂的状态，不能把未知当成关', () => {
+    const type: ItemType = { ...lightType, capabilities: [{ ...lightType.capabilities[0], key: 'locked', name: '上锁' }] }
+    expect(stateSummary(type, { locked: true })).toBe('已上锁')
+    expect(stateSummary(type, { locked: false })).toBe('未上锁')
+    expect(stateSummary(type, { locked: null })).toBe('状态未知')
+    expect(stateSummary(lightType, { brightness: 80 })).toBe('状态未知')
+    expect(stateSummary(lightType, { on: 'unavailable' })).toBe('状态未知')
+  })
+
+  it('传感值不可用或格式错误时不拼接单位或推断有人', () => {
+    expect(stateSummary(sensorType, { temperature: 'unavailable' })).toBe('不可用')
+    expect(stateSummary(sensorType, { temperature: NaN })).toBe('不可用')
+  })
   it('只读传感器超过 60 秒未更新时，liveValuesFor 不返回过期读数，摘要显示不可用', () => {
     const now = Date.parse('2026-11-24T12:00:00Z')
     const staleTs = new Date(now - 61_000).toISOString()

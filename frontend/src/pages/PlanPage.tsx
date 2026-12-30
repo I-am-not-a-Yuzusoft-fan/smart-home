@@ -42,7 +42,7 @@ import HomekitBindingDialog from '../components/HomekitBindingDialog.tsx'
 import MijiaBindingDialog from '../components/MijiaBindingDialog.tsx'
 import { deviceReady, isHomekitType, isMijiaType } from '../features/device/binding.ts'
 import { UnderlayPanel } from '../components/UnderlayPanel.tsx'
-import TypeManager from '../components/TypeManager.tsx'
+const TypeManager = lazy(() => import('../components/TypeManager.tsx'))
 import {
   AlertDialog,
   AlertDialogAction,
@@ -56,19 +56,22 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/ui/tabs.tsx'
 import AppHeader, { type WorkspaceMode } from '../components/workspace/AppHeader.tsx'
 import CanvasFloatingBar, { type CanvasViewMode } from '../components/workspace/CanvasFloatingBar.tsx'
-import CommandLogSheet from '../components/workspace/CommandLogSheet.tsx'
-import ImportExportDialog from '../components/workspace/ImportExportDialog.tsx'
+const CommandLogSheet = lazy(() => import('../components/workspace/CommandLogSheet.tsx'))
+const ImportExportDialog = lazy(() => import('../components/workspace/ImportExportDialog.tsx'))
 import RoomDeviceList from '../components/workspace/RoomDeviceList.tsx'
-import ShortcutHelpDialog from '../components/workspace/ShortcutHelpDialog.tsx'
+const ShortcutHelpDialog = lazy(() => import('../components/workspace/ShortcutHelpDialog.tsx'))
 import { readImage, resolveRoomTextureSpec, useFloorTextureImages } from '../features/assets/textures.ts'
 import MascotLayer from '../features/mascot/MascotLayer.tsx'
 import ModesPanel from '../features/modes/ModesPanel.tsx'
+import { deviceLabels, type DeviceLabel } from '../features/plan/deviceLabels.ts'
 import { placementAt, type Placement } from '../features/plan/placement.ts'
 import { ItemArtwork2D, ItemGraphic } from '../features/plan/itemArtwork2d.tsx'
 import { makeOBB2D, obbsIntersect, type OBB2D } from '../features/plan/collision.ts'
 import { useThemeStore } from '../lib/themeStore.ts'
 import { useCanvasTheme, type CanvasTheme } from '../lib/useCanvasTheme.ts'
 
+const PlacementDialog = lazy(() => import('../features/plan/PlacementDialog.tsx'))
+const AccessDialog = lazy(() => import('../features/access/AccessDialog.tsx'))
 const Canvas3D = lazy(() => import('../features/scene3d/Canvas3D.tsx'))
 import { tidy, wallAngle, wallLength, withAngle, withEndpoint, withLength } from '../features/plan/edit.ts'
 import {
@@ -105,6 +108,9 @@ import { bounds, wallPath } from '../features/plan/selection.ts'
 import { restoreHistory } from '../api/client.ts'
 import { emptyHistory, startPlanSession } from '../api/planSession.ts'
 import { sampleAsFile, syntheticCalibrations, type UnderlaySample } from '../features/plan/samples.ts'
+import FamilyCenter from '../features/family/FamilyCenter.tsx'
+import { scopeOf } from '../features/access/session.ts'
+import { recheckAccess } from '../api/sessionBoundary.ts'
 import { connectLiveState, useLiveStore } from '../store/liveState.ts'
 import { useNow } from '../features/control/useNow.ts'
 import { liveValuesFor, stateSummary } from '../features/control/live.ts'
@@ -390,6 +396,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   const [rightOpen, setRightOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1280 : true))
   const [rightTab, setRightTab] = useState<'modes' | 'device'>('modes')
   const [showShortcuts, setShowShortcuts] = useState(false)
+  const [showMembers, setShowMembers] = useState(false)
   const [showLogs, setShowLogs] = useState(false)
   const [showImportExport, setShowImportExport] = useState(false)
   const [pendingWallDelete, setPendingWallDelete] = useState<{ id: string; message: string } | null>(null)
@@ -463,6 +470,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
     }
   }, [])
 
+  const [modeRevision, setModeRevision] = useState(0)
   const [liveRevision, setLiveRevision] = useState(0)
   useEffect(() => {
     return connectLiveState(
@@ -472,6 +480,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       () => {
         setError((current) => (current === '实时状态序号异常，正在重新获取快照' ? null : current))
       },
+      recheckAccess,
     )
   }, [liveRevision])
 
@@ -518,10 +527,14 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
     return [...furniture, ...rotatedDevices, ...(selected ? [selected] : [])]
   }, [items, selectedItemId, topPhase])
 
+  const labels = useMemo(() => effectiveMode === 'control' ? deviceLabels(items, typeByKey, viewport.scale, selectedItemId)
+    : new Map<string, DeviceLabel>(), [items, typeByKey, viewport.scale, selectedItemId, effectiveMode])
+
   const labelObstacles = useMemo(() => items.map(item => {
     const type = typeByKey.get(item.typeKey)
     return makeOBB2D(item.x, item.y, type?.defaultWidth ?? 60, type?.defaultDepth ?? 60, item.rotation)
-  }), [items, typeByKey])
+  }).concat([...labels.values()].map(({ x, y, width, height }) => makeOBB2D(x + width / 2, y + height / 2, width, height, 0))),
+    [items, typeByKey, labels])
 
   const topNonSelectedId = [...renderedItems]
     .reverse()
@@ -1765,6 +1778,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
     }
   }
 
+  const [placing, setPlacing] = useState<ItemType>()
   const [preview, setPreview] = useState<DragPreview | null>(null)
   const clearPreview = useCallback(() => setPreview(null), [])
 
@@ -1781,16 +1795,20 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   async function onDropType(typ: ItemType, pointer: PointerEvent) {
     if (saving || loading || readIssue) return
     const placement = dropPosition(typ, pointer)
-    if (!placement) return
-    const { x, y, rotation, wallId, wallOffset, blocked } = placement
+    if (placement) await placeItem(placement, typ.name)
+  }
+
+  async function placeItem(placement: Placement, name: string) {
+    if (effectiveMode !== 'edit' || editBusy) return false
+    const { type: typ, x, y, rotation, wallId, wallOffset, blocked } = placement
     if (blocked) {
       toast.warning('无法放置：' + blocked)
-      return
+      return false
     }
     setSaving(true)
     try {
       const created = await createItem({
-        typeKey: typ.key, name: typ.name, x, y, rotation, wallId, wallOffset,
+        typeKey: typ.key, name, x, y, rotation, wallId, wallOffset,
         roomHash: inferNamedRoom(x, y),
       })
       setItems((current) => [...current, created])
@@ -1800,8 +1818,10 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       if (isMijiaType(typ)) setBindingItem(created)
       else if (isHomekitType(typ)) setHomekitBindingItem(created)
       setError(null)
+      return true
     } catch (err) {
       setError(err instanceof Error ? err.message : '布放失败')
+      return false
     } finally {
       setSaving(false)
     }
@@ -1865,6 +1885,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
     if (selectedItemId) {
       setRightTab('device')
       setRightOpen(true)
+      if (window.innerWidth < 1280) setLeftOpen(false)
     } else if (effectiveMode === 'control') {
       setRightTab('modes')
     }
@@ -2009,6 +2030,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       ) : null}
       <AppHeader
         user={user}
+        familyTools={<FamilyCenter user={user} items={items} types={types} onCreated={() => setModeRevision((v) => v + 1)} />}
         mode={effectiveMode}
         onModeChange={(next) => {
           setWorkspaceMode(next)
@@ -2021,7 +2043,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
             setShowUnderlay(false)
           }
         }}
-        liveConnected={liveConnected}
+        liveConnected={liveConnected && !readIssue}
         loading={loading}
         roomCount={plan.rooms.length}
         deviceCount={deviceCount}
@@ -2035,6 +2057,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
           if (window.innerWidth < 1280) setLeftOpen(false)
           setRightOpen(v => !v)
         }}
+        onOpenMembers={() => setShowMembers(true)}
         onOpenTypes={() => setShowTypes(true)}
         onOpenLogs={() => setShowLogs(true)}
         onOpenImportExport={() => setShowImportExport(true)}
@@ -2108,9 +2131,10 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         {leftOpen ? (
-          <aside className="absolute inset-y-0 left-0 z-30 w-60 shrink-0 border-r border-border-default bg-bg-surface shadow-[var(--shadow-lg)] xl:static xl:shadow-none">
+          <aside className="absolute inset-y-0 left-0 z-30 w-[min(21rem,100%)] shrink-0 xl:w-60 border-r border-border-default bg-bg-surface shadow-[var(--shadow-lg)] xl:static xl:shadow-none">
             {effectiveMode === 'control' ? (
               <RoomDeviceList
+                user={user}
                 items={items}
                 types={types}
                 rooms={plan.rooms}
@@ -2119,6 +2143,9 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
                 selectedItemId={selectedItemId}
                 onSelectItem={(id) => {
                   cad.clear()
+                  if (window.innerWidth < 1280) setLeftOpen(false)
+                  setRightTab('device')
+                  setRightOpen(true)
                   setSelectedItemId(id)
                   setSelectedId(null)
                   setSelectedRoomHash(null)
@@ -2135,6 +2162,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
                 }}
                 onCancelDrag={clearPreview}
                 onDropType={onDropType}
+                onPlace={(type) => { if (!editBusy) setPlacing(type) }}
                 types={types}
                 items={items}
                 rooms={plan.rooms}
@@ -2143,6 +2171,9 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
                 onFiltersChange={(patch) => setFilters((current) => ({ ...current, ...patch }))}
                 onSelectItem={(id) => {
                   cad.clear()
+                  if (window.innerWidth < 1280) setLeftOpen(false)
+                  setRightTab('device')
+                  setRightOpen(true)
                   setSelectedItemId(id)
                   setSelectedId(null)
                   setSelectedRoomHash(null)
@@ -2631,6 +2662,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
                   liveValues={vals}
                   theme={canvasTheme}
                   scale={viewport.scale}
+                  label={labels.get(item.id)}
                   summary={summaryOf(item)}
                   opacity={opacity}
                   onSelect={(shift) => {
@@ -2769,7 +2801,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
         </main>
 
         {rightOpen ? (
-          <aside className="absolute inset-y-0 right-0 z-30 flex w-80 shrink-0 flex-col border-l border-border-default bg-bg-surface shadow-[var(--shadow-lg)] xl:static xl:shadow-none">
+          <aside className="absolute inset-y-0 right-0 z-30 flex w-80 max-w-full shrink-0 flex-col border-l border-border-default bg-bg-surface shadow-[var(--shadow-lg)] xl:static xl:shadow-none">
             <Tabs
               value={rightTab}
               onValueChange={(v) => setRightTab(v as 'modes' | 'device')}
@@ -2788,10 +2820,12 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
                 </TabsList>
               </div>
               <TabsContent value="modes" className="min-h-0 flex-1 overflow-hidden">
-                <ModesPanel userRole={user.role} items={items} itemTypes={types} />
+                <ModesPanel key={modeRevision} scope={scopeOf(user)} userRole={user.role} items={items} itemTypes={types} />
               </TabsContent>
               <TabsContent value="device" className="min-h-0 flex-1 overflow-hidden">
                 <ItemInspector
+                  key={selectedItem?.id ?? 'no-selection'}
+                  user={user}
                   item={selectedItem}
                   type={selectedItemType}
                   rooms={plan.rooms}
@@ -2807,19 +2841,34 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
         ) : null}
       </div>
 
-      {showTypes ? <TypeManager onClose={() => setShowTypes(false)} /> : null}
-      <ShortcutHelpDialog open={showShortcuts} onOpenChange={setShowShortcuts} />
-      <CommandLogSheet open={showLogs} onOpenChange={setShowLogs} items={items} types={types} />
-      <MascotLayer userId={user.id} />
-      {user.role === 'admin' ? (
-        <ImportExportDialog
-          open={showImportExport}
-          onOpenChange={setShowImportExport}
-          onImported={async () => {
-            setItems(await listItems())
-          }}
-        />
-      ) : null}
+      {placing && effectiveMode === 'edit' && <Suspense fallback={null}>
+        <PlacementDialog type={placing} scale={viewport.scale} plan={plan} items={items} types={typeByKey}
+          saving={saving} onPlace={placeItem} onClose={() => setPlacing(undefined)} />
+      </Suspense>}
+      {showMembers && <Suspense fallback={null}>
+        <AccessDialog user={user} items={items} types={types} onClose={() => setShowMembers(false)} onSignedOut={onSignedOut} />
+      </Suspense>}
+      <Suspense fallback={<p role="status" className="fixed top-16 right-4 z-50 rounded-md bg-bg-surface p-2 text-sm shadow-md">正在打开…</p>}>
+        {showTypes && user.role === 'admin' && <TypeManager onClose={() => setShowTypes(false)} />}
+        {showShortcuts && <ShortcutHelpDialog open onOpenChange={setShowShortcuts} />}
+        {showLogs && <CommandLogSheet open onOpenChange={setShowLogs} items={items} types={types} />}
+        {showImportExport && user.role === 'admin' && <ImportExportDialog open onOpenChange={setShowImportExport}
+          onImported={async () => { setItems(await listItems()) }} />}
+      </Suspense>
+      <MascotLayer userId={scopeOf(user)} reserveRight={rightOpen} onInspect={(id) => {
+        if (!items.some((item) => item.id === id)) {
+          toast.error('设备已变更，请重新读取设备列表。')
+          return
+        }
+        cad.clear()
+        setWorkspaceMode('control')
+        setSelectedId(null)
+        setSelectedRoomHash(null)
+        setSelectedItemId(id)
+        setRightOpen(true)
+        setRightTab('device')
+        if (window.innerWidth < 1280) setLeftOpen(false)
+      }} />
 
       <MijiaBindingDialog
         onBound={syncBinding}
@@ -3634,6 +3683,7 @@ function ItemShape({
   theme,
   scale,
   summary,
+  label,
   opacity,
   onSelect,
   moving,
@@ -3649,6 +3699,7 @@ function ItemShape({
   theme: CanvasTheme
   scale: number
   summary: string
+  label?: DeviceLabel
   opacity: number
   onSelect: (shift?: boolean) => void
   moving: boolean
@@ -3666,7 +3717,7 @@ function ItemShape({
     if (moving) return
     groupRef.current?.to({ opacity, duration: 0.35 })
   }, [opacity, moving])
-  const labelWidth = Math.max(width, 156 / scale)
+  const labelWidth = label?.width ?? Math.max(width, 156 / scale)
   const labelY = Math.abs(Math.cos(item.rotation * Math.PI / 180)) * depth / 2
     + Math.abs(Math.sin(item.rotation * Math.PI / 180)) * width / 2 + 16 / scale
   return (
@@ -3714,11 +3765,12 @@ function ItemShape({
           theme={theme}
         />
       </Group>
-      {!moving && (selected || hovered || (!draggable && summary && scale >= 0.35)) ? (
+      {!moving && (selected || hovered || (!draggable && summary && label)) ? (
         <Text
-          x={item.x - labelWidth / 2}
-          y={item.y - labelY}
+          x={label?.x ?? item.x - labelWidth / 2}
+          y={label ? label.y + 3 / scale : item.y - labelY}
           width={labelWidth}
+          ellipsis
           align="center"
           text={draggable ? `${item.name} · ${width}×${depth} cm` : summary ? `${item.name} · ${summary}` : item.name}
           fontSize={11 / scale}

@@ -17,7 +17,12 @@ import { clearSakuraPack, importSakuraFolder, loadSakuraPack, revokeSakuraPack, 
  * 2. 只读订阅 useLiveStore 的连接状态与场景运行 note，驱动情绪与气泡（绝不反向写状态）。
  * 3. 外层容器 pointer-events-none，绝不阻挡户型画布拖拽与点选。
  */
-export default function MascotLayer({ userId }: { userId?: string }) {
+export default function MascotLayer({ userId, restricted, reserveRight, onInspect }: {
+  userId?: string
+  restricted?: boolean
+  reserveRight?: boolean
+  onInspect?: (id: string) => void
+}) {
   const mascotVisible = useThemeStore((s) => s.mascotVisible)
   const mascotRenderer = useThemeStore((s) => s.mascotRenderer)
   const [cubism, setCubism] = useState<CubismPack | null>()
@@ -32,7 +37,11 @@ export default function MascotLayer({ userId }: { userId?: string }) {
   // 每次加载从右下角开始，不把拖动位置写入角色或模型缓存。
   const [position, setPosition] = useState<{ x: number; y: number } | null>(null)
   const [viewport, setViewport] = useState(() => ({ width: window.innerWidth, height: window.innerHeight }))
-  const layout = mascotLayout(viewport, live2d, position)
+  // 宽屏为设备详情和卡片留出空间。窄屏抽屉位于浮层上方，防止覆盖开关。
+  const defaultSpot = mascotLayout(viewport, live2d, null).avatar
+  const reserve = reserveRight && viewport.width >= 1280
+  const layout = mascotLayout(viewport, live2d, position ?? (reserve
+    ? { x: defaultSpot.left - 320, y: defaultSpot.top - 56 } : null))
   const drag = useRef<{ x: number; y: number; moved: boolean } | null>(null)
   useEffect(() => {
     const resize = () => setViewport({ width: window.innerWidth, height: window.innerHeight })
@@ -201,7 +210,12 @@ export default function MascotLayer({ userId }: { userId?: string }) {
 
   return (
     <Popover open={panelOpen} onOpenChange={setPanelOpen}>
-      <div className="pointer-events-none fixed z-40" style={layout.avatar}>
+      {restricted ? (
+        <PopoverTrigger asChild>
+          <button type="button" className="inline-flex h-9 w-9 items-center justify-center rounded-md bg-accent-soft text-accent"
+            aria-label={panelOpen ? '收起智能管家' : '打开智能管家'}><Sparkles className="h-4 w-4" /></button>
+        </PopoverTrigger>
+      ) : <div className="pointer-events-none fixed z-20 xl:z-40" style={layout.avatar}>
         {mascot.bubble && !panelOpen && (
           <div
             style={layout.bubble}
@@ -252,13 +266,15 @@ export default function MascotLayer({ userId }: { userId?: string }) {
             </span>
           </button>
         </PopoverTrigger>
-      </div>
+      </div>}
       <ButlerPanel
-        layout={layout.panel}
+        layout={restricted ? { ...layout.panel, side: 'bottom', sideOffset: 6 } : layout.panel}
         live2d={live2d}
         modelName={cubism?.name}
         open={panelOpen}
         userId={userId}
+        restricted={restricted}
+        onInspect={onInspect}
         onClose={() => setPanelOpen(false)}
         onMascotEvent={emit}
         pack={pack}

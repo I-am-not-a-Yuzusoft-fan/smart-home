@@ -31,6 +31,11 @@ func NewButlerStore(pool *pgxpool.Pool) *ButlerStore {
 
 // ListRecentOkCommands 读取最近 days 天内执行成功的真实设备命令，供策略层挖掘习惯。
 func (s *ButlerStore) ListRecentOkCommands(ctx context.Context, days int) ([]ButlerCommandRow, error) {
+	return s.PersonalCommands(ctx, days, uuid.Nil)
+}
+
+// PersonalCommands mines only a single actor's successful manual actions.
+func (s *ButlerStore) PersonalCommands(ctx context.Context, days int, user uuid.UUID) ([]ButlerCommandRow, error) {
 	if days <= 0 {
 		days = 30
 	}
@@ -41,13 +46,15 @@ func (s *ButlerStore) ListRecentOkCommands(ctx context.Context, days int) ([]But
 		JOIN item i ON i.id = cl.item_id AND i.household_id = $2
 		LEFT JOIN room_name rn ON rn.polygon_hash = i.room_hash AND rn.household_id = i.household_id
 		WHERE cl.household_id = $2
-		  AND cl.status = 'ok'
+		  AND cl.status = 'ok' AND cl.source='manual'
+ AND ($3::uuid='00000000-0000-0000-0000-000000000000' OR cl.created_by=$3)
+ AND i.type_key NOT IN ('smart_plug','smart_lock')
 		  AND cl.item_id IS NOT NULL
 		  AND cl.capability_key IS NOT NULL
 		  AND cl.created_at >= now() - make_interval(days => $1)
 		ORDER BY cl.created_at DESC
 		LIMIT 1000
-	`, days, hh)
+	`, days, hh, user)
 	if err != nil {
 		return nil, err
 	}

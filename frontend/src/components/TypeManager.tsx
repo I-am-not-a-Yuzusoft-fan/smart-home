@@ -133,6 +133,7 @@ export default function TypeManager({ onClose }: Props) {
   const [creating, setCreating] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+  const builtin = !creating && !!types.find((t) => t.key === selectedKey)?.builtin
   const [previewOverrides, setPreviewOverrides] = useState<CapabilityValues>({})
   const [pendingConfirm, setPendingConfirm] = useState<{
     title: string
@@ -284,12 +285,13 @@ export default function TypeManager({ onClose }: Props) {
       icons: draft.icons.trim() || undefined,
       defaultWidth: width,
       defaultDepth: depth,
-      driver: draft.kind === 'device' ? draft.driver.trim() || undefined : undefined,
+      driver: draft.kind === 'device' ? 'simulator' : undefined,
       capabilities: draft.capabilities.map(cleanCapability),
     }
   }
 
   async function save() {
+    if (builtin || saving) return
     setSaving(true)
     setError(null)
     try {
@@ -303,7 +305,7 @@ export default function TypeManager({ onClose }: Props) {
           icons: draft.icons.trim(),
           defaultWidth: input.defaultWidth,
           defaultDepth: input.defaultDepth,
-          driver: draft.driver.trim(),
+          driver: input.driver,
           capabilities: input.capabilities,
           capabilitiesVersion: types.find((typ) => typ.key === selectedKey)?.capabilitiesVersion,
         })
@@ -318,7 +320,7 @@ export default function TypeManager({ onClose }: Props) {
   }
 
   function remove() {
-    if (!selectedKey) return
+    if (builtin || !selectedKey) return
     const keyToDelete = selectedKey
     setPendingConfirm({
       title: `删除类型「${draft.name || keyToDelete}」？`,
@@ -355,7 +357,7 @@ export default function TypeManager({ onClose }: Props) {
           <div>
             <h2 className="text-base font-semibold">类型管理</h2>
             <p className="text-xs" style={{ color: 'var(--color-muted)' }}>
-              能力元数据同时驱动表单、校验、模拟器与图标；新增能力项不用改前端代码。
+              内置类型为只读。自定义类型仅本家庭可用，设备仅支持仿真驱动。
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -374,7 +376,7 @@ export default function TypeManager({ onClose }: Props) {
           </p>
         ) : null}
 
-        <div className="grid min-h-0 flex-1 grid-cols-[240px_minmax(0,1fr)]">
+        <div className="grid min-h-0 flex-1 grid-rows-[9rem_minmax(0,1fr)] md:grid-cols-[240px_minmax(0,1fr)] md:grid-rows-1">
           <aside className="min-h-0 overflow-auto p-2" style={{ borderRight: '1px solid var(--color-border)' }}>
             {loading ? (
               <p className="p-2 text-xs" style={{ color: 'var(--color-muted)' }}>读取中…</p>
@@ -394,7 +396,7 @@ export default function TypeManager({ onClose }: Props) {
                     >
                       <span className="block text-sm">{typ.name}</span>
                       <span style={{ color: 'var(--color-muted)' }}>
-                        {typ.kind === 'device' ? '设备' : '家具'} · {typ.key} · v{typ.capabilitiesVersion}
+                        {typ.builtin ? '内置' : '本家庭'} · {typ.kind === 'device' ? '设备' : '家具'} · {typ.key} · v{typ.capabilitiesVersion}
                       </span>
                     </button>
                   </li>
@@ -405,13 +407,13 @@ export default function TypeManager({ onClose }: Props) {
 
           <div className="min-h-0 min-w-0 overflow-auto p-4">
             <fieldset
-              disabled={saving}
+              disabled={saving || builtin}
               className="grid min-w-0 gap-4 lg:grid-cols-2"
               style={{ border: 0, margin: 0, padding: 0 }}
             >
               <section className="grid min-w-0 gap-3">
-                <h3 className="text-sm font-semibold">{creating ? '新建类型' : `编辑 ${draft.key}`}</h3>
-                <div className="grid grid-cols-2 gap-3">
+                <h3 className="text-sm font-semibold">{creating ? '新建类型' : builtin ? `内置只读 · ${draft.key}` : `编辑 ${draft.key}`}</h3>
+                <div className="grid gap-3 sm:grid-cols-2">
                   <label className="grid gap-1 text-xs">
                     类型 key
                     <input
@@ -483,9 +485,8 @@ export default function TypeManager({ onClose }: Props) {
                     <label className="grid gap-1 text-xs">
                       驱动
                       <input
-                        value={draft.driver}
-                        onChange={(e) => updateDraft({ driver: e.target.value })}
-                        placeholder="simulator"
+                        value={builtin ? draft.driver : 'simulator'}
+                        readOnly
                         style={inputStyle}
                         className="px-2 py-1 text-sm"
                       />
@@ -543,14 +544,22 @@ export default function TypeManager({ onClose }: Props) {
         </div>
 
         <footer className="flex items-center justify-end gap-2 px-4 py-3" style={{ borderTop: '1px solid var(--color-border)' }}>
-          {!creating && selectedKey ? (
+          {!creating && selectedKey && !builtin ? (
             <button onClick={() => remove()} disabled={saving} className="px-3 py-1 text-xs" style={{ ...buttonStyle, color: 'var(--color-danger)' }}>
               删除类型
             </button>
           ) : null}
-          <button onClick={() => void save()} disabled={saving} className="px-3 py-1 text-xs" style={buttonStyle}>
+          {builtin ? (
+            <button onClick={() => {
+              const copy = { ...draft, key: '', driver: 'simulator', capabilities: draft.capabilities.map(cleanCapability) }
+              startCreate()
+              setDraft(copy)
+            }} disabled={saving} className="px-3 py-1 text-xs" style={buttonStyle}>
+              复制为家庭自定义类型
+            </button>
+          ) : <button onClick={() => void save()} disabled={saving} className="px-3 py-1 text-xs" style={buttonStyle}>
             {saving ? '保存中…' : creating ? '创建类型' : '保存修改'}
-          </button>
+          </button>}
         </footer>
       </section>
 

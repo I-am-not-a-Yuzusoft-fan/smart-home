@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/api/gen"
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 )
 
 // ItemType 是类型模板的领域视图。key 是稳定身份，创建后不得重命名。
@@ -128,9 +129,13 @@ func (s *Server) ListItemTypes(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "读取类型模板失败")
 		return
 	}
-	out := make([]gen.ItemType, 0, len(types))
+	type catalogueEntry struct {
+		gen.ItemType
+		Builtin bool `json:"builtin"`
+	}
+	out := make([]catalogueEntry, 0, len(types))
 	for _, typ := range types {
-		out = append(out, toGenItemType(typ))
+		out = append(out, catalogueEntry{toGenItemType(typ), store.SharedType(typ.Key)})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -146,6 +151,10 @@ func (s *Server) CreateItemType(w http.ResponseWriter, r *http.Request) {
 	}
 
 	in := itemTypeFromInput(body)
+	if in.Driver != nil && *in.Driver != "" && *in.Driver != "simulator" {
+		writeError(w, 400, gen.VALIDATIONFAILED, "自定义模板仅支持模拟驱动")
+		return
+	}
 	if msg, ok := validateItemType(in); !ok {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, msg)
 		return
@@ -173,6 +182,14 @@ func (s *Server) UpdateItemType(w http.ResponseWriter, r *http.Request, key stri
 		return
 	}
 
+	if store.SharedType(key) {
+		writeError(w, 409, gen.CONFLICT, "公共模板只读，请创建家庭模板")
+		return
+	}
+	if body.Driver != nil && *body.Driver != "" && *body.Driver != "simulator" {
+		writeError(w, 400, gen.VALIDATIONFAILED, "自定义模板仅支持模拟驱动")
+		return
+	}
 	existing, err := s.itemTypes.GetItemType(r.Context(), key)
 	if err != nil {
 		if errors.Is(err, ErrItemTypeNotFound) {
@@ -235,8 +252,13 @@ func (s *Server) DeleteItemType(w http.ResponseWriter, r *http.Request, key stri
 	if !requireAdmin(w, r) {
 		return
 	}
-	s.edits.mu.Lock()
-	defer s.edits.mu.Unlock()
+	if store.SharedType(key) {
+		writeError(w, 409, gen.CONFLICT, "公共模板只读")
+		return
+	}
+	sessions := s.editsFor(r.Context())
+	sessions.mu.Lock()
+	defer sessions.mu.Unlock()
 	refs, err := s.itemTypes.CountItemsByType(r.Context(), key)
 	if err != nil {
 		s.log.ErrorContext(r.Context(), "统计类型引用失败", "err", err)
@@ -262,7 +284,7 @@ func (s *Server) DeleteItemType(w http.ResponseWriter, r *http.Request, key stri
 		writeError(w, http.StatusNotFound, gen.NOTFOUND, "类型不存在")
 		return
 	}
-	s.edits.invalidateType(key, pageKey(r), w)
+	sessions.invalidateType(store.StoredTypeKey(r.Context(), key), pageKey(r), w)
 	s.invalidateButlerWhitelist()
 	w.WriteHeader(http.StatusNoContent)
 }

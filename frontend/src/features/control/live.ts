@@ -9,6 +9,22 @@ const optionLabel = (capability: Capability, value: unknown): string => {
   return capability.options.find((option) => option.value === value)?.label ?? String(value)
 }
 
+export function hasReading(cap: Capability, value: unknown): boolean {
+  if (value == null || value === 'unavailable') return false
+  if (cap.type === 'number') return typeof value === 'number' && Number.isFinite(value)
+  if (cap.type === 'bool') return typeof value === 'boolean'
+  return typeof value === 'string'
+}
+
+export function readingLabel(cap: Capability, value: unknown) {
+  if (!hasReading(cap, value)) return '状态未知'
+  if (cap.key === 'locked') return value ? '已上锁' : '未上锁'
+  if (cap.key === 'occupied') return value ? '有人' : '无人'
+  if (cap.type === 'bool') return value ? '开启' : '关闭'
+  if (cap.type === 'enum') return optionLabel(cap, value)
+  return `${value}${cap.unit ?? ''}`
+}
+
 /** 只有只读能力（传感器）有过期语义；可写设备长时间未操作仍保留当前状态。 */
 export function isCapabilityStale(
   capability: Pick<Capability, 'writable'>,
@@ -39,22 +55,19 @@ export function mergeControlValues(
  */
 export function stateSummary(type: ItemType | undefined, values: Record<string, unknown>): string {
   if (!type) return ''
-  const on = type.capabilities.find((capability) => capability.key === 'on')
-  if (on && typeof values.on === 'boolean') return values.on ? '开' : '关'
-  const mode = type.capabilities.find((capability) => capability.key === 'mode')
-  if (mode && values.mode !== undefined) return optionLabel(mode, values.mode)
-  const position = type.capabilities.find((capability) => capability.key === 'position')
-  if (position && typeof values.position === 'number') return `${values.position}%`
-  const temperature = type.capabilities.find((capability) => capability.key === 'temperature')
-  if (temperature && typeof values.temperature === 'number') return `${values.temperature}${temperature.unit ?? ''}`
-  const occupied = type.capabilities.find((capability) => capability.key === 'occupied')
-  if (occupied && typeof values.occupied === 'boolean') return values.occupied ? '有人' : '无人'
-  const first = type.capabilities.find((capability) => values[capability.key] !== undefined)
-  if (!first) {
-    const isReadOnlySensor = type.capabilities.length > 0 && type.capabilities.every((c) => !c.writable)
-    return isReadOnlySensor ? '不可用' : ''
+  for (const key of ['locked', 'on', 'power', 'mode', 'position', 'temperature', 'occupied']) {
+    const cap = type.capabilities.find((c) => c.key === key)
+    if (!cap) continue
+    const value = values[key]
+    if (key === 'on' || key === 'power') {
+      return typeof value === 'boolean' ? (value ? '开' : '关') : '状态未知'
+    }
+    if (key === 'locked' || hasReading(cap, value)) return readingLabel(cap, value)
   }
-  return `${first.name} ${String(values[first.key])}${first.unit ?? ''}`
+  const first = type.capabilities.find((c) => hasReading(c, values[c.key]))
+  if (first) return `${first.name} ${readingLabel(first, values[first.key])}`
+  if (!type.capabilities.length) return ''
+  return type.capabilities.every((c) => !c.writable) ? '不可用' : '状态未知'
 }
 
 /** 从实时 store 里挑出某件物品的全部有效能力值（过期的只读传感器读数不返回）。 */
@@ -67,7 +80,7 @@ export function liveValuesFor(
   const values: Record<string, unknown> = {}
   for (const capability of type?.capabilities ?? []) {
     const state = states[`${itemId}:${capability.key}`]
-    if (!state) continue
+    if (!state || !hasReading(capability, state.value)) continue
     if (isCapabilityStale(capability, state.ts, nowMs)) continue
     values[capability.key] = state.value
   }

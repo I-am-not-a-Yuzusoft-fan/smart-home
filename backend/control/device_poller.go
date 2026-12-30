@@ -3,17 +3,17 @@ package control
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device"
-	storegen "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store/gen"
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 )
 
 // DevicePoller 定期轮询实现了 device.StatePoller 的已绑定真实设备（如米家台灯），
@@ -40,167 +40,169 @@ func NewDevicePoller(pool *pgxpool.Pool, registry *device.Registry, broadcaster 
 	}
 }
 
-// Poll 扫描所有已绑定且驱动支持 StatePoller 的设备，拉取实测状态并回传变化项。
+type pollItem struct {
+	ID        uuid.UUID
+	Household uuid.UUID
+	Driver    string
+	Attrs     json.RawMessage
+	UpdatedAt time.Time
+	Specs     []capabilitySpec
+}
+
+// Poll bounds the number of outstanding driver calls. Claims live in the
+// database, so neither another revision nor a local command races a sample.
 func (p *DevicePoller) Poll(ctx context.Context) error {
-	if p == nil || p.pool == nil || p.registry == nil {
-		return nil
-	}
-	if !p.running.TryLock() {
+	if p == nil || p.pool == nil || p.registry == nil || !p.running.TryLock() {
 		return nil
 	}
 	defer p.running.Unlock()
-
-	q := storegen.New(p.pool)
-	types, err := q.ListItemTypes(ctx)
+	rows, err := p.pool.Query(ctx, `
+  SELECT i.id,i.household_id,t.driver,i.attrs,i.updated_at,t.capabilities
+  FROM item i JOIN item_type t ON t.key=i.type_key
+  WHERE t.driver<>'' AND t.driver<>'simulator' AND i.attrs ? 'binding'
+  ORDER BY i.household_id,i.id`)
 	if err != nil {
 		return err
 	}
-	driverByType := make(map[string]string, len(types))
-	for _, t := range types {
-		if t.Driver.Valid {
-			driverByType[t.Key] = strings.TrimSpace(t.Driver.String)
-		}
-	}
-
-	type polledItem struct {
-		id          uuid.UUID
-		householdID uuid.UUID
-		typeKey     string
-		attrs       json.RawMessage
-	}
-	rows, err := p.pool.Query(ctx, `SELECT id, household_id, type_key, attrs FROM item`)
+	items, err := pgx.CollectRows(rows, pgx.RowToStructByPos[pollItem])
 	if err != nil {
 		return err
 	}
-	var items []polledItem
-	for rows.Next() {
-		var id, hh pgtype.UUID
-		var it polledItem
-		if err := rows.Scan(&id, &hh, &it.typeKey, &it.attrs); err != nil {
-			rows.Close()
-			return err
-		}
-		it.id = uuid.UUID(id.Bytes)
-		it.householdID = uuid.UUID(hh.Bytes)
-		items = append(items, it)
+	jobs := make(chan pollItem, len(items))
+	for _, it := range items {
+		jobs <- it
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+	close(jobs)
+	var wg sync.WaitGroup
+	for range min(len(items), 3) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for it := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				if err := p.sample(store.WithHousehold(ctx, it.Household), it); err != nil && p.log != nil {
+					p.log.WarnContext(ctx, "未能更新设备采样", "itemId", it.ID)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return ctx.Err()
+}
+
+func (p *DevicePoller) sample(ctx context.Context, it pollItem) error {
+	drv, ok := p.registry.Get(it.Driver)
+	if !ok {
+		return nil
+	}
+	poller, ok := drv.(device.StatePoller)
+	if !ok {
+		return nil
+	}
+	binding := scopedBinding(bindingOf(it.Attrs), it.Household)
+	if len(binding) == 0 {
+		return nil
+	}
+	owner := uuid.New()
+	tag, err := p.pool.Exec(ctx, `INSERT INTO control_device(item_id,lease_owner,lease_until,last_poll_at)
+ SELECT i.id,$3,clock_timestamp()+$4*interval '1 millisecond',clock_timestamp()
+ FROM item i WHERE i.id=$1 AND i.household_id=$2 AND i.updated_at=$5
+ ON CONFLICT(item_id) DO UPDATE SET lease_owner=excluded.lease_owner,lease_until=excluded.lease_until,last_poll_at=excluded.last_poll_at
+ WHERE (control_device.lease_owner IS NULL OR control_device.lease_until<clock_timestamp())
+ AND (control_device.last_poll_at IS NULL OR control_device.last_poll_at<clock_timestamp()-interval '1 second')`,
+		it.ID, it.Household, owner, (p.timeout + finishTimeout + time.Second).Milliseconds(), it.UpdatedAt)
+	if err != nil || tag.RowsAffected() == 0 {
 		return err
 	}
 
-	for _, item := range items {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		driverName := driverByType[item.typeKey]
-		if driverName == "" || driverName == "simulator" {
-			continue
-		}
-		drv, ok := p.registry.Get(driverName)
-		if !ok {
-			continue
-		}
-		poller, ok := drv.(device.StatePoller)
-		if !ok {
-			continue
-		}
-		binding := bindingOf(item.attrs)
-		if len(binding) == 0 {
-			continue
-		}
-		if _, hasHH := binding["householdId"]; !hasHH && item.householdID != uuid.Nil {
-			binding["householdId"] = item.householdID.String()
-		}
-
-		pollCtx, cancel := context.WithTimeout(ctx, p.timeout)
-		reported, err := poller.PollState(pollCtx, binding)
-		cancel()
-		if err != nil {
-			// 设备离线或尚未扫码建立云会话时静默跳过，避免刷屏或覆盖已有状态。
-			continue
-		}
-		if len(reported) == 0 {
-			continue
-		}
-
-		if err := p.applyReportedState(ctx, item.householdID, item.id, reported); err != nil && p.log != nil {
-			p.log.WarnContext(ctx, "同步设备轮询状态失败", "itemId", item.id.String(), "err", err)
+	readCtx, cancel := context.WithTimeout(ctx, p.timeout)
+	reported, readErr := poller.PollState(readCtx, binding)
+	if readCtx.Err() != nil {
+		readErr = readCtx.Err()
+	}
+	cancel()
+	at := time.Now()
+	finish, stop := context.WithTimeout(context.WithoutCancel(ctx), finishTimeout)
+	defer stop()
+	tx, err := p.pool.Begin(finish)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(finish)
+	var valid bool
+	err = tx.QueryRow(finish, `UPDATE control_device d SET lease_owner=NULL,lease_until=NULL
+ FROM item i WHERE i.id=d.item_id AND d.item_id=$1 AND i.household_id=$2 AND d.lease_owner=$3
+ RETURNING i.updated_at=$4 AND i.attrs=$5::jsonb`, it.ID, it.Household, owner, it.UpdatedAt, it.Attrs).Scan(&valid)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !valid || readErr != nil || len(reported) == 0 {
+		return tx.Commit(finish)
+	}
+	updates, err := saveSamples(finish, tx, it, reported, at)
+	if err != nil {
+		return err
+	}
+	if err = tx.Commit(finish); err != nil {
+		return err
+	}
+	if p.broadcaster != nil {
+		for _, u := range updates {
+			p.broadcaster.Broadcast(u)
 		}
 	}
 	return nil
 }
 
-func (p *DevicePoller) applyReportedState(ctx context.Context, householdID, itemID uuid.UUID, reported map[string]any) error {
-	now := time.Now()
-	q := storegen.New(p.pool)
-	tx, err := p.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	txq := q.WithTx(tx)
-
-	changed := make([]StateMessage, 0, len(reported))
-	for key, val := range reported {
-		encoded, err := json.Marshal(val)
-		if err != nil {
+func saveSamples(ctx context.Context, tx pgx.Tx, it pollItem, reported map[string]any, at time.Time) ([]StateMessage, error) {
+	updates := make([]StateMessage, 0, len(it.Specs))
+	for _, spec := range it.Specs {
+		val, ok := reported[spec.Key]
+		if !ok {
 			continue
 		}
-		same := false
-		if current, err := txq.GetState(ctx, storegen.GetStateParams{
-			ItemID:        pgUUID(itemID),
-			CapabilityKey: key,
-		}); err == nil {
-			var old any
-			if json.Unmarshal(current.Value, &old) == nil {
-				same = jsonEqual(old, val)
+		encoded, err := json.Marshal(val)
+		if err != nil || json.Unmarshal(encoded, &val) != nil {
+			continue
+		}
+		if _, _, ok := validateValue(val, &spec); !ok {
+			continue
+		}
+		var changed, fresh bool
+		err = tx.QueryRow(ctx, `SELECT value<>$3::jsonb,source='device' AND updated_at>clock_timestamp()-interval '25 seconds'
+    FROM capability_state WHERE item_id=$1 AND capability_key=$2`, it.ID, spec.Key, encoded).Scan(&changed, &fresh)
+		if errors.Is(err, pgx.ErrNoRows) {
+			changed = true
+		} else if err != nil {
+			return nil, err
+		}
+		// Every successful poll updates liveness. Only post a fresh timestamp for
+		// a stable value at heartbeat intervals to limit DB and socket traffic.
+		if !changed && fresh {
+			if _, err = tx.Exec(ctx, "UPDATE control_device SET last_read_at=$2 WHERE item_id=$1 AND last_read_at IS DISTINCT FROM $2", it.ID, at); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if err = writeObservation(ctx, tx, it.ID, spec.Key, encoded, "device", at); err != nil {
+			return nil, err
+		}
+		if changed && spec.Writable {
+			// A wall switch has no authenticated operator. It nevertheless supersedes
+			// an older scene, with a passive hold that no actor may silently consume.
+			if _, err = tx.Exec(ctx, `INSERT INTO control_guard(item_id,capability_key,intent_at,manual_at)
+     VALUES($1,$2,$3,$3)
+     ON CONFLICT(item_id,capability_key) DO UPDATE SET intent_at=excluded.intent_at,
+      manual_at=excluded.manual_at,manual_owner=NULL,baseline=NULL`, it.ID, spec.Key, at); err != nil {
+				return nil, err
 			}
 		}
-		if same {
-			continue
-		}
-		if err := txq.UpsertState(ctx, storegen.UpsertStateParams{
-			ItemID:        pgUUID(itemID),
-			CapabilityKey: key,
-			Value:         encoded,
-			Source:        "device",
-			UpdatedAt:     pgTime(now),
-		}); err != nil {
-			return err
-		}
-		if err := txq.InsertHistory(ctx, storegen.InsertHistoryParams{
-			ItemID:        pgUUID(itemID),
-			CapabilityKey: key,
-			Value:         encoded,
-			Source:        "device",
-			RecordedAt:    pgTime(now),
-		}); err != nil {
-			return err
-		}
-		changed = append(changed, StateMessage{
-			HouseholdID:   householdID,
-			ItemID:        itemID,
-			CapabilityKey: key,
-			Value:         val,
-			Source:        "device",
-			UpdatedAt:     now,
-		})
+		updates = append(updates, StateMessage{HouseholdID: it.Household, ItemID: it.ID, CapabilityKey: spec.Key, Value: val, Source: "device", UpdatedAt: at})
 	}
-
-	if len(changed) == 0 {
-		return nil
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return err
-	}
-	if p.broadcaster != nil {
-		for _, msg := range changed {
-			p.broadcaster.Broadcast(msg)
-		}
-	}
-	if p.log != nil {
-		p.log.InfoContext(ctx, "检测到设备外部状态变化并已同步", "itemId", itemID.String(), "changedCount", len(changed))
-	}
-	return nil
+	return updates, nil
 }

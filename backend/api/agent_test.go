@@ -265,7 +265,8 @@ func (a *agentClient) serve(t *testing.T, channel string) {
 	t.Setenv("RELEASE_CHANNEL", channel)
 	t.Setenv("AGENT_ENABLED", "true")
 	session := api.NewSessionCodec("agent-test", time.Hour)
-	var commands api.CommandHandler = control.NewCommandHandler(pool, device.NewSimulatorAdapter(time.Millisecond, 0), time.Second)
+	handler := control.NewCommandHandler(pool, device.NewSimulatorAdapter(time.Millisecond, 0), time.Second)
+	var commands api.CommandHandler = handler
 	if a.wrapCommands != nil {
 		commands = a.wrapCommands(commands)
 	}
@@ -273,8 +274,9 @@ func (a *agentClient) serve(t *testing.T, channel string) {
 		commands, session, false, "test",
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	s.ConfigureDeployment(api.DeploymentOptions{Demo: true, Channel: channel})
+	handler.SetAuthorizer(s.Authorize)
 	if os.Getenv("RUN_AGENT_BROWSER") == "1" {
-		s.SetStaticDir("../../frontend/dist")
+		s.SetStaticDir(agentTestBuild())
 	}
 	a.srv = s.Router()
 }

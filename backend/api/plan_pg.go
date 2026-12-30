@@ -45,6 +45,23 @@ func upsertCornerTx(ctx context.Context, tx pgx.Tx, hh pgtype.UUID, x, y float64
 	return id, err
 }
 
+// Removing a room contour must immediately invalidate grants. Keep historical
+// room labels for undo, but never transfer device rights to a replacement room.
+func geometryChanged(ctx context.Context, tx pgx.Tx, hh pgtype.UUID) (int64, error) {
+	rings, err := namedRings(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+	hashes := make([]string, 0, len(rings))
+	for _, ring := range rings {
+		hashes = append(hashes, ring.Hash)
+	}
+	if _, err = tx.Exec(ctx, `UPDATE item SET room_hash=NULL,updated_at=now()
+ WHERE household_id=$1 AND room_hash IS NOT NULL AND NOT (room_hash=ANY($2::text[]))`, hh, hashes); err != nil {
+		return 0, err
+	}
+	return bumpPlanVersionTx(ctx, tx, hh)
+}
 func bumpPlanVersionTx(ctx context.Context, tx pgx.Tx, hh pgtype.UUID) (int64, error) {
 	var v int64
 	err := tx.QueryRow(ctx, `
@@ -143,7 +160,7 @@ func (p *PGPlan) LoadPlan(ctx context.Context) ([]PlanCorner, []PlanWall, error)
 // CreateWall 在一个事务里：端点按坐标 upsert，再插入墙。
 func (p *PGPlan) CreateWall(ctx context.Context, in WallInput) (bool, error) {
 	hh := householdPGUUID(ctx)
-	tx, err := p.pool.Begin(ctx)
+	tx, err := itemstore.BeginLayout(ctx, p.pool)
 	if err != nil {
 		return false, err
 	}
@@ -174,7 +191,7 @@ func (p *PGPlan) CreateWall(ctx context.Context, in WallInput) (bool, error) {
 	_, err = getWallByPairAndArcTx(ctx, tx, hh, a, b, in.ArcExtent)
 	switch {
 	case err == nil:
-		if _, err := bumpPlanVersionTx(ctx, tx, hh); err != nil {
+		if _, err := geometryChanged(ctx, tx, hh); err != nil {
 			return false, fmt.Errorf("递增版本号: %w", err)
 		}
 		return false, tx.Commit(ctx)
@@ -189,14 +206,14 @@ func (p *PGPlan) CreateWall(ctx context.Context, in WallInput) (bool, error) {
 	`, hh, a, b, in.Thickness, in.ArcExtent); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			if _, err := bumpPlanVersionTx(ctx, tx, hh); err != nil {
+			if _, err := geometryChanged(ctx, tx, hh); err != nil {
 				return false, fmt.Errorf("递增版本号: %w", err)
 			}
 			return false, tx.Commit(ctx)
 		}
 		return false, err
 	}
-	if _, err := bumpPlanVersionTx(ctx, tx, hh); err != nil {
+	if _, err := geometryChanged(ctx, tx, hh); err != nil {
 		return false, fmt.Errorf("递增版本号: %w", err)
 	}
 	return true, tx.Commit(ctx)
@@ -205,7 +222,7 @@ func (p *PGPlan) CreateWall(ctx context.Context, in WallInput) (bool, error) {
 // UpdateWall 改一面墙的两个端点（或厚度）。
 func (p *PGPlan) UpdateWall(ctx context.Context, id openapi_types.UUID, in WallInput) error {
 	hh := householdPGUUID(ctx)
-	tx, err := p.pool.Begin(ctx)
+	tx, err := itemstore.BeginLayout(ctx, p.pool)
 	if err != nil {
 		return err
 	}
@@ -271,7 +288,7 @@ func (p *PGPlan) UpdateWall(ctx context.Context, id openapi_types.UUID, in WallI
 	if err := clampWallOpenings(ctx, q, id, in); err != nil {
 		return fmt.Errorf("夹紧墙上的开口: %w", err)
 	}
-	if _, err := bumpPlanVersionTx(ctx, tx, hh); err != nil {
+	if _, err := geometryChanged(ctx, tx, hh); err != nil {
 		return fmt.Errorf("递增版本号: %w", err)
 	}
 	return tx.Commit(ctx)
@@ -298,7 +315,7 @@ func (p *PGPlan) LoadRoomNames(ctx context.Context) ([]RoomName, error) {
 // DeleteWall 删墙并返回受影响行数；0 表示没有这面墙。
 func (p *PGPlan) DeleteWall(ctx context.Context, id openapi_types.UUID) (int64, error) {
 	hh := householdPGUUID(ctx)
-	tx, err := p.pool.Begin(ctx)
+	tx, err := itemstore.BeginLayout(ctx, p.pool)
 	if err != nil {
 		return 0, err
 	}
@@ -312,7 +329,7 @@ func (p *PGPlan) DeleteWall(ctx context.Context, id openapi_types.UUID) (int64, 
 		return 0, err
 	}
 	if tag.RowsAffected() > 0 {
-		if _, err := bumpPlanVersionTx(ctx, tx, hh); err != nil {
+		if _, err := geometryChanged(ctx, tx, hh); err != nil {
 			return 0, fmt.Errorf("递增版本号: %w", err)
 		}
 	}
@@ -333,7 +350,7 @@ func (p *PGPlan) LoadVersion(ctx context.Context) (int64, error) {
 // ReplacePlan 按 id 对齐地整份替换当前家庭的墙列表，并在同一事务里把版本号 +1。
 func (p *PGPlan) ReplacePlan(ctx context.Context, version int64, walls []WallSnapshot) error {
 	hh := householdPGUUID(ctx)
-	tx, err := p.pool.Begin(ctx)
+	tx, err := itemstore.BeginLayout(ctx, p.pool)
 	if err != nil {
 		return fmt.Errorf("开启事务: %w", err)
 	}
@@ -442,7 +459,7 @@ func (p *PGPlan) ReplacePlan(ctx context.Context, version int64, walls []WallSna
 	if err := deleteOrphanCornersTx(ctx, tx, hh); err != nil {
 		return fmt.Errorf("清理孤立端点: %w", err)
 	}
-	if _, err := bumpPlanVersionTx(ctx, tx, hh); err != nil {
+	if _, err := geometryChanged(ctx, tx, hh); err != nil {
 		return fmt.Errorf("递增版本号: %w", err)
 	}
 	return tx.Commit(ctx)
@@ -464,7 +481,7 @@ func parseUUID(raw string) (pgtype.UUID, error) {
 // UpsertRoomName 只写当前家庭的名字与用途。
 func (p *PGPlan) UpsertRoomName(ctx context.Context, hash, name, kind string) error {
 	hh := householdPGUUID(ctx)
-	_, err := p.pool.Exec(ctx, `
+	_, err := itemstore.ExecLayout(ctx, p.pool, `
 		INSERT INTO room_name (household_id, polygon_hash, name, kind)
 		VALUES ($1, $2, $3, $4)
 		ON CONFLICT (household_id, polygon_hash)
@@ -476,7 +493,9 @@ func (p *PGPlan) UpsertRoomName(ctx context.Context, hash, name, kind string) er
 // DeleteRoomName 清掉当前家庭某个哈希上的名字。
 func (p *PGPlan) DeleteRoomName(ctx context.Context, hash string) (int64, error) {
 	hh := householdPGUUID(ctx)
-	tag, err := p.pool.Exec(ctx, `DELETE FROM room_name WHERE household_id = $1 AND polygon_hash = $2`, hh, hash)
+	tag, err := itemstore.ExecLayout(ctx, p.pool, `WITH unassign AS (
+ UPDATE item SET room_hash=NULL,updated_at=now() WHERE household_id=$1 AND room_hash=$2
+ ) DELETE FROM room_name WHERE household_id = $1 AND polygon_hash = $2`, hh, hash)
 	if err != nil {
 		return 0, err
 	}
@@ -574,7 +593,7 @@ func (p *PGPlan) CreateOpening(ctx context.Context, in OpeningInput) (openapi_ty
 		sill = *in.Sill
 	}
 
-	tx, err := p.pool.Begin(ctx)
+	tx, err := itemstore.BeginLayout(ctx, p.pool)
 	if err != nil {
 		return openapi_types.UUID{}, err
 	}
@@ -636,7 +655,7 @@ func (p *PGPlan) UpdateOpening(ctx context.Context, id openapi_types.UUID, in Op
 		return ErrOpeningTooWide
 	}
 
-	tx, err := p.pool.Begin(ctx)
+	tx, err := itemstore.BeginLayout(ctx, p.pool)
 	if err != nil {
 		return err
 	}
@@ -660,7 +679,7 @@ func (p *PGPlan) UpdateOpening(ctx context.Context, id openapi_types.UUID, in Op
 // DeleteOpening 幂等删除当前家庭的门窗；真的删掉了才 +1 版本号。
 func (p *PGPlan) DeleteOpening(ctx context.Context, id openapi_types.UUID) (int64, error) {
 	hh := householdPGUUID(ctx)
-	tx, err := p.pool.Begin(ctx)
+	tx, err := itemstore.BeginLayout(ctx, p.pool)
 	if err != nil {
 		return 0, err
 	}
@@ -777,7 +796,7 @@ func (p *PGPlan) LoadUnderlayImage(ctx context.Context) (string, []byte, string,
 // SaveUnderlay 整张替换当前家庭底图。
 func (p *PGPlan) SaveUnderlay(ctx context.Context, in UnderlayUpload) error {
 	hh := householdPGUUID(ctx)
-	_, err := p.pool.Exec(ctx, `
+	_, err := itemstore.ExecLayout(ctx, p.pool, `
 		INSERT INTO plan_underlay (
 			id, household_id, content_type, width_px, height_px, bytes, sha256,
 			cm_per_px, offset_x_cm, offset_y_cm, rotation_deg, opacity, visible, updated_at
@@ -858,7 +877,7 @@ func (p *PGPlan) UpdateUnderlayMeta(ctx context.Context, patch UnderlayMetaPatch
 // DeleteUnderlay 删掉当前家庭的底图。
 func (p *PGPlan) DeleteUnderlay(ctx context.Context) (int64, error) {
 	hh := householdPGUUID(ctx)
-	tag, err := p.pool.Exec(ctx, `DELETE FROM plan_underlay WHERE household_id = $1`, hh)
+	tag, err := itemstore.ExecLayout(ctx, p.pool, `DELETE FROM plan_underlay WHERE household_id = $1`, hh)
 	if err != nil {
 		return 0, err
 	}

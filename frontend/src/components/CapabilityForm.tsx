@@ -1,4 +1,5 @@
 import type { Capability } from '../api/client.ts'
+import { hasReading, readingLabel } from '../features/control/live.ts'
 import { cn } from '../lib/utils.ts'
 import { Badge } from './ui/badge.tsx'
 import { Input } from './ui/input.tsx'
@@ -47,6 +48,7 @@ type Props = {
   values: CapabilityValues
   onChange: (key: string, value: unknown) => void
   disabled?: boolean
+  contextName?: string
   idPrefix?: string
 }
 
@@ -61,6 +63,7 @@ export default function CapabilityForm({
   values,
   onChange,
   disabled = false,
+  contextName,
   idPrefix = 'cap',
 }: Props) {
   if (capabilities.length === 0) {
@@ -80,17 +83,7 @@ export default function CapabilityForm({
 
         // 只读传感器项：紧凑卡片读数展示
         if (!capability.writable) {
-          const display =
-            value === undefined || value === null
-              ? '—'
-              : capability.type === 'bool'
-                ? value === true
-                  ? '是'
-                  : '否'
-                : capability.type === 'enum'
-                  ? capability.options?.find((o) => o.value === value)?.label ?? String(value)
-                  : `${String(value)}${capability.unit ? ` ${capability.unit}` : ''}`
-
+          const display = readingLabel(capability, value)
           return (
             <div
               key={capability.key}
@@ -131,14 +124,18 @@ export default function CapabilityForm({
               {capability.type === 'bool' ? (
                 <div className="flex items-center gap-2">
                   <Badge variant={value === true ? 'success' : 'secondary'}>
-                    {value === true ? '开启' : '关闭'}
+                    {readingLabel(capability, value)}
                   </Badge>
-                  <Switch
-                    id={id}
-                    checked={value === true}
-                    disabled={readOnly}
-                    onCheckedChange={(checked) => onChange(capability.key, checked)}
-                  />
+                  {hasReading(capability, value) ? (
+                    <Switch
+                      id={id}
+                      roomy={!!contextName}
+                      aria-label={contextName ? `${contextName} ${capability.name} ${readingLabel(capability, value)}` : undefined}
+                      checked={value === true}
+                      disabled={readOnly}
+                      onCheckedChange={(checked) => onChange(capability.key, checked)}
+                    />
+                  ) : null}
                 </div>
               ) : capability.type === 'number' ? (
                 <span className="font-mono text-xs font-semibold text-accent">
@@ -152,6 +149,8 @@ export default function CapabilityForm({
               <div className="space-y-1 pt-0.5">
                 <Slider
                   id={id}
+                  thumbLabel={`${contextName ?? ''} ${capability.name} ${capability.unit ?? ''}`.trim()}
+                  className={contextName ? 'min-h-9' : undefined}
                   min={capability.min}
                   max={capability.max}
                   step={capability.step ?? 1}
@@ -196,6 +195,8 @@ export default function CapabilityForm({
                       key={option.value}
                       type="button"
                       disabled={readOnly}
+                      aria-pressed={active}
+                      aria-label={contextName ? `${contextName} ${capability.name} ${option.label}` : undefined}
                       onClick={() => onChange(capability.key, option.value)}
                       className={cn(
                         'cursor-pointer rounded-[var(--radius-sm)] border px-2 py-1 text-xs font-medium transition-colors',
@@ -216,7 +217,7 @@ export default function CapabilityForm({
                 disabled={readOnly}
                 onValueChange={(v) => onChange(capability.key, v)}
               >
-                <SelectTrigger id={id} className="h-8 text-xs">
+                <SelectTrigger aria-label={contextName ? contextName + ' ' + capability.name : undefined} id={id} className="h-8 text-xs">
                   <SelectValue placeholder="请选择…" />
                 </SelectTrigger>
                 <SelectContent>

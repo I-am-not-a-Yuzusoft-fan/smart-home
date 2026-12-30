@@ -18,16 +18,18 @@ import (
 )
 
 var (
+	ErrHouseholdLimit     = errors.New("本部署已达到 3 户上限，请联系组管理员")
 	ErrUsernameExists     = errors.New("用户名已存在")
 	ErrInvalidInviteToken = errors.New("家庭绑定码无效或已失效")
 )
 
 // HouseholdMember 表示家庭组内成员的非敏感信息。
 type HouseholdMember struct {
-	ID          string `json:"id"`
-	Username    string `json:"username"`
-	DisplayName string `json:"displayName"`
-	Role        string `json:"role"`
+	ID          string                 `json:"id"`
+	Username    string                 `json:"username"`
+	DisplayName string                 `json:"displayName"`
+	Role        string                 `json:"role"`
+	Policy      itemstore.AccessPolicy `json:"policy"`
 }
 
 // HouseholdStore 是账号注册、家庭绑定与邀请码管理的数据层接缝。
@@ -40,8 +42,9 @@ type HouseholdStore interface {
 
 // PGAccounts 用 PostgreSQL 实现 AccountStore 与 HouseholdStore。
 type PGAccounts struct {
-	pool    *pgxpool.Pool
-	queries *storegen.Queries
+	blockDemo bool
+	pool      *pgxpool.Pool
+	queries   *storegen.Queries
 }
 
 // NewPGAccounts 保留原有构造签名以兼容既有测试。
@@ -57,7 +60,7 @@ func (a *PGAccounts) AccountByUsername(ctx context.Context, username string) (Ac
 	if a.pool != nil {
 		return a.scanAccount(ctx, `
 			SELECT u.id, u.username, u.display_name, u.password_hash, u.role,
-			       u.household_id, COALESCE(h.name, ''), COALESCE(h.invite_token, '')
+			       u.household_id, COALESCE(h.name, ''), COALESCE(h.invite_token, ''),u.access_revision::text,u.access_policy, COALESCE(h.time_zone,'Asia/Shanghai')
 			FROM app_user u
 			LEFT JOIN household h ON h.id = u.household_id
 			WHERE u.username = $1
@@ -75,7 +78,7 @@ func (a *PGAccounts) AccountByID(ctx context.Context, id openapi_types.UUID) (Ac
 	if a.pool != nil {
 		return a.scanAccount(ctx, `
 			SELECT u.id, u.username, u.display_name, u.password_hash, u.role,
-			       u.household_id, COALESCE(h.name, ''), COALESCE(h.invite_token, '')
+			       u.household_id, COALESCE(h.name, ''), COALESCE(h.invite_token, ''),u.access_revision::text,u.access_policy, COALESCE(h.time_zone,'Asia/Shanghai')
 			FROM app_user u
 			LEFT JOIN household h ON h.id = u.household_id
 			WHERE u.id = $1
@@ -98,10 +101,12 @@ func (a *PGAccounts) scanAccount(ctx context.Context, query string, arg any) (Ac
 		householdID   *uuid.UUID
 		householdName string
 		inviteToken   string
+		rev, zone     string
+		policy        itemstore.AccessPolicy
 	)
 	err := a.pool.QueryRow(ctx, query, arg).Scan(
 		&id, &username, &displayName, &passwordHash, &role,
-		&householdID, &householdName, &inviteToken,
+		&householdID, &householdName, &inviteToken, &rev, &policy, &zone,
 	)
 	if err != nil {
 		return Account{}, translate(err)
@@ -117,7 +122,7 @@ func (a *PGAccounts) scanAccount(ctx context.Context, query string, arg any) (Ac
 		Role:          role,
 		HouseholdID:   householdID,
 		HouseholdName: householdName,
-		InviteToken:   inviteToken,
+		InviteToken:   inviteToken, AccessRevision: rev, Policy: policy, TimeZone: zone,
 	}, nil
 }
 
@@ -140,6 +145,17 @@ func (a *PGAccounts) RegisterUser(ctx context.Context, username, displayName, pa
 		inviteToken string
 	)
 	if role == "admin" {
+		// A transaction lock covers both the count and the new row, including across revisions.
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(98951,3)"); err != nil {
+			return Account{}, err
+		}
+		var count int
+		if err := tx.QueryRow(ctx, "SELECT count(*) FROM household WHERE id<>$1", itemstore.DefaultHouseholdID).Scan(&count); err != nil {
+			return Account{}, err
+		}
+		if count >= 3 {
+			return Account{}, ErrHouseholdLimit
+		}
 		newHID := uuid.New()
 		hName = strings.TrimSpace(householdName)
 		if hName == "" {
@@ -178,12 +194,12 @@ func (a *PGAccounts) RegisterUser(ctx context.Context, username, displayName, pa
 		return Account{}, err
 	}
 	return Account{
-		ID:            openapi_types.UUID(userID),
-		Username:      username,
-		DisplayName:   displayName,
-		PasswordHash:  passwordHash,
-		Role:          role,
-		HouseholdID:   hid,
+		ID:           openapi_types.UUID(userID),
+		Username:     username,
+		DisplayName:  displayName,
+		PasswordHash: passwordHash,
+		Role:         role,
+		HouseholdID:  hid, AccessRevision: "1", TimeZone: "Asia/Shanghai", Policy: itemstore.AccessPolicy{Grants: []itemstore.Grant{}},
 		HouseholdName: hName,
 		InviteToken:   inviteToken,
 	}, nil
@@ -198,22 +214,7 @@ func (a *PGAccounts) BindMemberToHousehold(ctx context.Context, userID uuid.UUID
 	if token == "" {
 		return Account{}, ErrInvalidInviteToken
 	}
-	var householdID uuid.UUID
-	err := a.pool.QueryRow(ctx, `
-		SELECT id FROM household WHERE UPPER(invite_token) = $1
-	`, token).Scan(&householdID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Account{}, ErrInvalidInviteToken
-	}
-	if err != nil {
-		return Account{}, err
-	}
-	if _, err := a.pool.Exec(ctx, `
-		UPDATE app_user SET household_id = $1 WHERE id = $2
-	`, householdID, userID); err != nil {
-		return Account{}, err
-	}
-	return a.AccountByID(ctx, openapi_types.UUID(userID))
+	return a.bind(ctx, userID, token)
 }
 
 // RotateInviteToken 为管理员的家庭重新生成新的家庭绑定码。
@@ -236,7 +237,7 @@ func (a *PGAccounts) ListHouseholdMembers(ctx context.Context, householdID uuid.
 		return nil, nil
 	}
 	rows, err := a.pool.Query(ctx, `
-		SELECT id, username, display_name, role
+		SELECT id, username, display_name, role,access_policy
 		FROM app_user
 		WHERE household_id = $1
 		ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, created_at ASC
@@ -249,7 +250,7 @@ func (a *PGAccounts) ListHouseholdMembers(ctx context.Context, householdID uuid.
 	for rows.Next() {
 		var id uuid.UUID
 		var m HouseholdMember
-		if err := rows.Scan(&id, &m.Username, &m.DisplayName, &m.Role); err != nil {
+		if err := rows.Scan(&id, &m.Username, &m.DisplayName, &m.Role, &m.Policy); err != nil {
 			return nil, err
 		}
 		m.ID = id.String()

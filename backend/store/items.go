@@ -122,16 +122,21 @@ func (s *Items) ListItems(ctx context.Context, filter ItemFilter) ([]Item, error
 		if err := rows.Scan(&id, &typeKey, &kind, &name, &roomHash, &roomName, &x, &y, &rotation, &status, &attrs, &wallID, &wallOffset); err != nil {
 			return nil, err
 		}
-		item, err := itemFromRow(id, typeKey, kind, name, roomHash, roomName, x, y, rotation, status, attrs, wallID, wallOffset)
+		item, err := itemFromRow(id, PublicTypeKey(ctx, typeKey), kind, name, roomHash, roomName, x, y, rotation, status, attrs, wallID, wallOffset)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, item)
+		if CanViewItem(ctx, item.ID) {
+			out = append(out, item)
+		}
 	}
 	return out, rows.Err()
 }
 
 func (s *Items) GetItem(ctx context.Context, id uuid.UUID) (Item, error) {
+	if !CanViewItem(ctx, id) {
+		return Item{}, ErrItemNotFound
+	}
 	hid := HouseholdFrom(ctx)
 	var (
 		rowID, wallID              pgtype.UUID
@@ -155,66 +160,42 @@ func (s *Items) GetItem(ctx context.Context, id uuid.UUID) (Item, error) {
 	if err != nil {
 		return Item{}, err
 	}
-	return itemFromRow(rowID, typeKey, kind, name, roomHash, roomName, x, y, rotation, status, attrs, wallID, wallOffset)
+	return itemFromRow(rowID, PublicTypeKey(ctx, typeKey), kind, name, roomHash, roomName, x, y, rotation, status, attrs, wallID, wallOffset)
 }
 
 // CreateItem 在一个事务里写 item 与初始 capability_state（自动绑定当前家庭）。
 func (s *Items) CreateItem(ctx context.Context, in ItemCreate) (Item, error) {
-	hid := HouseholdFrom(ctx)
-	tx, err := s.pool.Begin(ctx)
+	tx, err := BeginLayout(ctx, s.pool)
 	if err != nil {
 		return Item{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	rawAttrs := in.Attrs
-	if len(rawAttrs) == 0 {
-		rawAttrs = json.RawMessage(`{}`)
-	}
-	var newID uuid.UUID
-	err = tx.QueryRow(ctx, `
-		INSERT INTO item (household_id, type_key, name, room_hash, x, y, rotation, status, attrs, wall_id, wall_offset)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-		RETURNING id
-	`, hid, in.TypeKey, in.Name, textValue(in.RoomHash), in.X, in.Y, in.Rotation, textValue(in.Status), rawAttrs, uuidPtrValue(in.WallID), floatPtrValue(in.WallOffset)).Scan(&newID)
+	in.TypeKey = StoredTypeKey(ctx, in.TypeKey)
+	rowID, err := InsertItemTx(ctx, tx, in)
 	if err != nil {
 		return Item{}, err
 	}
-	q := s.q.WithTx(tx)
-	now := pgtype.Timestamptz{Time: time.Now(), Valid: true}
-	states := make([]storegen.UpsertStateParams, len(in.States))
-	for i, state := range in.States {
-		states[i] = storegen.UpsertStateParams{
-			ItemID: pgUUID(newID), CapabilityKey: state.Key, Value: state.Value, Source: "device", UpdatedAt: now,
-		}
-	}
-	if err := initItemStates(ctx, q, states); err != nil {
-		return Item{}, err
-	}
+	newID := uuid.UUID(rowID.Bytes)
 	if err := tx.Commit(ctx); err != nil {
 		return Item{}, err
 	}
 	return s.GetItem(ctx, newID)
 }
 
-// InsertItem 在调用方事务内创建物品和初始状态，供单件创建及批量复制共用。
-func InsertItem(ctx context.Context, q *storegen.Queries, in ItemCreate) (pgtype.UUID, error) {
+// InsertItemTx creates an item and its initial state inside the caller's
+// transaction. in.TypeKey is the database key resolved by the server.
+func InsertItemTx(ctx context.Context, tx pgx.Tx, in ItemCreate) (pgtype.UUID, error) {
+	q := storegen.New(tx)
 	rawAttrs := in.Attrs
 	if len(rawAttrs) == 0 {
 		rawAttrs = json.RawMessage(`{}`)
 	}
-	id, err := q.InsertItem(ctx, storegen.InsertItemParams{
-		TypeKey:    in.TypeKey,
-		Name:       in.Name,
-		RoomHash:   textValue(in.RoomHash),
-		X:          in.X,
-		Y:          in.Y,
-		Rotation:   in.Rotation,
-		Status:     textValue(in.Status),
-		Attrs:      rawAttrs,
-		WallID:     uuidPtrValue(in.WallID),
-		WallOffset: floatPtrValue(in.WallOffset),
-	})
+	var id pgtype.UUID
+	err := tx.QueryRow(ctx, `
+        INSERT INTO item (household_id,type_key,name,room_hash,x,y,rotation,status,attrs,wall_id,wall_offset)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
+		HouseholdFrom(ctx), in.TypeKey, in.Name, textValue(in.RoomHash), in.X, in.Y, in.Rotation, textValue(in.Status), rawAttrs, uuidPtrValue(in.WallID), floatPtrValue(in.WallOffset)).Scan(&id)
 	if err != nil {
 		return pgtype.UUID{}, err
 	}
@@ -243,7 +224,7 @@ func initItemStates(ctx context.Context, q *storegen.Queries, states []storegen.
 
 func (s *Items) UpdateItem(ctx context.Context, in ItemUpdate) (Item, error) {
 	hid := HouseholdFrom(ctx)
-	tag, err := s.pool.Exec(ctx, `
+	tag, err := ExecLayout(ctx, s.pool, `
 		UPDATE item
 		SET name        = CASE WHEN $3::boolean THEN $4::text ELSE name END,
 		    room_hash   = CASE WHEN $5::boolean THEN NULLIF($6::text, '') ELSE room_hash END,
@@ -268,7 +249,7 @@ func (s *Items) UpdateItem(ctx context.Context, in ItemUpdate) (Item, error) {
 
 func (s *Items) DeleteItem(ctx context.Context, id uuid.UUID) (int64, error) {
 	hid := HouseholdFrom(ctx)
-	tag, err := s.pool.Exec(ctx, `DELETE FROM item WHERE id = $1 AND household_id = $2`, id, hid)
+	tag, err := ExecLayout(ctx, s.pool, `DELETE FROM item WHERE id = $1 AND household_id = $2`, id, hid)
 	if err != nil {
 		return 0, err
 	}
@@ -281,7 +262,7 @@ func (s *Items) DeleteItems(ctx context.Context, ids []uuid.UUID) (int64, error)
 		return 0, nil
 	}
 	hid := HouseholdFrom(ctx)
-	tx, err := s.pool.Begin(ctx)
+	tx, err := BeginLayout(ctx, s.pool)
 	if err != nil {
 		return 0, err
 	}

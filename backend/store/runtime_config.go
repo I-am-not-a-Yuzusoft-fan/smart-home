@@ -27,7 +27,7 @@ const (
 )
 
 // RuntimeConfigStore 在 PostgreSQL 中以 AES-256-GCM 密文持久化运行期敏感配置
-//（个人 LLM API 配置、米家台灯 token 与云会话），并按 deployEpoch（重新部署失效）
+// （个人 LLM API 配置、米家台灯 token 与云会话），并按 deployEpoch（蓝绿版本共享的凭据代次）
 // 与 7 天未登录活跃时间自动过期。
 type RuntimeConfigStore struct {
 	pool        *pgxpool.Pool
@@ -117,7 +117,7 @@ func (s *RuntimeConfigStore) Get(ctx context.Context, namespace, configKey strin
 	}
 	if time.Since(lastActive) > s.ttl {
 		// 超过 7 天未登录，惰性清理
-		_, _ = s.pool.Exec(ctx, `DELETE FROM runtime_secret_config WHERE namespace = $1 AND config_key = $2`, namespace, configKey)
+		_, _ = s.pool.Exec(ctx, `DELETE FROM runtime_secret_config WHERE namespace = $1 AND config_key = $2 AND deploy_epoch=$3 AND last_active_at=$4`, namespace, configKey, s.deployEpoch, lastActive)
 		return nil, false, nil
 	}
 	plain, err := s.decrypt(namespace, configKey, ciphertext)
@@ -155,7 +155,7 @@ func (s *RuntimeConfigStore) Delete(ctx context.Context, namespace, configKey st
 	if s == nil || s.pool == nil {
 		return nil
 	}
-	_, err := s.pool.Exec(ctx, `DELETE FROM runtime_secret_config WHERE namespace = $1 AND config_key = $2`, namespace, configKey)
+	_, err := s.pool.Exec(ctx, `DELETE FROM runtime_secret_config WHERE namespace = $1 AND config_key = $2 AND deploy_epoch=$3`, namespace, configKey, s.deployEpoch)
 	return err
 }
 
@@ -171,12 +171,16 @@ func (s *RuntimeConfigStore) TouchUserActivity(ctx context.Context, userID uuid.
 		SET last_active_at = $1
 		WHERE deploy_epoch = $2
 		  AND last_active_at >= $3
-		  AND (owner_user_id = $4 OR namespace IN ($5, $6))
+		  AND (owner_user_id = $4 OR (namespace IN ($5, $6) AND EXISTS (
+ SELECT 1 FROM app_user u WHERE u.id=$4 AND u.household_id IS NOT NULL
+ AND split_part(config_key,':',1)=u.household_id::text AND position(':' IN config_key)>0
+ AND (u.access_policy->>'expiresAt' IS NULL OR (u.access_policy->>'expiresAt')::timestamptz>now())
+ )))
 	`, now, s.deployEpoch, cutoff, userID, NamespaceMijiaToken, NamespaceMijiaCloudSession)
 	return err
 }
 
-// PurgeStale 清理旧部署版本（重新部署后失效）以及超过 7 天未登录的过期配置。
+// PurgeStale 仅清理到期条目，不因发布或回滚删除尚在有效期内的其他代次。
 func (s *RuntimeConfigStore) PurgeStale(ctx context.Context) (int64, error) {
 	if s == nil || s.pool == nil {
 		return 0, nil
@@ -184,8 +188,8 @@ func (s *RuntimeConfigStore) PurgeStale(ctx context.Context) (int64, error) {
 	cutoff := time.Now().UTC().Add(-s.ttl)
 	tag, err := s.pool.Exec(ctx, `
 		DELETE FROM runtime_secret_config
-		WHERE deploy_epoch <> $1 OR last_active_at < $2
-	`, s.deployEpoch, cutoff)
+		WHERE last_active_at < $1
+	`, cutoff)
 	if err != nil {
 		return 0, err
 	}

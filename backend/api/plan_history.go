@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/api/gen"
+	itemstore "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 	"github.com/google/uuid"
 )
 
@@ -65,13 +66,18 @@ type editSessions struct {
 	pages map[string]*editHistory
 }
 
+func (s *Server) editsFor(ctx context.Context) *editSessions {
+	v, _ := s.edits.LoadOrStore(itemstore.HouseholdFrom(ctx), &editSessions{})
+	return v.(*editSessions)
+}
+
 func pageKey(r *http.Request) string {
 	acct, ok := AccountFrom(r.Context())
 	id, err := uuid.Parse(r.Header.Get("X-Plan-Page"))
 	if !ok || acct.Role != "admin" || err != nil {
 		return ""
 	}
-	return acct.ID.String() + ":" + id.String()
+	return acct.ID.String() + ":" + scopedConversation(r.Context(), acct, id.String())
 }
 
 func (sessions *editSessions) open(key string, initial *layoutSnapshot) *editHistory {
@@ -138,13 +144,14 @@ func (s *Server) trackEdits(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		s.edits.mu.Lock()
-		defer s.edits.mu.Unlock()
+		sessions := s.editsFor(r.Context())
+		sessions.mu.Lock()
+		defer sessions.mu.Unlock()
 		if key == "" {
 			next.ServeHTTP(w, r)
 			return
 		}
-		h := s.edits.pages[key]
+		h := sessions.pages[key]
 		var previous *layoutSnapshot
 		if h != nil {
 			previous = h.current
@@ -157,7 +164,7 @@ func (s *Server) trackEdits(next http.Handler) http.Handler {
 		}
 		if read {
 			if h == nil {
-				h = s.edits.open(key, before)
+				h = sessions.open(key, before)
 			}
 			if h.current.Same(before) {
 				h.describe(w)
@@ -199,9 +206,10 @@ func (s *Server) RestorePlanHistory(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &body) {
 		return
 	}
-	s.edits.mu.Lock()
-	defer s.edits.mu.Unlock()
-	h := s.edits.pages[pageKey(r)]
+	sessions := s.editsFor(r.Context())
+	sessions.mu.Lock()
+	defer sessions.mu.Unlock()
+	h := sessions.pages[pageKey(r)]
 	store, ok := s.plan.(layoutStore)
 	if !ok || h == nil {
 		w.Header().Set("X-Plan-History", "stale")

@@ -63,6 +63,11 @@ func stripFuzzyStopwords(s string) string {
 	return out
 }
 
+// MentionedRoom returns an explicitly named room without relying on the device name as its location.
+func MentionedRoom(text string, devices []DeviceSnapshot) string {
+	return extractRoomKeyword(text, devices)
+}
+
 func extractRoomKeyword(text string, devices []DeviceSnapshot) string {
 	normText := normalizeMatchText(text)
 	// 1. 优先匹配当前实时白名单中实际存在的房间名（按长度降序，避免短词抢占）

@@ -11,13 +11,20 @@ import (
 	"time"
 )
 
+func agentTestBuild() string {
+	if os.Getenv("AGENT_ISOLATED_DIST") == "1" {
+		return "../../.cache/agent-dist"
+	}
+	return "../../frontend/dist"
+}
+
 // Opt-in only. Serve a real production build and the authenticated handlers on
 // short-lived loopback origins. Both households are deleted by agentSetup.
 func TestAgentBrowser(t *testing.T) {
 	if os.Getenv("RUN_AGENT_BROWSER") != "1" {
 		t.Skip("先构建前端，并设置 RUN_AGENT_BROWSER=1")
 	}
-	if _, err := os.Stat("../../frontend/dist/index.html"); err != nil {
+	if _, err := os.Stat(agentTestBuild() + "/index.html"); err != nil {
 		t.Fatal(err)
 	}
 	plan, memory := agentSetup(t, "latest"), agentSetup(t, "latest")

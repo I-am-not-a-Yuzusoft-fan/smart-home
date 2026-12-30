@@ -1,6 +1,6 @@
 import { CloudSun, Home, LogIn, RefreshCw, ShieldCheck } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { getWallSnapshot, type Item, type WallScreenSnapshot } from '../api/client.ts'
+import { ApiError, getWallSnapshot, logout, type Item, type WallScreenSnapshot } from '../api/client.ts'
 import { Badge } from '../components/ui/badge.tsx'
 import { Button } from '../components/ui/button.tsx'
 import { liveValuesFor, stateSummary } from '../features/control/live.ts'
@@ -14,34 +14,71 @@ const SEASON_TEXT: Record<string, string> = {
   winter: '冬季',
 }
 
-/**
- * FR-4.7 免登录只读挂墙屏（/wall）：
- * 仅调用公开只读接口 GET /api/wall/snapshot，每 3 秒静默刷新，无任何控制与编辑入口。
- */
-export default function WallPage() {
+/** 真家庭需会话。只在前台串行同步，权限失效或无法读取时及时隐藏家庭快照。 */
+export default function WallPage({ demo, onSignedOut }: { demo: boolean; onSignedOut?: () => void }) {
   const [snap, setSnap] = useState<WallScreenSnapshot | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [now, setNow] = useState(() => new Date())
-
-  const refresh = useCallback(async () => {
-    try {
-      const data = await getWallSnapshot()
-      setSnap(data)
-      setError(null)
-    } catch (e) {
-      setError(e instanceof Error ? e.message : '无法读取家庭实况快照')
-    }
-  }, [])
+  const [revision, setRevision] = useState(0)
+  const [locking, setLocking] = useState(false)
 
   useEffect(() => {
-    void refresh()
-    const poll = window.setInterval(() => void refresh(), 3000)
-    const clock = window.setInterval(() => setNow(new Date()), 1000)
-    return () => {
-      window.clearInterval(poll)
+    let active: AbortController | undefined
+    let poll: number | undefined
+    let clock: number | undefined
+    let delay = 10_000
+    const refresh = async () => {
+      const request = new AbortController()
+      active = request
+      try {
+        const signal = AbortSignal.any([request.signal, AbortSignal.timeout(15_000)])
+        const data = await getWallSnapshot(signal)
+        if (request.signal.aborted) return
+        setSnap(data)
+        setError(null)
+        delay = 10_000
+      } catch (e) {
+        if (request.signal.aborted) return
+        setSnap(null)
+        setError(e instanceof Error ? e.message : '暂时无法读取家庭实况。')
+        if (e instanceof ApiError && [401, 403].includes(e.status)) return
+        delay = Math.min(60_000, delay * 2)
+      }
+      poll = window.setTimeout(refresh, delay)
+    }
+    const stop = () => {
+      active?.abort()
+      window.clearTimeout(poll)
       window.clearInterval(clock)
     }
-  }, [refresh])
+    const resume = () => {
+      stop()
+      if (document.hidden) {
+        setSnap(null)
+        return
+      }
+      setNow(new Date())
+      clock = window.setInterval(() => setNow(new Date()), 1000)
+      void refresh()
+    }
+    document.addEventListener('visibilitychange', resume)
+    resume()
+    return () => {
+      document.removeEventListener('visibilitychange', resume)
+      stop()
+    }
+  }, [revision])
+
+  async function lock() {
+    setLocking(true)
+    try {
+      await logout()
+      onSignedOut?.()
+    } catch {
+      setError('锁定失败，请检查网络后重试。')
+      setSnap(null)
+    } finally { setLocking(false) }
+  }
 
   const typeMap = useMemo(() => new Map((snap?.types ?? []).map((t) => [t.key, t])), [snap?.types])
   const liveStateMap = useMemo(() => {
@@ -67,7 +104,7 @@ export default function WallPage() {
       }
       const vals = liveValuesFor(liveStateMap, dev.id, typ, nowMs)
       const isOn = vals.on === true || vals.power === true
-      const summary = stateSummary(typ, vals) || '待机'
+      const summary = stateSummary(typ, vals) || '状态未知'
       return { typ, isOn, summary }
     },
     [typeMap, liveStateMap, nowMs],
@@ -111,7 +148,7 @@ export default function WallPage() {
 
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-bg-app text-text-primary">
-      <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-border-default bg-bg-surface px-5">
+      <header className="flex min-h-14 shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border-default bg-bg-surface px-4 py-2">
         <div className="flex items-center gap-3">
           <div className="flex h-8 w-8 items-center justify-center rounded-[var(--radius-md)] bg-accent-soft text-accent">
             <Home className="h-4.5 w-4.5" />
@@ -121,18 +158,18 @@ export default function WallPage() {
               <h1 className="text-sm font-semibold">家庭实况挂墙屏</h1>
               <Badge variant="accent">
                 <ShieldCheck className="h-3 w-3" />
-                免登录只读
+                {demo ? '公开演示' : '家庭只读'}
               </Badge>
             </div>
-            <p className="text-[11px] text-text-muted">每 3 秒自动同步 · 仅展示状态不可操控</p>
+            <p className="text-[11px] text-text-muted">每 10 秒更新 · 仿真数据仅供演练</p>
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2">
           {snap?.simEnv ? (
             <Badge variant="secondary" className="gap-1 px-2.5 py-1 text-xs">
               <CloudSun className="h-3.5 w-3.5 text-accent" />
-              {SEASON_TEXT[snap.simEnv.effectiveSeason] ?? snap.simEnv.effectiveSeason}
+              模拟 · {SEASON_TEXT[snap.simEnv.effectiveSeason] ?? snap.simEnv.effectiveSeason}
               {snap.simEnv.outdoorTemp !== undefined ? ` · 室外 ${snap.simEnv.outdoorTemp}℃` : ''}
             </Badge>
           ) : null}
@@ -141,18 +178,19 @@ export default function WallPage() {
           </span>
           <Button variant="outline" size="sm" onClick={() => { window.location.href = '/' }}>
             <LogIn className="h-3.5 w-3.5" />
-            登录控制
+            {onSignedOut ? '返回工作台' : '登录控制'}
           </Button>
+          {onSignedOut && <Button size="sm" disabled={locking} onClick={() => void lock()}>锁定并退出</Button>}
         </div>
       </header>
 
-      {error ? (
-        <div className="border-b border-status-danger/25 bg-status-danger-soft px-5 py-2 text-xs text-status-danger">
-          {error}
-        </div>
-      ) : null}
-
-      <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-12">
+      {!snap ? (
+        <main role={error ? 'alert' : 'status'} className="m-auto space-y-4 px-4 text-center text-sm">
+          <p>{error || '正在读取最新家庭状态…'}</p>
+          {error && <Button onClick={() => { setError(null); setRevision((v) => v + 1) }}>重新读取</Button>}
+        </main>
+      ) : (
+      <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-2 lg:grid-cols-12 lg:grid-rows-1">
         {/* 左侧：只读 2D 户型实时投影 */}
         <main className="relative flex items-center justify-center overflow-hidden bg-bg-canvas p-6 lg:col-span-8">
           <svg
@@ -211,7 +249,7 @@ export default function WallPage() {
           </svg>
           <span className="surface-glass absolute bottom-3 left-4 inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] text-text-muted">
             <RefreshCw className="h-3 w-3" />
-            只读实况视图
+            最近更新 {new Date(snap.serverTime).toLocaleTimeString('zh-CN')}
           </span>
         </main>
 
@@ -221,6 +259,7 @@ export default function WallPage() {
             房间设备实时状态（{snap?.items.filter((i) => i.kind === 'device').length ?? 0} 台）
           </h2>
           <div className="space-y-4">
+            {!roomGroups.length && <p className="text-sm text-text-muted">暂无设备。请联系管理员添加设备。</p>}
             {roomGroups.map(([key, group]) => (
               <section key={key} className="space-y-2">
                 <h3 className="text-xs font-semibold text-text-muted">{group.name}</h3>
@@ -250,6 +289,7 @@ export default function WallPage() {
           </div>
         </aside>
       </div>
+      )}
     </div>
   )
 }

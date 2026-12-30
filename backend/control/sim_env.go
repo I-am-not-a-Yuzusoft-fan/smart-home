@@ -1,10 +1,13 @@
 package control
 
 import (
+	"context"
 	"sync"
 	"time"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/policy"
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
+	"github.com/google/uuid"
 )
 
 type SimEnvSnapshot struct {
@@ -18,6 +21,7 @@ type SimEnvSnapshot struct {
 // SimEnvStore 保存进程内仿真季节与室外环境设定，供 /api/sim/env 与 ModeRunner 共享。
 type SimEnvStore struct {
 	mu              sync.RWMutex
+	homes           map[uuid.UUID]*SimEnvStore
 	season          string
 	outdoorTemp     *float64
 	outdoorHumidity *float64
@@ -26,6 +30,23 @@ type SimEnvStore struct {
 
 func NewSimEnvStore() *SimEnvStore {
 	return &SimEnvStore{season: "auto"}
+}
+
+// Scoped keeps simulated outdoor conditions inside one household.
+func (s *SimEnvStore) Scoped(ctx context.Context) *SimEnvStore {
+	hh := store.HouseholdFrom(ctx)
+	if hh == store.DefaultHouseholdID {
+		return s
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.homes == nil {
+		s.homes = make(map[uuid.UUID]*SimEnvStore)
+	}
+	if s.homes[hh] == nil {
+		s.homes[hh] = NewSimEnvStore()
+	}
+	return s.homes[hh]
 }
 
 func (s *SimEnvStore) snapshotLocked(now time.Time) SimEnvSnapshot {

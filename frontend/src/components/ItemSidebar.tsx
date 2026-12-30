@@ -27,6 +27,7 @@ type Props = {
   selectedItemId: string | null
   onFiltersChange: (patch: Partial<ItemFilters>) => void
   onPreview: (type: ItemType, pointer: PointerEvent) => boolean
+  onPlace: (type: ItemType) => void
   onDropType: (type: ItemType, pointer: PointerEvent) => void
   onCancelDrag: () => void
   onSelectItem: (id: string) => void
@@ -47,9 +48,10 @@ export default function ItemSidebar({
   onSelectItem,
   onPreview,
   onDropType,
+  onPlace,
   onCancelDrag,
 }: Props) {
-  const drag = useRef<{ pointerId: number; button: HTMLButtonElement } | null>(null)
+  const drag = useRef<{ pointerId: number; x: number; y: number; button: HTMLButtonElement } | null>(null)
   const [grab, setGrab] = useState<{ type: ItemType; x: number; y: number } | null>(null)
 
   const cancelDrag = useCallback(() => {
@@ -110,7 +112,7 @@ export default function ItemSidebar({
       )}
       <section className="space-y-2">
         <div className="flex items-center justify-between">
-          <h2 className="text-xs font-semibold tracking-wide text-text-secondary">素材库（拖入画布）</h2>
+          <h2 className="text-xs font-semibold tracking-wide text-text-secondary">素材库 · 点选或拖入画布</h2>
           <Badge variant="secondary">{types.length}</Badge>
         </div>
         <div className="grid gap-1.5">
@@ -120,11 +122,12 @@ export default function ItemSidebar({
               type="button"
               data-material={typ.key}
               draggable={false}
+              onClick={(e) => { if (e.detail === 0) onPlace(typ) }}
               onPointerDown={e => {
                 if (e.button !== 0 || !e.isPrimary || drag.current) return
                 e.preventDefault()
                 e.currentTarget.setPointerCapture(e.pointerId)
-                drag.current = { pointerId: e.pointerId, button: e.currentTarget }
+                drag.current = { pointerId: e.pointerId, x: e.clientX, y: e.clientY, button: e.currentTarget }
               }}
               onPointerMove={e => {
                 if (drag.current?.pointerId !== e.pointerId) return
@@ -133,13 +136,15 @@ export default function ItemSidebar({
               }}
               onPointerUp={e => {
                 if (drag.current?.pointerId !== e.pointerId) return
+                const clicked = Math.hypot(e.clientX - drag.current.x, e.clientY - drag.current.y) <= 6
                 cancelDrag()
-                onDropType(typ, e.nativeEvent)
+                if (clicked) onPlace(typ)
+                else onDropType(typ, e.nativeEvent)
               }}
               onPointerCancel={e => { if (drag.current?.pointerId === e.pointerId) cancelDrag() }}
               onLostPointerCapture={e => { if (drag.current?.pointerId === e.pointerId) cancelDrag() }}
               className="group flex cursor-grab touch-pan-y select-none items-center gap-3 px-2.5 py-2 text-left hover:text-accent active:cursor-grabbing"
-              title={`拖拽放置「${typ.name}」`}
+              title={`点选输入坐标或拖拽放置「${typ.name}」`}
             >
               <span className="pointer-events-none h-8 w-10 shrink-0">
                 <ItemGraphic type={typ} theme={theme} />

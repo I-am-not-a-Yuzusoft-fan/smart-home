@@ -1,7 +1,7 @@
 import { request, type SessionUser } from '../../api/client.ts'
 import type { DraftWall } from './trace.ts'
 
-export type AgentUser = SessionUser & { accessRevision?: string; policy?: { restricted?: boolean } }
+export type AgentUser = SessionUser
 export type Tools = Record<'enabled' | 'inventory' | 'memory' | 'learn' | 'reminders' | 'lights' | 'trace', boolean>
 export type Memo = { note: string; minute: number | null; target: boolean | null; muted: boolean }
 export type Habit = { minute: number; days: number; last: string; text: string; target: boolean | null }

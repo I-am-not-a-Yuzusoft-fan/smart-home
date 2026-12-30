@@ -7,11 +7,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/policy"
-	storegen "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store/gen"
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 )
 
 // YieldKey 精确到「某设备某能力」粒度（FR-5.9）。
@@ -27,7 +27,7 @@ type YieldEntry struct {
 	Baseline    policy.EnvReadings
 }
 
-// YieldStore 进程内保存手动接管让位窗口记录（单实例假设，零 DDL 变更）。
+// YieldStore 保留本进程的手动接管快照。实际下发以数据库的 control_guard 为准。
 type YieldStore struct {
 	mu      sync.RWMutex
 	entries map[YieldKey]YieldEntry
@@ -92,67 +92,51 @@ func (s *YieldStore) ClearMany(keys []YieldKey) {
 	}
 }
 
-// readRoomEnvReadings 读取指定房间的温度、湿度与照度快照。
-// allowFallback=false 时严格限定本房间（用于手动让位基线，避免把别的房间传感器绑定到无传感器的房间）。
-func readRoomEnvReadings(ctx context.Context, pool *pgxpool.Pool, roomHash pgtype.Text, allowFallback bool) (policy.EnvReadings, bool) {
-	q := storegen.New(pool)
-	items, err := q.ListItems(ctx, storegen.ListItemsParams{})
+type envQuerier interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}
+
+// A comfort decision requires a recent reading in the exact same home and
+// room. An unassigned device has no room. Never substitute another sensor.
+func readRoomEnvReadings(ctx context.Context, q envQuerier, roomHash pgtype.Text) (policy.EnvReadings, bool) {
+	if !roomHash.Valid || roomHash.String == "" {
+		return policy.EnvReadings{}, false
+	}
+	rows, err := q.Query(ctx, `WITH sensors AS (
+   SELECT DISTINCT ON (type_key) id,type_key FROM item
+   WHERE household_id=$1 AND room_hash=$2 AND type_key IN ('sensor_th','sensor_lux')
+   ORDER BY type_key,id
+ )
+ SELECT s.type_key,cs.capability_key,cs.value FROM sensors s
+ JOIN capability_state cs ON cs.item_id=s.id
+ WHERE cs.updated_at BETWEEN now()-interval '60 seconds' AND now()+interval '5 seconds'
+   AND cs.source='device'`, store.HouseholdFrom(ctx), roomHash.String)
 	if err != nil {
 		return policy.EnvReadings{}, false
 	}
-	pickSensor := func(typeKey string) *uuid.UUID {
-		var fallback *uuid.UUID
-		for _, it := range items {
-			if it.TypeKey != typeKey {
-				continue
-			}
-			id := uuid.UUID(it.ID.Bytes)
-			if allowFallback && fallback == nil {
-				fallback = &id
-			}
-			if roomHash.Valid && it.RoomHash.Valid && it.RoomHash.String == roomHash.String {
-				return &id
-			}
-		}
-		return fallback
-	}
-
-	readNumericStates := func(sensorID *uuid.UUID) map[string]float64 {
-		res := map[string]float64{}
-		if sensorID == nil {
-			return res
-		}
-		states, err := q.ListStatesByItem(ctx, pgUUID(*sensorID))
-		if err != nil {
-			return res
-		}
-		for _, st := range states {
-			var v any
-			if err := json.Unmarshal(st.Value, &v); err != nil || v == nil || v == "unavailable" {
-				continue
-			}
-			if f, ok := toFloat64(v); ok {
-				res[st.CapabilityKey] = f
-			}
-		}
-		return res
-	}
-
+	defer rows.Close()
 	var out policy.EnvReadings
-	var hasAny bool
-	th := readNumericStates(pickSensor("sensor_th"))
-	if v, ok := th["temperature"]; ok {
-		out.Temperature = &v
-		hasAny = true
+	for rows.Next() {
+		var typ, k string
+		var v []byte
+		if err := rows.Scan(&typ, &k, &v); err != nil {
+			return policy.EnvReadings{}, false
+		}
+		var n *float64
+		if json.Unmarshal(v, &n) != nil || n == nil {
+			continue
+		}
+		switch {
+		case typ == "sensor_th" && k == "temperature":
+			out.Temperature = n
+		case typ == "sensor_th" && k == "humidity":
+			out.Humidity = n
+		case typ == "sensor_lux" && k == "illuminance":
+			out.Illuminance = n
+		}
 	}
-	if v, ok := th["humidity"]; ok {
-		out.Humidity = &v
-		hasAny = true
+	if rows.Err() != nil {
+		return policy.EnvReadings{}, false
 	}
-	lux := readNumericStates(pickSensor("sensor_lux"))
-	if v, ok := lux["illuminance"]; ok {
-		out.Illuminance = &v
-		hasAny = true
-	}
-	return out, hasAny
+	return out, out.Temperature != nil || out.Humidity != nil || out.Illuminance != nil
 }
