@@ -164,6 +164,10 @@ func (s *Server) writeProbeError(w http.ResponseWriter, r *http.Request, err err
 		switch commandErr.Code {
 		case "NOT_FOUND":
 			status, code = http.StatusNotFound, gen.NOTFOUND
+		case "CONFLICT":
+			status, code = http.StatusConflict, gen.CONFLICT
+		case "FORBIDDEN":
+			status, code = http.StatusForbidden, gen.FORBIDDEN
 		case "VALIDATION_FAILED":
 			status, code = http.StatusBadRequest, gen.VALIDATIONFAILED
 		case "DEVICE_UNAVAILABLE":

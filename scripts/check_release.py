@@ -97,10 +97,57 @@ def restore(lab):
             "fingerprintMatched": True, "recoveredInQuarantine": True}
 
 
+def upgrade_previous(lab):
+    # The first twelve SQL files are byte-for-byte the #95 schema. Model its
+    # name-only ledger and the seed-after-0012 users without real family data.
+    root = Path(__file__).resolve().parents[1] / "sql"
+    scripts = sorted(p for p in root.glob("0*.sql") if int(p.name[:4]) <= 12)
+    require(len(scripts) == 12, "Expected all migrations through #95")
+    legacy = ["CREATE TABLE schema_migrations(filename text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now());"]
+    for path in scripts:
+        legacy.extend((path.read_text(encoding="utf8"), f"INSERT INTO schema_migrations(filename) VALUES ('{path.name}');"))
+    old_group, old_item = uuid4(), uuid4()
+    legacy.extend(((root / "seed.sql").read_text(encoding="utf8"), f"""
+        UPDATE app_user SET household_id=NULL WHERE username IN ('zhang','li');
+        INSERT INTO household(id, name, invite_token) VALUES('{old_group}', '迁移样例','{uuid4()}');
+        INSERT INTO app_user(username,display_name,role,household_id,password_hash)
+          SELECT 'previous_admin','原家庭','admin','{old_group}',password_hash FROM app_user WHERE username='zhang';
+        INSERT INTO item(id, household_id, type_key, name, x, y) VALUES ('{old_item}','{old_group}','lamp','迁移样例',24,32);
+        INSERT INTO capability_state(item_id,capability_key,value,source,updated_at)
+          VALUES('{old_item}','brightness','52','device',now());"""))
+    lab.sql("\n".join(legacy))
+    start = time.monotonic()
+    isolated = lab.start("stable")
+    elapsed = millis(start)
+    checked = lab.sql("""SELECT count(*) FROM schema_migrations
+      WHERE filename < '0013' AND length(checksum)=64""")
+    require(checked == "12", "Existing migrations were not checksummed")
+    # Only the disposable seed password, against the newly created local DB.
+    for name in ["zhang", "li"]:
+        expect(isolated, 403, "/api/auth/login", {"username": name, "password": "demo1234"})
+    _, cookie = expect(isolated, 200, "/api/auth/login", {"username": "previous_admin", "password": "demo1234"})
+    items, _ = expect(isolated, 200, "/api/items", cookie=cookie)
+    require([x["id"] for x in items] == [str(old_item)], "Lost or foreign item after #95 upgrade")
+    values, _ = expect(isolated, 200, f"/api/items/{old_item}/states", cookie=cookie)
+    require(any(x["capabilityKey"] == "brightness" and x["value"] == 52 for x in values), "State changed on upgrade")
+    return isolated, {"migrationAndStartMs": elapsed, "oldChecksumsPinned": int(checked), "demoDenied": 2,
+                      "legacyAccount": True, "legacyItem": True, "legacyState": True}
+
+
+def check_model_setting(app, cookie, configured=True):
+    model, _ = expect(app, 200, "/api/butler/model", cookie=cookie)
+    require(model["personal"] == configured and "apiKey" not in model, "Wrong or exposed private configuration")
+    if configured:
+        require(model["configured"] and model["model"] == "deepseek-v4-pro", "Personal setting not readable")
+
+
 def exercise(report):
     with Lab() as lab, Lab() as other:
+        start = time.monotonic()
+        lab.prepare("stable", parallel=6)
+        report["coldMigration"] = {"jobs": 6, "elapsedMs": millis(start)}
         blue, blue_two = lab.pair("stable")
-        isolated = other.start("stable")
+        isolated, report["upgrade"] = upgrade_previous(other)
         report["stableColdStartMs"] = [blue.ready_ms, blue_two.ready_ms]
         report["runtimeNoDDLOrCutover"] = True
         require(lab.sql("SELECT count(*) FROM app_user") == "0", "Production seeded demo users")
@@ -116,6 +163,12 @@ def exercise(report):
         homes = [(x[1], x[2]) for x in replies if x[0] == 201]
         admin, cookie = homes[0]
         _, _, foreign = create(isolated, other, admin["username"])
+        # Save a disposable placeholder only. No probe or external request.
+        expect(blue, 200, "/api/butler/model", {"apiKey": secrets.token_hex(24), "model": "deepseek-v4-pro"},
+               cookie, method="PUT")
+        check_model_setting(blue_two, cookie)
+        check_model_setting(blue_two, homes[1][1], False)
+        check_model_setting(isolated, foreign, False)
         expect(isolated, 401, "/api/items", cookie=cookie)
         expect(blue, 401, "/api/items", cookie=foreign)
         wrong = lab.start("stable", group=other.group, wait=False)
@@ -134,6 +187,8 @@ def exercise(report):
         report["simultaneousInvite"] = sorted(codes)
         guest = [guest1, guest2][codes.index(200)]
         expect(blue, 403, "/api/plan", cookie=guest)
+        expect(blue_two, 403, "/api/butler/model", cookie=guest)
+        expect(blue, 403, "/api/butler/probe", {}, guest)
         expect(blue, 403, "/api/items", {"typeKey": "lamp", "name": "禁止", "x": 1, "y": 1}, cookie, csrf=False)
         item, _ = expect(blue, 201, "/api/items", {"typeKey": "lamp", "name": "客厅台灯", "x": 50, "y": 50}, cookie)
         lamp = item["id"]
@@ -145,6 +200,20 @@ def exercise(report):
         expect(blue_two, 403, "/api/items/" + lamp + "/states", cookie=guest)
         command(blue, lamp, guest, 45, 403)
         command(blue, lamp, cookie, 45, 409, build="obsolete-build")
+        panel_request = {"minutes": 30, "control": False, "pair": True, "items": [lamp]}
+        issued, _ = expect(blue, 201, "/api/household/panels", panel_request, cookie)
+        pairing = {"code": issued["code"]}
+        expect(isolated, 400, "/api/auth/panel", pairing)
+        _, shared = expect(blue_two, 201, "/api/auth/panel", pairing)
+        expect(blue, 400, "/api/auth/panel", pairing)
+        expect(blue_two, 403, "/api/wall/snapshot", cookie=shared)
+        expect(blue, 403, "/api/items", cookie=shared)
+        summary, _ = expect(blue, 200, "/api/panel", cookie=shared)
+        require(len(summary["lamps"]) == 1 and not summary["lamps"][0]["control"]
+                and lamp not in str(summary) and "客厅" not in str(summary), "Panel leaked home details")
+        panel_user, _ = expect(blue_two, 200, "/api/auth/me", cookie=shared)
+        require(panel_user["panel"] and panel_user["householdId"] == "panel" and not panel_user["policy"]["grants"],
+                "Shared identity exposes the actual home")
         expect(blue_two, 404, "/api/agent", cookie=cookie)
         preview, _ = expect(blue, 200, "/api/butler/parse", {"utterance": "打开客厅台灯"}, cookie)
         require(preview.get("confirmationToken"), "Missing stable preview")
@@ -163,6 +232,11 @@ def exercise(report):
         require(lab.sql(f"SELECT count(*) FROM command_log WHERE request_id='{request_id}'") == "1",
                 "Command repeated during promotion")
         expect(green, 403, "/api/plan", cookie=guest)
+        check_model_setting(green, cookie)
+        expect(green, 403, "/api/agent", cookie=shared)
+        expect(green, 200, "/api/panel", cookie=shared)
+        expect(green, 204, "/api/household/members/" + panel_user["id"], cookie=cookie, method="DELETE")
+        expect(green, 401, "/api/panel", cookie=shared)
         cfg2, _ = expect(green, 200, "/api/public/config")
         require(cfg2["agentEnabled"] and cfg2["buildId"] != cfg["buildId"], "Missing green features")
         command(green, lamp, cookie, 20, 409, build=cfg["buildId"])
@@ -173,6 +247,14 @@ def exercise(report):
         admin["agentRevision"] = dashboard["revision"]
         expect(green, 200, "/api/agent/tools", tools, cookie, method="PUT", agent=admin)
         report["latestDBRecoveryMs"] = db_outage(lab, green, lamp, cookie)
+        start = time.monotonic()
+        docker("restart", "-t", "5", green.id)
+        green.port = int(docker("port", green.id, "8080/tcp").split(":")[1])
+        green.wait(True)
+        check_model_setting(green, cookie)
+        report["latestProcessRestartMs"] = millis(start)
+        require(expect(green, 200, "/api/agent", cookie=cookie, agent=admin)[0]["tools"]["enabled"],
+                "Agent opt-in lost on restart")
         report["latestToStableMs"] = change(lab, green, blue, cookie)
         writes_before = lab.sql("SELECT count(*) FROM command_log")
         expect(blue_two, 409, "/api/butler/execute", pending, cookie)
@@ -183,6 +265,9 @@ def exercise(report):
         require(lab.sql("SELECT count(*) FROM agent_profile WHERE tools->>'enabled'='true'") == "0", "Agent still enabled")
         report["rolledBack"] = {"replayReceipts": 1, "oldPreviewRefused": True, "logoutPreserved": True,
                                 "greenDisabled": True, "oldClientBlocked": True, "pauseBothRefused": True}
+        expect(blue_two, 401, "/api/panel", cookie=shared)
+        report["panels"] = {"pairOnce": True, "foreignGroupRejected": True, "onlyRedactedLamps": True,
+                            "blockedAgent": True, "revocationSurvivedRollback": True}
         report["stableDBRecoveryMs"] = db_outage(lab, blue_two, lamp, cookie)
         command(blue_two, lamp, cookie, 60)
         start = time.monotonic()
@@ -191,8 +276,16 @@ def exercise(report):
         blue.wait(True)
         expect(blue, 200, "/api/items", cookie=cookie)
         report["processRestartMs"] = millis(start)
+        check_model_setting(blue, cookie)
+        report["privateSettingAcrossGroupsAndRevisions"] = True
         require(expect(isolated, 200, "/api/items", cookie=foreign)[0] == [], "Group data leaked")
         report["recovery"] = restore(lab)
+        for server in (blue, blue_two, green):
+            log = docker("logs", server.id)
+            for private in (lab.session, lab.code, lab.runtime_password, lab.password, issued["code"], cookie,
+                            invitation["inviteToken"], shared):
+                require(private not in log, "Sensitive test value appeared in application output")
+        report["applicationOutputChecked"] = True
         report["passed"] = True
 
 

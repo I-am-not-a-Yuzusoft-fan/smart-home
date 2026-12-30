@@ -60,6 +60,9 @@ func (p *DevicePoller) Poll(ctx context.Context) error {
   SELECT i.id,i.household_id,t.driver,i.attrs,i.updated_at,t.capabilities
   FROM item i JOIN item_type t ON t.key=i.type_key
   WHERE t.driver<>'' AND t.driver<>'simulator' AND i.attrs ? 'binding'
+   AND to_regclass('physical_target_owner') IS NOT NULL
+   AND (t.driver<>'mijia-lan' OR i.type_key='mijia_desk_lamp')
+   AND (t.driver<>'homekit-lan' OR i.type_key='homekit_desk_lamp')
   ORDER BY i.household_id,i.id`)
 	if err != nil {
 		return err
@@ -108,11 +111,12 @@ func (p *DevicePoller) sample(ctx context.Context, it pollItem) error {
 	owner := uuid.New()
 	tag, err := p.pool.Exec(ctx, `INSERT INTO control_device(item_id,lease_owner,lease_until,last_poll_at)
  SELECT i.id,$3,clock_timestamp()+$4*interval '1 millisecond',clock_timestamp()
- FROM item i WHERE i.id=$1 AND i.household_id=$2 AND i.updated_at=$5
+ FROM item i WHERE i.id=$1 AND i.household_id=$2 AND i.updated_at=$5 AND i.attrs=$6::jsonb
+ FOR SHARE OF i
  ON CONFLICT(item_id) DO UPDATE SET lease_owner=excluded.lease_owner,lease_until=excluded.lease_until,last_poll_at=excluded.last_poll_at
  WHERE (control_device.lease_owner IS NULL OR control_device.lease_until<clock_timestamp())
  AND (control_device.last_poll_at IS NULL OR control_device.last_poll_at<clock_timestamp()-interval '1 second')`,
-		it.ID, it.Household, owner, (p.timeout + finishTimeout + time.Second).Milliseconds(), it.UpdatedAt)
+		it.ID, it.Household, owner, (p.timeout + finishTimeout + time.Second).Milliseconds(), it.UpdatedAt, it.Attrs)
 	if err != nil || tag.RowsAffected() == 0 {
 		return err
 	}

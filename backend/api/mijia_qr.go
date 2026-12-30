@@ -168,6 +168,9 @@ func (s *Server) BindMijiaItem(w http.ResponseWriter, r *http.Request, id openap
 		AttrsSet: true,
 		Attrs:    attrsJSON,
 	}); err != nil {
+		if writeBindingConflict(w, err) {
+			return
+		}
 		s.log.ErrorContext(r.Context(), "更新米家绑定属性失败", "err", err)
 		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "保存设备绑定失败")
 		return

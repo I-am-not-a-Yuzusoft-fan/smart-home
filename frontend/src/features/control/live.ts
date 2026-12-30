@@ -53,21 +53,42 @@ export function mergeControlValues(
  * 设备当前状态的一句话摘要，画布标签、物品列表、属性面板三处共用同一个函数，
  * 保证「三处显示同一个值」不是三份各写各的格式化逻辑。
  */
-export function stateSummary(type: ItemType | undefined, values: Record<string, unknown>): string {
-  if (!type) return ''
+function summaryReading(type: ItemType | undefined, values: Record<string, unknown>): { label: string; key?: string } {
+  if (!type) return { label: '' }
   for (const key of ['locked', 'on', 'power', 'mode', 'position', 'temperature', 'occupied']) {
     const cap = type.capabilities.find((c) => c.key === key)
     if (!cap) continue
     const value = values[key]
     if (key === 'on' || key === 'power') {
-      return typeof value === 'boolean' ? (value ? '开' : '关') : '状态未知'
+      return typeof value === 'boolean' ? { key, label: value ? '开' : '关' } : { label: '状态未知' }
     }
-    if (key === 'locked' || hasReading(cap, value)) return readingLabel(cap, value)
+    if (hasReading(cap, value)) return { key, label: readingLabel(cap, value) }
+    if (key === 'locked') return { label: '状态未知' }
   }
   const first = type.capabilities.find((c) => hasReading(c, values[c.key]))
-  if (first) return `${first.name} ${readingLabel(first, values[first.key])}`
-  if (!type.capabilities.length) return ''
-  return type.capabilities.every((c) => !c.writable) ? '不可用' : '状态未知'
+  if (first) return { key: first.key, label: `${first.name} ${readingLabel(first, values[first.key])}` }
+  if (!type.capabilities.length) return { label: '' }
+  return { label: type.capabilities.every((c) => !c.writable) ? '不可用' : '状态未知' }
+}
+
+export function stateSummary(type: ItemType | undefined, values: Record<string, unknown>) {
+  return summaryReading(type, values).label
+}
+
+/** 时间来自摘要所展示的功能，不能用更新较晚的亮度时间代替开关时间。 */
+export function stampedSummary(type: ItemType | undefined, values: Record<string, unknown>,
+  timestamp: (key: string) => string | undefined, nowMs: number) {
+  const { label, key } = summaryReading(type, values)
+  const date = new Date(key ? timestamp(key) ?? '' : '')
+  if (!Number.isFinite(date.getTime())) return { label, time: '' }
+  const two = (value: number) => String(value).padStart(2, '0')
+  const hm = two(date.getHours()) + ':' + two(date.getMinutes())
+  const today = new Date(nowMs)
+  const time = today.toDateString() === date.toDateString()
+    ? hm + ':' + two(date.getSeconds())
+    : (today.getFullYear() !== date.getFullYear() ? date.getFullYear() + '-' : '') +
+      two(date.getMonth() + 1) + '-' + two(date.getDate()) + ' ' + hm
+  return { label, time }
 }
 
 /** 从实时 store 里挑出某件物品的全部有效能力值（过期的只读传感器读数不返回）。 */

@@ -4,6 +4,12 @@ import type { LiveState } from '../../store/liveState.ts'
 type States = Record<string, LiveState>
 export type ReviewedActions = ReturnType<typeof reviewActions>
 
+/** 任何普通发送、同名设备澄清和受限账号请求都使用应用内解析。 */
+export function parsePermissions(allowed: boolean, question: string, approvedQuestion?: string, clarifyItemId?: string) {
+  const external = allowed && !!question.trim() && question === approvedQuestion && clarifyItemId === undefined
+  return { allowExternalLLM: external, forceFallback: !external }
+}
+
 export function reviewActions(plan: ButlerParseResult, states: States) {
   return (plan.actions ?? []).map(({ itemId, capabilityKey, value }) => {
     const key = itemId + ':' + capabilityKey

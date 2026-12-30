@@ -28,7 +28,7 @@ func (a *PGAccounts) bind(ctx context.Context, userID uuid.UUID, token string) (
 	grant := store.AccessPolicy{Grants: []store.Grant{}}
 	if strings.HasPrefix(token, "GUEST-") {
 		digest := sha256.Sum256([]byte(token))
-		err = tx.QueryRow(ctx, `DELETE FROM guest_invite WHERE token_hash=$1 AND expires_at>now()
+		err = tx.QueryRow(ctx, `DELETE FROM guest_invite WHERE token_hash=$1 AND NOT panel AND expires_at>now()
           RETURNING household_id,access_policy`, digest[:]).Scan(&hh, &grant)
 		if err == nil && (!grant.Restricted || grant.ExpiresAt == nil || grant.Expired(time.Now())) {
 			return Account{}, ErrInvalidInviteToken
@@ -197,8 +197,8 @@ func (s *Server) accessWrite(w http.ResponseWriter, r *http.Request, kind string
 			return
 		}
 	} else {
-		var eligible bool
-		err = tx.QueryRow(ctx, `SELECT true FROM app_user WHERE household_id=$1 AND id=$2 AND role='member' FOR UPDATE`, hh, target).Scan(&eligible)
+		var panel bool
+		err = tx.QueryRow(ctx, `SELECT panel FROM app_user WHERE household_id=$1 AND id=$2 AND role='member' FOR UPDATE`, hh, target).Scan(&panel)
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, 404, gen.NOTFOUND, "成员不存在")
 			return
@@ -207,11 +207,19 @@ func (s *Server) accessWrite(w http.ResponseWriter, r *http.Request, kind string
 			fail()
 			return
 		}
+		if panel && kind != "remove" {
+			writeError(w, 409, gen.CONFLICT, "共享屏只可撤销，请重新授权一块屏幕")
+			return
+		}
 		switch kind {
 		case "policy":
 			_, err = tx.Exec(ctx, `UPDATE app_user SET access_policy=$2,access_revision=access_revision+1 WHERE id=$1`, target, p)
 		case "leave", "remove":
-			_, err = tx.Exec(ctx, `UPDATE app_user SET household_id=NULL,access_policy=DEFAULT,access_revision=access_revision+1 WHERE id=$1`, target)
+			if panel {
+				_, err = tx.Exec(ctx, "DELETE FROM app_user WHERE id=$1 AND panel", target)
+			} else {
+				_, err = tx.Exec(ctx, `UPDATE app_user SET household_id=NULL,access_policy=DEFAULT,access_revision=access_revision+1 WHERE id=$1`, target)
+			}
 		case "transfer":
 			var restricted bool
 			err = tx.QueryRow(ctx, "SELECT (access_policy->>'restricted')::boolean FROM app_user WHERE id=$1", target).Scan(&restricted)
@@ -229,7 +237,7 @@ func (s *Server) accessWrite(w http.ResponseWriter, r *http.Request, kind string
 			fail()
 			return
 		}
-		if kind != "policy" {
+		if kind != "policy" && !panel {
 			if _, err = tx.Exec(ctx, `DELETE FROM login_session WHERE user_id=$1`, target); err != nil {
 				fail()
 				return

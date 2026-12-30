@@ -10,8 +10,13 @@ import (
 type layoutSnapshot = store.LayoutSnapshot
 
 type layoutStore interface {
+	layoutRevision(context.Context) (int64, error)
 	captureLayout(context.Context, *layoutSnapshot) (*layoutSnapshot, error)
 	restoreLayout(context.Context, *layoutSnapshot, *layoutSnapshot) (*layoutSnapshot, error)
+}
+
+func (p *PGPlan) layoutRevision(ctx context.Context) (int64, error) {
+	return store.LayoutRevision(ctx, p.pool)
 }
 
 func (p *PGPlan) captureLayout(ctx context.Context, previous *layoutSnapshot) (*layoutSnapshot, error) {

@@ -29,6 +29,33 @@ func (h *Handler) permit(ctx context.Context, tx pgx.Tx, c Command, d commandIte
 	if (c.Source != "manual" || h.authorize == nil) && (highRiskType(d.typeKey) || c.CapabilityKey == "locked") {
 		return ErrForbidden
 	}
+	if err := verifyPhysicalBinding(ctx, tx, c, d); err != nil {
+		return err
+	}
+	if c.DepartureRoom != "" {
+		if c.ExpectedUpdatedAt == nil || c.Source != "automation" || !c.SimulatorOnly || c.RunID != uuid.Nil || c.CapabilityKey != "on" || c.Value != false {
+			return ErrForbidden
+		}
+		switch d.typeKey {
+		case "ceiling_light", "lamp", "desk_lamp", "light_strip":
+		default:
+			return ErrForbidden
+		}
+		if !d.roomHash.Valid || d.roomHash.String != c.DepartureRoom {
+			return conflict("离家灯光的房间已变化，请重新核对")
+		}
+		var matches bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM item i
+            JOIN room_name rn ON rn.household_id=i.household_id AND rn.polygon_hash=i.room_hash
+            JOIN capability_state s ON s.item_id=i.id AND s.capability_key='on'
+            WHERE i.id=$1 AND i.household_id=$2 AND i.room_hash=$3 AND COALESCE(i.status,'normal')='normal'
+            AND s.updated_at=$4 AND s.value='true'::jsonb)`, c.ItemID, store.HouseholdFrom(ctx), c.DepartureRoom, *c.ExpectedUpdatedAt).Scan(&matches); err != nil {
+			return err
+		}
+		if !matches {
+			return conflict("离家灯光或房间已变化，请重新核对")
+		}
+	}
 	if c.SimulatorOnly {
 		var virtual bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM item i JOIN item_type t ON i.type_key=t.key

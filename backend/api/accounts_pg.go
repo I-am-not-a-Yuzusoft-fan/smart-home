@@ -25,6 +25,7 @@ var (
 
 // HouseholdMember 表示家庭组内成员的非敏感信息。
 type HouseholdMember struct {
+	Panel       bool                   `json:"panel,omitempty"`
 	ID          string                 `json:"id"`
 	Username    string                 `json:"username"`
 	DisplayName string                 `json:"displayName"`
@@ -60,7 +61,7 @@ func (a *PGAccounts) AccountByUsername(ctx context.Context, username string) (Ac
 	if a.pool != nil {
 		return a.scanAccount(ctx, `
 			SELECT u.id, u.username, u.display_name, u.password_hash, u.role,
-			       u.household_id, COALESCE(h.name, ''), COALESCE(h.invite_token, ''),u.access_revision::text,u.access_policy, COALESCE(h.time_zone,'Asia/Shanghai')
+			       u.household_id, COALESCE(h.name, ''), COALESCE(h.invite_token, ''),u.access_revision::text,u.access_policy, COALESCE(h.time_zone,'Asia/Shanghai'), u.panel
 			FROM app_user u
 			LEFT JOIN household h ON h.id = u.household_id
 			WHERE u.username = $1
@@ -78,7 +79,7 @@ func (a *PGAccounts) AccountByID(ctx context.Context, id openapi_types.UUID) (Ac
 	if a.pool != nil {
 		return a.scanAccount(ctx, `
 			SELECT u.id, u.username, u.display_name, u.password_hash, u.role,
-			       u.household_id, COALESCE(h.name, ''), COALESCE(h.invite_token, ''),u.access_revision::text,u.access_policy, COALESCE(h.time_zone,'Asia/Shanghai')
+			       u.household_id, COALESCE(h.name, ''), COALESCE(h.invite_token, ''),u.access_revision::text,u.access_policy, COALESCE(h.time_zone,'Asia/Shanghai'), u.panel
 			FROM app_user u
 			LEFT JOIN household h ON h.id = u.household_id
 			WHERE u.id = $1
@@ -92,6 +93,7 @@ func (a *PGAccounts) AccountByID(ctx context.Context, id openapi_types.UUID) (Ac
 }
 
 func (a *PGAccounts) scanAccount(ctx context.Context, query string, arg any) (Account, error) {
+	var panel bool
 	var (
 		id            uuid.UUID
 		username      string
@@ -106,7 +108,7 @@ func (a *PGAccounts) scanAccount(ctx context.Context, query string, arg any) (Ac
 	)
 	err := a.pool.QueryRow(ctx, query, arg).Scan(
 		&id, &username, &displayName, &passwordHash, &role,
-		&householdID, &householdName, &inviteToken, &rev, &policy, &zone,
+		&householdID, &householdName, &inviteToken, &rev, &policy, &zone, &panel,
 	)
 	if err != nil {
 		return Account{}, translate(err)
@@ -122,6 +124,7 @@ func (a *PGAccounts) scanAccount(ctx context.Context, query string, arg any) (Ac
 		Role:          role,
 		HouseholdID:   householdID,
 		HouseholdName: householdName,
+		Panel:         panel,
 		InviteToken:   inviteToken, AccessRevision: rev, Policy: policy, TimeZone: zone,
 	}, nil
 }
@@ -224,7 +227,8 @@ func (a *PGAccounts) RotateInviteToken(ctx context.Context, householdID uuid.UUI
 	}
 	token := itemstore.GenerateInviteToken()
 	if _, err := a.pool.Exec(ctx, `
-		UPDATE household SET invite_token = $1, updated_at = now() WHERE id = $2
+		WITH rotated AS (UPDATE household SET invite_token = $1, updated_at = now() WHERE id = $2 RETURNING id)
+        DELETE FROM guest_invite WHERE panel AND household_id IN(SELECT id FROM rotated)
 	`, token, householdID); err != nil {
 		return "", err
 	}
@@ -237,7 +241,7 @@ func (a *PGAccounts) ListHouseholdMembers(ctx context.Context, householdID uuid.
 		return nil, nil
 	}
 	rows, err := a.pool.Query(ctx, `
-		SELECT id, username, display_name, role,access_policy
+		SELECT id, username, display_name, role,access_policy,panel
 		FROM app_user
 		WHERE household_id = $1
 		ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, created_at ASC
@@ -250,7 +254,7 @@ func (a *PGAccounts) ListHouseholdMembers(ctx context.Context, householdID uuid.
 	for rows.Next() {
 		var id uuid.UUID
 		var m HouseholdMember
-		if err := rows.Scan(&id, &m.Username, &m.DisplayName, &m.Role, &m.Policy); err != nil {
+		if err := rows.Scan(&id, &m.Username, &m.DisplayName, &m.Role, &m.Policy, &m.Panel); err != nil {
 			return nil, err
 		}
 		m.ID = id.String()

@@ -30,6 +30,7 @@ import {
   type RunStatus,
   type RunStep,
   type RunStepStatus,
+  type SessionUser,
 } from '../../api/client.ts'
 import {
   AlertDialog,
@@ -50,6 +51,7 @@ import { useLiveStore } from '../../store/liveState.ts'
 import { impactOf, isHouseholdDeparture } from './modeImpact.ts'
 
 const ModeEditor = lazy(() => import('./ModeEditor.tsx'))
+const DepartureDialog = lazy(() => import('./DepartureDialog.tsx'))
 
 function lastRun(scope: string, value?: string | null): string | null {
   const key = 'smarthome:lastRunId:' + scope
@@ -86,7 +88,7 @@ function formatDuration(startedAt?: string, finishedAt?: string): string {
 
 type Props = {
   scope: string
-  userRole: 'admin' | 'member'
+  user: SessionUser
   items?: Item[]
   itemTypes?: ItemType[]
 }
@@ -97,7 +99,8 @@ type Props = {
  * - 实时展示步骤进度与动态舒适温控 note；
  * - 仅在新建/编辑模式时从右侧滑出宽 Sheet。
  */
-export default function ModesPanel({ scope, userRole, items: propItems, itemTypes: propTypes }: Props) {
+export default function ModesPanel({ scope, user, items: propItems, itemTypes: propTypes }: Props) {
+  const userRole = user.role
   const [modes, setModes] = useState<Mode[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -119,8 +122,8 @@ export default function ModesPanel({ scope, userRole, items: propItems, itemType
     [items, typeMap],
   )
 
-  const impact = useMemo(() => preview ? impactOf(preview, items, typeMap) : [], [preview, items, typeMap])
   const departure = !!preview && isHouseholdDeparture(preview)
+  const impact = useMemo(() => preview && !departure ? impactOf(preview, items, typeMap) : [], [preview, departure, items, typeMap])
   const liveRunSteps = useLiveStore((s) => (activeRun ? s.runSteps[activeRun.id] : undefined))
   const liveRunStatus = useLiveStore((s) => (activeRun ? s.runStatuses[activeRun.id] : undefined))
   const latestRunId = useLiveStore((s) => s.latestRunId)
@@ -156,7 +159,7 @@ export default function ModesPanel({ scope, userRole, items: propItems, itemType
 
   useEffect(() => {
     if (!wsConnected) {
-      setPreview(undefined)
+      setPreview((current) => current && isHouseholdDeparture(current) ? current : undefined)
       return
     }
     const runId = latestRunId || lastRun(scope)
@@ -508,14 +511,18 @@ export default function ModesPanel({ scope, userRole, items: propItems, itemType
         )}
       </section>
 
-      {preview && (
+      {preview && departure && <Suspense fallback={<p role="status">正在核对离家场景…</p>}>
+        <DepartureDialog mode={preview} items={items} types={typeMap} user={user}
+          running={effectiveRunStatus === 'running' || !!busyModeId}
+          onRun={() => void handleTrigger(preview)} onDismiss={() => setPreview(undefined)} />
+      </Suspense>}
+      {preview && !departure && (
         <AlertDialog open onOpenChange={(open) => { if (!open) setPreview(undefined) }}>
           <AlertDialogContent className="max-h-[90dvh] overflow-auto">
             <AlertDialogHeader>
-              <AlertDialogTitle>{departure ? '确认全家都离开了吗？' : '执行「' + preview.name + '」？'}</AlertDialogTitle>
+              <AlertDialogTitle>执行「{preview.name}」？</AlertDialogTitle>
               <AlertDialogDescription>
-                {departure ? '仅你出门时，无需更改家中其他人正在使用的设备。请先确认留在家中的家人、宠物和照护需求。'
-                  : '请核对房间与设备，正在使用保护中的功能可能被跳过，停止场景也不会撤销已经执行的步骤。'}
+                请核对房间与设备，正在使用保护中的功能可能被跳过，停止场景也不会撤销已经执行的步骤。
               </AlertDialogDescription>
             </AlertDialogHeader>
             {effectiveRunStatus === 'running' && <p role="status" className="rounded-md bg-status-warning-soft p-2 text-sm text-status-warning">
@@ -534,12 +541,10 @@ export default function ModesPanel({ scope, userRole, items: propItems, itemType
               {impact.some((row) => row.conditional) && <p className="text-xs text-text-muted">不同条件的可能结果已一并列出，执行时按实际条件选择。</p>}
             </section>
             <AlertDialogFooter>
-              <AlertDialogCancel onClick={() => { if (departure) toast.info('本次个人出门，未更改任何设备。') }}>
-                {departure ? '仅我出门，不联动' : '取消'}
-              </AlertDialogCancel>
+              <AlertDialogCancel>取消</AlertDialogCancel>
               <AlertDialogAction disabled={!wsConnected || !!busyModeId || !impact.length || impact.some((row) => row.blocked)}
                 onClick={() => void handleTrigger(preview)}>
-                {departure ? '确认全家离家并执行' : '确认执行'}
+                确认执行
               </AlertDialogAction>
             </AlertDialogFooter>
           </AlertDialogContent>

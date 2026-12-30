@@ -31,6 +31,7 @@ export type PublicConfig = {
 
 /** 会话用户，包含所属家庭组与管理员邀请码（仅管理员可见）。 */
 export type SessionUser = {
+  panel?: boolean
   id: string
   username: string
   displayName: string
@@ -53,6 +54,7 @@ export type RegisterInput = {
 }
 
 export type HouseholdMember = {
+  panel?: boolean
   policy?: AccessPolicy
   id: string
   username: string
@@ -622,6 +624,7 @@ export const listItemTypes = () => request<ItemType[]>('/api/item-types')
 
 /** T8：设备能力命令请求。requestId 用 UUID 作幂等键。 */
 export type CommandInput = {
+  departureRoomHash?: string
   expectedUpdatedAt?: string
   capabilityKey: string
   value: unknown

@@ -140,6 +140,14 @@ func TestLimitedInviteScopeAndRevocation(t *testing.T) {
 			t.Fatalf("limited member %s %d", path, w.Code)
 		}
 	}
+	for _, op := range []struct{ method, path string }{{"GET", "/api/butler/model"}, {"PUT", "/api/butler/model"}, {"DELETE", "/api/butler/model"}, {"POST", "/api/butler/probe"}} {
+		if w = do(t, h, op.method, op.path, "{}", member.session); w.Code != 403 {
+			t.Errorf("limited member %s %s %d", op.method, op.path, w.Code)
+		}
+	}
+	if w = do(t, h, "GET", "/api/item-types", "", member.session); w.Code != 200 || strings.TrimSpace(w.Body.String()) != "[]" {
+		t.Errorf("member with no visible devices received templates (status %d)", w.Code)
+	}
 	path := "/api/household/members/" + member.ID
 	if w = do(t, h, "PUT", path+"/policy", request, other.session); w.Code != 404 {
 		t.Fatalf("foreign household policy %d", w.Code)
@@ -307,13 +315,26 @@ func TestButlerPreviewScopeAndSafety(t *testing.T) {
 		}
 		return got
 	}
-	for _, text := range []string{"除了客厅，关掉所有的灯", "不要打开客厅主灯", "关闭这里所有灯", "把客厅主灯先开再关"} {
+	for _, text := range []string{"除了客厅，关掉所有的灯", "不要打开客厅主灯", "关闭这里所有灯", "把客厅主灯先开再关",
+		"别把客厅主灯关掉", "只留客厅主灯，关闭全部灯", "除客厅外，打开其他灯", "请勿开启客厅主灯", "关掉客厅主灯了吗？", "明天打开客厅主灯", "能 否 不 要 关 掉 客 厅 主 灯", "响铃之前关闭客厅主灯", "打开客厅主灯，关闭开关", "客厅主灯开着吗", "请保留客厅主灯，关掉其他灯", "除 了 客厅关掉所有灯", "只关灯", "只打开客厅的全部灯"} {
 		if got := parse(text); len(got.Actions) > 0 || got.ConfirmationToken != "" {
 			t.Errorf("歧义或否定指令不应产生动作 %s", text)
 		}
 	}
+	for _, text := range []string{"只关客厅主灯", "请只打开客厅主灯"} {
+		got := parse(text)
+		if len(got.Actions) != 1 || got.Actions[0].ItemID != id || got.Actions[0].Value != strings.Contains(text, "开") || got.ConfirmationToken == "" || !strings.Contains(got.Reply, "保持原状") {
+			t.Errorf("未精确匹配限定操作 %s %+v", text, got)
+		}
+	}
 	if got := parse("客厅现在温度是多少"); len(got.Actions) > 0 || !strings.Contains(got.Reply, "23.5") || !strings.Contains(got.Reply, "模拟") {
 		t.Errorf("只读查询结果不符 %+v", got)
+	}
+	if _, err := pool.Exec(t.Context(), `UPDATE capability_state SET updated_at=now()-interval '61 seconds' WHERE capability_key='temperature' AND item_id IN (SELECT id FROM item WHERE household_id=$1)`, a.HouseholdID); err != nil {
+		t.Fatal(err)
+	}
+	if got := parse("客厅室温几度？"); len(got.Actions) > 0 || !strings.Contains(got.Reply, "过期") {
+		t.Errorf("未提示过期 %s", got.Reply)
 	}
 	exec := func(c *http.Cookie, token string, value bool) int {
 		w := do(t, other, "POST", "/api/butler/execute", fmt.Sprintf(`{"confirmationToken":%q,"actions":[{"itemId":%q,"capabilityKey":"on","value":%t}]}`, token, id, value), c)
@@ -341,6 +362,19 @@ func TestButlerPreviewScopeAndSafety(t *testing.T) {
 	got = parse("打开客厅主灯")
 	if exec(a.session, got.ConfirmationToken, true) != 200 || exec(a.session, got.ConfirmationToken, true) != 409 {
 		t.Fatal("跨实例一次确认语义失败")
+	}
+	_ = placeForTest(t, pool, a, "second")
+	if _, err := pool.Exec(t.Context(), `INSERT INTO room_name(household_id,polygon_hash,name,kind) VALUES($1,'second','书房','study')`, a.HouseholdID); err != nil {
+		t.Fatal(err)
+	}
+	if got := parse("打开书房和客厅的灯"); len(got.Actions) > 0 || got.ConfirmationToken != "" {
+		t.Error("multi-room query issued a token")
+	}
+	if _, err := pool.Exec(t.Context(), `UPDATE room_name SET name='客厅' WHERE household_id=$1 AND polygon_hash='second'`, a.HouseholdID); err != nil {
+		t.Fatal(err)
+	}
+	if got := parse("打开客厅主灯"); len(got.Actions) > 0 || got.ConfirmationToken != "" {
+		t.Error("duplicate room name issued a token")
 	}
 }
 

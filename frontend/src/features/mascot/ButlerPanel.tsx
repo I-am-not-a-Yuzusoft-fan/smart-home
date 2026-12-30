@@ -9,7 +9,6 @@ import {
   Lightbulb,
   Loader2,
   MessageSquare,
-  PlugZap,
   RotateCcw,
   Send,
   Settings2,
@@ -20,26 +19,23 @@ import {
 import { PopoverContent } from '../../components/ui/popover.tsx'
 import type { mascotLayout } from './layout.ts'
 import ModelSettings from './ModelSettings.tsx'
+import ExternalReview from './ExternalReview.tsx'
 import { toast } from 'sonner'
 import {
   dismissButlerSuggestion,
   executeButler,
   listButlerSuggestions,
   parseButler,
-  probeButler,
   type ButlerHabitReport,
   type ButlerParseResult,
-  type ButlerProbeResult,
 } from '../../api/client.ts'
 import { useLiveStore } from '../../store/liveState.ts'
-import { blockedReason, previousReading, reviewActions, transcript, type ReviewedActions } from './approval.ts'
+import { blockedReason, parsePermissions, previousReading, reviewActions, transcript, type ReviewedActions } from './approval.ts'
 import type { MascotEvent } from './director.ts'
 import type { LoadedSakuraPack } from './sakuraImport.ts'
 
 const chatKey = (scope: string) => `smarthome:butler-chat-v3:${scope}`
 const conversationKey = (scope: string) => `smarthome:butler-conversation-v3:${scope}`
-const externalLLMConsentKey = (scope: string) => `smarthome:butler-external-llm-consent-v3:${scope}`
-
 function getConversationId(scope: string) {
   try {
     const key = conversationKey(scope)
@@ -53,20 +49,13 @@ function getConversationId(scope: string) {
   }
 }
 
-function loadConsent(scope: string): boolean {
-  try {
-    return sessionStorage.getItem(externalLLMConsentKey(scope)) === 'true'
-  } catch {
-    return false
-  }
-}
-
 type ChatMessage = {
   id: string
   role: 'user' | 'assistant'
   text: string
   createdAt: number
   source?: 'deepseek' | 'keyword-fallback'
+  externalApproved?: boolean
   parseResult?: ButlerParseResult
   utterance?: string
   preview?: ReviewedActions
@@ -121,18 +110,9 @@ export default function ButlerPanel({
   const [tab, setTab] = useState<'chat' | 'habits'>('chat')
   const [messages, setMessages] = useState<ChatMessage[]>(() => loadMessages(storageScope))
   const [conversationId, setConversationId] = useState(() => getConversationId(storageScope))
-  const [allowExternalLLM, setAllowExternalLLM] = useState(() => loadConsent(storageScope))
-  const prevScopeRef = useRef(storageScope)
-
-  useEffect(() => {
-    if (prevScopeRef.current === storageScope) return
-    prevScopeRef.current = storageScope
-    setSettings(false)
-    setProbe(null)
-    setMessages(loadMessages(storageScope))
-    setConversationId(getConversationId(storageScope))
-    setAllowExternalLLM(loadConsent(storageScope))
-  }, [storageScope])
+  const canUseModel = !!userId?.trim() && !restricted
+  const [previewQuestion, setPreviewQuestion] = useState<string>()
+  const inFlight = useRef(false)
   const [input, setInput] = useState('')
   const [sending, setSending] = useState(false)
   const [executingId, setExecutingId] = useState<string | null>(null)
@@ -152,12 +132,6 @@ export default function ButlerPanel({
     const timer = window.setTimeout(() => discard('确认已过期，请重新输入。'), Math.max(0, pending.createdAt + 300_000 - Date.now()))
     return () => window.clearTimeout(timer)
   }, [open, connected, pending, executingId])
-  const [forceFallback, setForceFallback] = useState(false)
-  const localOnly = forceFallback || !allowExternalLLM
-
-  const [probe, setProbe] = useState<ButlerProbeResult | null>(null)
-  const [probing, setProbing] = useState(false)
-
   const [habitReport, setHabitReport] = useState<ButlerHabitReport | null>(null)
   const [loadingHabits, setLoadingHabits] = useState(false)
 
@@ -180,22 +154,6 @@ export default function ButlerPanel({
     }
   }, [messages, open, tab])
 
-  const runProbe = useCallback(async (silent = false) => {
-    setProbing(true)
-    try {
-      const res = await probeButler()
-      setProbe(res)
-      if (!silent) {
-        if (res.ok) toast.success(res.detail)
-        else toast.message(res.detail)
-      }
-    } catch (e) {
-      if (!silent) toast.error(e instanceof Error ? e.message : '连接测试失败')
-    } finally {
-      setProbing(false)
-    }
-  }, [])
-
   const loadHabits = useCallback(async () => {
     setLoadingHabits(true)
     try {
@@ -211,30 +169,24 @@ export default function ButlerPanel({
   useEffect(() => {
     if (!open) {
       setSettings(false)
+      setPreviewQuestion(undefined)
       setTab('chat')
       return
     }
     if (!restricted && tab === 'habits') void loadHabits()
   }, [open, tab, restricted, loadHabits])
 
-  useEffect(() => {
-    if (open && !localOnly && !probe) void runProbe(true)
-  }, [open, localOnly, probe, runProbe])
-
-  const modelName = probe?.model === 'deepseek-flash' ? 'DeepSeek V4.1 Flash' : probe?.model
-  const modelStatus = localOnly
-    ? '仅本地解析'
-    : probing
-      ? '正在检测模型…'
-      : probe?.ok
-        ? `${modelName} · ${probe.milliseconds}ms`
-        : probe?.configured === false
-          ? '未配置密钥 · 本地解析'
-          : '本地解析 · 请测速检查连接'
-
-  const sendUtterance = async (rawText: string, clarifyItemId?: string) => {
+  const sendUtterance = async (rawText: string, clarifyItemId?: string, approvedQuestion?: string) => {
     const text = rawText.trim()
-    if (!text || sending || executingId) return
+    if (!text || inFlight.current || sending || executingId) return
+    const permissions = parsePermissions(canUseModel, text, approvedQuestion, clarifyItemId)
+    if (approvedQuestion !== undefined && !permissions.allowExternalLLM) {
+      setPreviewQuestion(undefined)
+      toast.error('内容或权限已变化，请重新核对后发送。')
+      return
+    }
+    inFlight.current = true
+    setPreviewQuestion(undefined)
     setReviewedId(undefined)
     setMessages((prev) => prev.map((m) => m.parseResult && !m.cancelled && !m.executed
       ? { ...m, cancelled: true, outcome: '已由新指令替代。' } : m))
@@ -252,8 +204,7 @@ export default function ButlerPanel({
       const res = await parseButler({
         utterance: text,
         conversationId,
-        allowExternalLLM: !localOnly,
-        forceFallback: localOnly,
+        ...permissions,
         clarifyItemId,
       })
       setMessages((prev) => [
@@ -264,6 +215,7 @@ export default function ButlerPanel({
           text: res.reply,
           createdAt: Date.now(),
           source: res.source,
+          externalApproved: permissions.allowExternalLLM,
           parseResult: res,
           preview: res.status === 'confirm' ? reviewActions(res, useLiveStore.getState().states) : undefined,
           utterance: text,
@@ -279,11 +231,12 @@ export default function ButlerPanel({
           role: 'assistant',
           text: msg,
           createdAt: Date.now(),
-          source: 'keyword-fallback',
+          externalApproved: permissions.allowExternalLLM,
         },
       ])
       onMascotEvent({ type: 'COMMAND_REJECTED', reason: msg })
     } finally {
+      inFlight.current = false
       setSending(false)
     }
   }
@@ -380,44 +333,22 @@ export default function ButlerPanel({
             <div className="truncate text-xs font-semibold text-text-primary">
               {live2d ? '智能管家 · ' + (characterName ?? '夜乃樱') : pack?.name ?? '智能管家 · 小樱'}
             </div>
-            <div className="flex items-center gap-1.5 text-[10px] text-text-muted">
-              <span
-                className={`inline-block h-1.5 w-1.5 rounded-full ${
-                  localOnly
-                    ? 'bg-amber-500'
-                    : probe?.ok
-                      ? 'bg-emerald-500'
-                      : 'bg-slate-400'
-                }`}
-              />
-              <span className="truncate" title={localOnly ? modelStatus : probe?.detail ?? modelStatus}>
-                {modelStatus}
-              </span>
-            </div>
+            <p className="truncate text-[11px] text-text-muted">{canUseModel ? '默认本地解析' : '仅本地解析'}</p>
           </div>
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
+          {canUseModel && !previewQuestion && <>
           <button
             type="button"
             onClick={() => setSettings((v) => !v)}
             aria-pressed={settings}
+            aria-label="模型设置"
             title="模型设置"
             className="flex h-7 items-center gap-1 rounded-md border border-border-default px-2 text-[11px] hover:bg-bg-subtle aria-pressed:text-accent"
           >
             <Settings2 className="h-3.5 w-3.5" />模型
           </button>
-          <button
-            type="button"
-            onClick={() => void runProbe(false)}
-            disabled={probing || localOnly}
-            title={localOnly ? '勾选外发授权后才能连接外部模型' : '测试外部模型连通性'}
-            className="flex h-7 items-center gap-1 rounded-md border border-border-default bg-bg-app px-2 text-[11px] text-text-secondary hover:bg-bg-subtle"
-          >
-            {probing ? <Loader2 className="h-3 w-3 animate-spin" /> : <PlugZap className="h-3 w-3" />}
-            <span>测速</span>
-          </button>
-
           <button
             type="button"
             disabled={importing}
@@ -461,6 +392,7 @@ export default function ButlerPanel({
               <RotateCcw className="h-3.5 w-3.5" />
             </button>
           ) : null}
+          </>}
 
           <button
             type="button"
@@ -473,11 +405,16 @@ export default function ButlerPanel({
         </div>
       </div>
 
-      {!settings && <AgentTrigger onSwitch={onClose} />}
-      {settings ? (
-        <ModelSettings key={storageScope} onBack={() => setSettings(false)} onChange={() => setProbe(null)} />
+      {!settings && !previewQuestion && !restricted && <AgentTrigger onSwitch={onClose} />}
+      {canUseModel && previewQuestion ? (
+        <ExternalReview question={previewQuestion} onCancel={() => {
+          setPreviewQuestion(undefined)
+          requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }))
+        }} onConfirm={(question) => void sendUtterance(input, undefined, question)} />
+      ) : canUseModel && settings ? (
+        <ModelSettings key={storageScope} onBack={() => setSettings(false)} />
       ) : <>
-      {/* 标签栏 + 解析模式切换 */}
+      {/* 标签栏 */}
       <div className="flex items-center justify-between border-b border-border-default bg-bg-subtle/50 px-3 py-1.5 text-xs">
         <div className="flex items-center gap-1">
           <button
@@ -508,15 +445,6 @@ export default function ButlerPanel({
 
         {tab === 'chat' ? (
           <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setForceFallback((v) => !v)}
-              disabled={!allowExternalLLM}
-              className="rounded border border-border-default bg-bg-app px-1.5 py-0.5 text-[10px] text-text-secondary hover:bg-bg-subtle"
-              title={allowExternalLLM ? '切换外部 LLM 自动解析或本地关键词解析' : '先授权外部 LLM 后可切换解析模式'}
-            >
-              {localOnly ? '仅本地' : '自动 LLM'}
-            </button>
             {messages.length > 0 ? (
               <button
                 type="button"
@@ -544,32 +472,6 @@ export default function ButlerPanel({
           </button>
         )}
       </div>
-
-      {tab === 'chat' ? (
-        <div className="border-b border-border-default bg-bg-app/70 px-3 py-2 text-[10px] leading-relaxed text-text-secondary">
-          <label className="flex cursor-pointer items-start gap-2">
-            <input
-              type="checkbox"
-              className="mt-0.5 shrink-0 accent-accent"
-              checked={allowExternalLLM}
-              disabled={sending || !!executingId}
-              onChange={(event) => {
-                const allowed = event.target.checked
-                setAllowExternalLLM(allowed)
-                try {
-                  if (allowed) sessionStorage.setItem(externalLLMConsentKey(storageScope), 'true')
-                  else sessionStorage.removeItem(externalLLMConsentKey(storageScope))
-                } catch {
-                  // Consent applies to this tab even when session storage is unavailable.
-                }
-              }}
-            />
-            <span>
-              允许向外部模型发送本句及获准设备的必要别名、房间和类型。系统不附加设备编号、历史、图片或实时值。请勿输入隐私信息。取消勾选后仅本地解析。
-            </span>
-          </label>
-        </div>
-      ) : null}
 
       {/* 主体内容 */}
       {tab === 'chat' ? (
@@ -626,6 +528,9 @@ export default function ButlerPanel({
                       </div>
                     ) : null}
 
+                    {msg.externalApproved && msg.source !== 'deepseek' && (
+                      <p className="mb-1 text-[11px] text-text-secondary">本次已授权外发。即使未获得模型回复，外部服务也可能已收到内容。</p>
+                    )}
                     <div className="whitespace-pre-wrap break-words leading-relaxed">{msg.text}</div>
 
                     {/* 歧义候选点选（FR-8.6） */}
@@ -750,24 +655,36 @@ export default function ButlerPanel({
               e.preventDefault()
               void sendUtterance(input)
             }}
-            className="flex items-center gap-1.5 border-t border-border-default bg-bg-surface p-2"
+            className="shrink-0 space-y-1.5 border-t border-border-default bg-bg-surface p-2"
           >
+            <div className="flex items-center justify-between gap-1 text-[11px] text-text-secondary">
+              <span>默认由应用服务解析，不发给外部模型</span>
+              {canUseModel && (
+                <button type="button" className="shrink-0 rounded-md border border-border-default px-2 py-1 text-accent hover:bg-bg-subtle disabled:text-text-muted"
+                  disabled={sending || !!executingId || !input.trim()}
+                  onClick={() => setPreviewQuestion(input.trim())}>外发预览</button>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5">
             <input
               ref={inputRef}
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              placeholder="说一句话控制设备（如：把客厅空调调到26度）"
+              aria-label="输入管家指令"
+              placeholder="例如，把客厅空调调到 26 度"
               maxLength={200}
-              className="flex-1 rounded-lg border border-border-default bg-bg-app px-2.5 py-1.5 text-xs text-text-primary outline-none focus:border-accent"
+              className="min-w-0 flex-1 rounded-lg border border-border-default bg-bg-app px-2.5 py-1.5 text-xs text-text-primary outline-none focus:border-accent"
             />
             <button
               type="submit"
               disabled={sending || !!executingId || !input.trim()}
               className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-accent text-white disabled:opacity-45"
               aria-label="发送指令"
+              title="本地解析"
             >
               {sending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
             </button>
+            </div>
           </form>
         </>
       ) : (

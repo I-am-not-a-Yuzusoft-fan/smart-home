@@ -250,6 +250,9 @@ func (s *Server) ProbeButler(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if llm.Configured() && !s.externalBudget(w, r) {
+		return
+	}
 	res := llm.Probe(r.Context())
 	writeJSON(w, http.StatusOK, res)
 }
@@ -263,7 +266,7 @@ type butlerParseRequest struct {
 }
 
 // ParseButler 解析当前自然语言输入并完成本地白名单校验、指代消解、歧义反问与高危判定。
-// 遵循 SRS §4.5–4.6：只有显式授权后才向 LLM 发送最近五条会话输入；户型与设备数据只留在本机。
+// 逐句同意后仅发送本句和可见设备的临时代号、名称、类型名与房间名。澄清与受限账号仅在本服务解析。
 func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 	var req butlerParseRequest
 	if !decodeJSONBody(w, r, &req) {
@@ -301,12 +304,17 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	conversationID = scopedConversation(r.Context(), acct, conversationID)
-	if needsClarification(utterance) {
-		writeJSON(w, 200, noActions("clarify", "请直接说出房间、设备和一个要执行的动作。排除、否定、延时和当前位置需要先明确范围。"))
+	if ambiguousRooms(utterance, devices) {
+		writeJSON(w, 200, noActions("clarify", "涉及多个房间或重名房间，请只选一个目标，必要时在设备面板逐项核对。"))
 		return
 	}
 	if answer, ok := s.temperatureQuery(r.Context(), utterance, devices, acct); ok {
 		writeJSON(w, 200, answer)
+		return
+	}
+	single, exactSwitch := singleNamedSwitch(utterance, devices)
+	if !exactSwitch && needsClarification(utterance) {
+		writeJSON(w, 200, noActions("clarify", "请直接说出房间、设备和一个要执行的动作。排除、否定、疑问、延时和当前位置都需要先明确范围。"))
 		return
 	}
 	// 桌面操作不能借用“打开”“删除”等家居动词，也不写入后续指代上下文；结合实时白名单放行自定义设备名。
@@ -317,16 +325,19 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	externalConsent := req.AllowExternalLLM && !req.ForceFallback && !acct.Policy.Restricted
+	externalConsent := !exactSwitch && req.AllowExternalLLM && !req.ForceFallback && !acct.Policy.Restricted && strings.TrimSpace(req.ClarifyItemID) == ""
 	defer s.butlerSessions.appendTurn(userID, conversationID, utterance, externalConsent)
 
-	var parsed policy.ParsedIntent
+	parsed := single
 	source := "keyword-fallback"
-	parsedOK := false
+	parsedOK := exactSwitch
 
 	if externalConsent {
 		llm, _, _ := s.modelFor(r)
 		if llm.Configured() {
+			if !s.externalBudget(w, r) {
+				return
+			}
 			if p, err := privateIntent(r.Context(), llm, utterance, devices); err == nil {
 				parsed = p
 				source = "deepseek"
@@ -378,6 +389,10 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if cid := strings.TrimSpace(req.ClarifyItemID); cid != "" {
+		if exactSwitch && cid != single.ItemIDs[0] {
+			writeJSON(w, 200, noActions("clarify", "限定名称与所选设备不一致，请重新核对。"))
+			return
+		}
 		filtered := make([]policy.DeviceSnapshot, 0, 1)
 		for _, d := range targetDevices {
 			if d.ID == cid {
@@ -469,6 +484,13 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resolution := policy.ResolveIntent(parsed, source, targetDevices, userCtx)
+	if exactSwitch {
+		if resolution.Status != "confirm" || len(resolution.Actions) != 1 || resolution.Actions[0].ItemID != single.ItemIDs[0] || resolution.Actions[0].CapabilityKey != "on" || resolution.Actions[0].Value != (single.Action == "turn_on") {
+			writeJSON(w, 200, noActions("clarify", "无法确认唯一设备，请在面板核对。"))
+			return
+		}
+		resolution.Reply += " 本次仅操作所列一台设备，其他设备保持原状。"
+	}
 	if resolution.Status != "confirm" {
 		resolution.Actions = []policy.PlannedAction{}
 	}

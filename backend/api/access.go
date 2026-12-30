@@ -205,6 +205,9 @@ func (s *Server) Authorize(ctx context.Context, actor, item uuid.UUID, capabilit
 func (s *Server) permitPath(r *http.Request, a Account) bool {
 	p := r.URL.Path
 	get := r.Method == http.MethodGet || r.Method == http.MethodHead
+	if a.Panel {
+		return (get && p == "/api/auth/me") || (p == "/api/panel" && (get || r.Method == http.MethodPost))
+	}
 	if !s.options.Demo {
 		if strings.Contains(p, "/homekit/") || strings.HasSuffix(p, "/probe") && strings.HasPrefix(p, "/api/items/") {
 			return false
@@ -237,7 +240,7 @@ func (s *Server) permitPath(r *http.Request, a Account) bool {
 	}
 	switch p {
 	case "/api/auth/me", "/api/auth/logout-all", "/api/household/leave", "/ws/state",
-		"/api/items", "/api/item-types", "/api/butler/parse", "/api/butler/execute", "/api/butler/model", "/api/butler/probe":
+		"/api/items", "/api/item-types", "/api/butler/parse", "/api/butler/execute":
 		return true
 	}
 	if (p == "/api/household/quiet" && get) || p == "/api/household/inbox" || strings.HasPrefix(p, "/api/household/inbox/") {
@@ -330,8 +333,10 @@ func (s *Server) protect(next http.Handler) http.Handler {
 				limit = 12
 			case "/api/butler/parse", "/api/butler/probe":
 				limit = 60
-			case "/api/household/bind":
+			case "/api/auth/panel", "/api/household/bind":
 				limit = 20
+			case "/api/panel", "/api/household/panels":
+				limit = 30
 			}
 			if limit != 0 {
 				ip, _, err := net.SplitHostPort(r.RemoteAddr)

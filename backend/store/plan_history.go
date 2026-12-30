@@ -19,15 +19,14 @@ var ErrLayoutChanged = errors.New("layout or referenced type changed")
 // BeginLayout serializes writers on the current household only. Every writer
 // takes this row before touching geometry, images or items, including undo.
 func BeginLayout(ctx context.Context, pool *pgxpool.Pool) (pgx.Tx, error) {
+	if parent := batchTx(ctx, pool); parent != nil {
+		return parent.Begin(ctx)
+	}
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
-	hh := HouseholdFrom(ctx)
-	if _, err = tx.Exec(ctx, "INSERT INTO plan_meta(id,household_id,version) VALUES(1,$1,1) ON CONFLICT(household_id) DO NOTHING", hh); err == nil {
-		_, err = tx.Exec(ctx, "SELECT version FROM plan_meta WHERE household_id=$1 FOR UPDATE", hh)
-	}
-	if err != nil {
+	if err = claimLayout(ctx, tx); err != nil {
 		_ = tx.Rollback(ctx)
 		return nil, err
 	}
@@ -65,6 +64,7 @@ type itemRuntime struct {
 
 type LayoutSnapshot struct {
 	household pgtype.UUID
+	revision  int64
 	layout    []byte
 	items     map[string]itemRuntime
 	image     []byte
@@ -128,8 +128,9 @@ func readLayout(ctx context.Context, q rowReader, previous *LayoutSnapshot) (*La
   FROM item i LEFT JOIN (SELECT item_id,jsonb_agg(cs) AS states FROM capability_state cs GROUP BY item_id) c
   ON c.item_id=i.id
   WHERE i.household_id = $2),
+ COALESCE((SELECT layout_revision FROM plan_meta WHERE household_id=$2),0),
  COALESCE((SELECT sha256 FROM plan_underlay WHERE household_id = $2),''),
- (SELECT bytes FROM plan_underlay WHERE household_id = $2 AND sha256 <> $1)`, sha, hh).Scan(&s.layout, &s.items, &s.sha, &s.image)
+ (SELECT bytes FROM plan_underlay WHERE household_id = $2 AND sha256 <> $1)`, sha, hh).Scan(&s.layout, &s.items, &s.revision, &s.sha, &s.image)
 	s.household = hh
 	if err != nil {
 		return nil, err

@@ -26,9 +26,9 @@ export function deviceLabels(items: Item[], types: Map<string, ItemType>, scale:
     boxes.push(box)
   }
   const width = 136 / scale
-  const height = 17 / scale
   const gap = 2 / scale
   for (const item of devices.sort((a, b) => Number(b.id === selected) - Number(a.id === selected))) {
+    const height = (item.id === selected ? 32 : 17) / scale
     if (scale < .35 && item.id !== selected) continue
     const box = bounds.get(item.id)!
     const x = item.x - width / 2
