@@ -10,6 +10,7 @@
 | --- | --- |
 | 家庭管理员和成员 | [家庭使用与验收指南](docs/notes/18-家庭使用与验收指南.md) |
 | 开发、验收与产品评审 | [原始 66 项场景](docs/notes/16-家庭场景缺陷与改进验收清单.md) · [工程门槛](docs/notes/17-微型部署工程验收表.md) · [逐项修复与剩余风险](docs/notes/17-逐项修复与剩余风险.md) |
+| 试用最新版 | [Agent 描图、个人记忆、授权和实测](docs/agent-latest.md) · 默认关闭，确认后才会写入空户型或控制一盏仿真灯 |
 | 项目部署者 | [微型部署与蓝绿回滚](docs/notes/19-微型部署与蓝绿回滚.md) · [双版本软件工程实测报告](docs/notes/20-双版本软件工程实测报告.md) |
 
 本机测试可从[离线对照页](docs/verification/index.html)选择户数和负载，或查看[完整数据](docs/verification/measurements.json)。在仓库根目录执行 `python -B scripts/check_micro_evidence.py` 可复核样本与版本的一致性。
