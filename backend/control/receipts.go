@@ -201,11 +201,14 @@ func (h *Handler) finish(ctx context.Context, c Command, t dispatchTicket, o dis
 	// A pre-dispatch rejection has no device result to apply. Close its own
 	// receipt even if the target moved or a new owner took an expired lease.
 	if o.status == "rejected" && o.failure != nil {
-		if _, err = tx.Exec(ctx, `UPDATE control_device d SET lease_owner=NULL,lease_until=NULL
- FROM item i WHERE i.id=$1 AND i.household_id=$2 AND d.item_id=i.id AND d.lease_owner=$3`, c.ItemID, hh, t.owner); err != nil {
+		// A cancelled retry may still be committing its lease. Wait for its
+		// receipt lock first, then use a separate READ COMMITTED statement
+		// so the release sees that lease and only clears our own ticket.
+		if err = closeReceipt(ctx, tx, c, o, nil); err != nil {
 			return err
 		}
-		if err = closeReceipt(ctx, tx, c, o, nil); err != nil {
+		if _, err = tx.Exec(ctx, `UPDATE control_device d SET lease_owner=NULL,lease_until=NULL
+ FROM item i WHERE i.id=$1 AND i.household_id=$2 AND d.item_id=i.id AND d.lease_owner=$3`, c.ItemID, hh, t.owner); err != nil {
 			return err
 		}
 		return tx.Commit(ctx)

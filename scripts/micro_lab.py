@@ -308,11 +308,44 @@ def audit_writes(lab, result):
     # outside the measured load, plus the optional fault verification series.
     expected = (result["load"]["successfulWriteMs"]["n"] + 3 * result["config"]["homes"]
                 + (result.get("faultChecks") or {}).get("successfulChanges", 0))
-    require(check["accepted"] == expected and 0 < check["historyChanges"] <= expected,
-            "Successful request and receipt counts disagree")
-    require(not any(check[k] for k in ("pending", "leased", "incorrectReceipt", "historyMismatch", "finalMismatch")),
-            "Receipt, history or final brightness mismatch")
-    return check
+    check["expectedAccepted"] = expected
+    result["writeAudit"] = check
+    if check["accepted"] != expected or not 0 < check["historyChanges"] <= expected:
+        result["passed"] = False
+        result["failure"] = "Successful request and receipt counts disagree"
+    mismatches = [k for k in ("pending", "leased", "incorrectReceipt", "historyMismatch", "finalMismatch") if check[k]]
+    if mismatches:
+        result["passed"] = False
+        result["failure"] = "Write audit: " + ", ".join(mismatches)
+        # Numeric evidence only. Diagnose whether receipt-time ordering is
+        # consistent with intent order, or whether a claim survived rejection.
+        result["auditDetails"] = json.loads(lab.sql("""WITH s AS (
+            SELECT item_id, applied_value, completed_at,
+                   lag(completed_at) OVER w AS previous_at,
+                   lag(applied_value,1,'0'::jsonb) OVER w AS previous_value, created_at, id
+            FROM command_log WHERE status='ok'
+            WINDOW w AS (PARTITION BY item_id ORDER BY created_at,id)
+          ), expected AS (
+            SELECT item_id, jsonb_agg(applied_value ORDER BY created_at,id) AS levels
+            FROM s WHERE applied_value IS DISTINCT FROM previous_value GROUP BY item_id
+          ), actual AS (
+            SELECT item_id,jsonb_agg(value ORDER BY id) AS levels FROM state_history
+            WHERE capability_key='brightness' GROUP BY item_id
+          ) SELECT json_build_object(
+            'completionInversions',(SELECT count(*) FROM s WHERE completed_at < previous_at),
+            'completionTies',(SELECT count(*) FROM s WHERE completed_at = previous_at),
+            'intentVsHistory',(SELECT count(*) FROM expected e FULL JOIN actual a USING(item_id)
+              WHERE e.levels IS DISTINCT FROM a.levels),
+            'stateVsHistory',(SELECT count(*) FROM actual a LEFT JOIN capability_state t
+              ON a.item_id=t.item_id AND t.capability_key='brightness'
+              WHERE t.value IS DISTINCT FROM a.levels->-1),
+            'leasesStillValid',(SELECT count(*) FROM control_device WHERE lease_owner IS NOT NULL
+              AND lease_until>clock_timestamp()),
+            'timeoutRejections',(SELECT count(*) FROM command_log WHERE status='rejected'
+              AND error LIKE '%等待超时%'),
+            'mismatchedValue',(SELECT count(*) FROM command_log WHERE
+              (status='ok' AND target IS DISTINCT FROM applied_value)
+              OR (status<>'ok' AND applied_value IS NOT NULL)))"""))
 
 
 def bench(args):
@@ -360,7 +393,7 @@ def bench(args):
                                "maxAppMiB": max(max(s["memoryMiB"]) for s in samples),
                                "samples": samples}
         if runner.returncode == 0 and result["passed"]:
-            result["writeAudit"] = audit_writes(lab, result)
+            audit_writes(lab, result)
         Path(args.output).write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(args.channel, args.homes, result["passed"], result.get("failure", ""), result["load"]["requests"],
               result["load"]["successfulReadMs"], result["load"]["successfulWriteMs"], flush=True)
