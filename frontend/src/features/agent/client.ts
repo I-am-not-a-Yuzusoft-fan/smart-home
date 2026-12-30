@@ -7,7 +7,7 @@ export type Memo = { note: string; minute: number | null; target: boolean | null
 export type Habit = { minute: number; days: number; last: string; text: string; target: boolean | null }
 export type AgentItem = {
   id: string; name: string; kind: 'device' | 'furniture'; typeName: string; typeKey: string
-  room: string; roomHash: string; status: string; on: boolean | null; updated: string | null
+  room: string; roomHash: string; x: number; y: number; status: string; on: boolean | null; updated: string | null
   lamp: boolean; memo: Memo; habit?: Habit; due: boolean; done: boolean
 }
 export type Dashboard = {
@@ -16,13 +16,15 @@ export type Dashboard = {
 export type Tick = { poll: boolean; revision: number; due: number }
 export type Reading = { key: string; value: boolean | number; at: string; source: string }
 export type Insights = {
+  windowStart: string; windowEnd: string; samples: number; missingBaseline: boolean
+  invalidSamples: number; historyLimited: boolean
   readings: Reading[]; recent: Reading[]; partial: boolean; starts: number; stops: number
   reportedStarts: number; reportedStops: number
   commandsOn: number; commandsOff: number; commandsPartial: boolean
 }
 type Ticket = { token: string; expires: string }
 export type LightPreview = Ticket & { item: AgentItem }
-export type PlanPreview = Ticket & { rooms: number; segments: number; area: number }
+export type PlanPreview = Ticket & { rooms: number; segments: number; doors: number; windows: number; area: number }
 export type Draft = { version: number; walls: DraftWall[] }
 
 export function agentClient({ id: userID, householdId, accessRevision }: AgentUser) {

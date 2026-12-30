@@ -217,8 +217,20 @@ func (a *agentRequest) previewPlan() (any, error) {
 	for _, r := range result.Rings {
 		area += r.AreaM2
 	}
+	// Always count the normalized pieces the server would really insert.
+	// A cross can split one drawn line into two database walls.
+	doors, windows := 0, 0
+	for _, wall := range pieces {
+		for _, o := range wall.Openings {
+			if o.Kind == "door" {
+				doors++
+			} else {
+				windows++
+			}
+		}
+	}
 	return map[string]any{"token": ticket.Token, "expires": ticket.Expires, "rooms": len(result.Rings),
-		"segments": len(pieces), "area": math.Round(area*100) / 100}, nil
+		"segments": len(pieces), "doors": doors, "windows": windows, "area": math.Round(area*100) / 100}, nil
 }
 
 func (a *agentRequest) applyPlan() (any, error) {

@@ -1,4 +1,4 @@
-import { createContext, lazy, Suspense, useContext, useEffect, useState, type ReactNode } from 'react'
+import { createContext, lazy, Suspense, useContext, useEffect, useEffectEvent, useState, type ReactNode } from 'react'
 import { Bot } from 'lucide-react'
 import { ApiError } from '../../api/client.ts'
 import { Button } from '../../components/ui/button.tsx'
@@ -45,6 +45,10 @@ function AgentScope({ children, ...workspace }: Workspace & { children: ReactNod
   // Returning from a phone's file picker rechecks the session. A refreshed
   // user object for the same scope must not replace the local drawing draft.
   const [client] = useState(() => agentClient(workspace.user))
+  // Opening the panel already fetches a fresh dashboard, including its due
+  // count. Changing panel visibility or receiving the first poll response
+  // must not restart the timer and immediately issue another network request.
+  const needsPoll = useEffectEvent(() => shown || !tick || tick.poll)
   useEffect(() => {
     let live = true
     let pending = false
@@ -66,14 +70,14 @@ function AgentScope({ children, ...workspace }: Workspace & { children: ReactNod
       } finally { pending = false }
     }
     void refresh()
-    const timer = (shown || tick?.poll || !tick) ? window.setInterval(refresh, 60000) : undefined
+    const timer = window.setInterval(() => { if (needsPoll()) void refresh() }, 60000)
     document.addEventListener('visibilitychange', refresh)
     return () => {
       live = false
       window.clearInterval(timer)
       document.removeEventListener('visibilitychange', refresh)
     }
-  }, [client, shown, tick?.poll])
+  }, [client])
   return <AgentContext.Provider value={available ? { open: () => show(true), due: tick?.due ?? 0 } : null}>
     {children}
     {shown && <Suspense fallback={<div role="status" className="fixed inset-x-0 top-3 z-50 text-center">正在打开 Agent…</div>}>

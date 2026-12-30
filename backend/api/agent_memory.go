@@ -24,6 +24,8 @@ type agentItem struct {
 	Name     string      `json:"name"`
 	Room     string      `json:"room"`
 	RoomHash string      `json:"roomHash"`
+	X        float64     `json:"x"`
+	Y        float64     `json:"y"`
 	TypeKey  string      `json:"typeKey"`
 	Kind     string      `json:"kind"`
 	TypeName string      `json:"typeName"`
@@ -72,7 +74,7 @@ func (a *agentRequest) catalog(id *uuid.UUID) ([]agentItem, error) {
 		return nil, agentDenied()
 	}
 	rows, err := a.tx.Query(a.ctx, `
-        SELECT i.id,i.name,COALESCE(r.name,''),COALESCE(i.room_hash,''),i.type_key,t.kind,t.name,
+        SELECT i.id,i.name,COALESCE(r.name,''),COALESCE(i.room_hash,''),i.x,i.y,i.type_key,t.kind,t.name,
                COALESCE(i.status,'normal'),COALESCE(t.driver='simulator',false) AND NOT COALESCE(i.attrs ? 'binding',false),
                CASE WHEN cs.source<>'timeout' AND jsonb_typeof(cs.value)='boolean' THEN cs.value::boolean END,cs.updated_at,
                COALESCE(m.note,''),m.remind_minute,m.target_on,COALESCE(m.muted,false),
@@ -92,7 +94,7 @@ func (a *agentRequest) catalog(id *uuid.UUID) ([]agentItem, error) {
 		var i agentItem
 		var simulated bool
 		var snoozed *time.Time
-		if err := rows.Scan(&i.ID, &i.Name, &i.Room, &i.RoomHash, &i.TypeKey, &i.Kind, &i.TypeName, &i.Status, &simulated,
+		if err := rows.Scan(&i.ID, &i.Name, &i.Room, &i.RoomHash, &i.X, &i.Y, &i.TypeKey, &i.Kind, &i.TypeName, &i.Status, &simulated,
 			&i.On, &i.Updated, &i.Memo.Note, &i.Memo.Minute, &i.Memo.Target, &i.Memo.Muted, &i.Done, &snoozed); err != nil {
 			return nil, err
 		}

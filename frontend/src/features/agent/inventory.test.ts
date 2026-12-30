@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { matchesInventory } from './inventory.ts'
+import { matchesInventory, observationGaps } from './inventory.ts'
 import { toggleGrant } from './AgentPermissions.tsx'
 import { minuteText, type AgentItem, type Tools } from './client.ts'
 
 const lamp: AgentItem = {
   id: 'fixture', name: '阅读灯', kind: 'device', typeKey: 'lamp', typeName: '床头灯',
-  room: '书房', roomHash: '', status: 'normal', on: null, updated: null,
+  room: '书房', roomHash: '', x: 1, y: 2, status: 'normal', on: null, updated: null,
   due: false, done: false, lamp: true, memo: { muted: false, note: '换灯泡', minute: null, target: null },
 }
 const grants: Tools = {
@@ -17,7 +17,19 @@ describe('私人记忆', () => {
     expect(matchesInventory(lamp, '请问书房阅读灯过去半小时开了几次？')).toBe(true)
     expect(matchesInventory(lamp, '查看床头灯的状态')).toBe(true)
     expect(matchesInventory(lamp, '灯泡')).toBe(true)
+    expect(matchesInventory(lamp, '请问书房阅读灯在哪里？')).toBe(true)
+    expect(matchesInventory(lamp, '查看阅读灯的坐标')).toBe(true)
     expect(matchesInventory(lamp, '关掉所有灯')).toBe(false)
+  })
+  it('区分没有采样、无前序值、无效记录和截断', () => {
+    const full = { samples: 1, invalidSamples: 0, historyLimited: false, missingBaseline: false }
+    expect(observationGaps(full)).toEqual([])
+    expect(observationGaps({ ...full, samples: 0 })[0]).toContain('无法判断')
+    expect(observationGaps({ ...full, missingBaseline: true })[0]).toContain('首条记录')
+    const limited = observationGaps({ ...full, invalidSamples: 2, historyLimited: true, missingBaseline: true })
+    expect(limited).toHaveLength(2)
+    expect(limited[0]).toContain('501')
+    expect(limited[1]).toContain('2 条')
   })
   it('撤权连带关闭相依工具，再授权必须重新勾选', () => {
     const revoked = toggleGrant(grants, 'inventory', false)

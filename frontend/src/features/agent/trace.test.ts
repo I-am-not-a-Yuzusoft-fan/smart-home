@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { tracePlan, checkDraft, components } from './trace.ts'
-import { dimensions, readRaster } from './raster.ts'
+import { tracePlan, checkDraft, components, reviewMarks } from './trace.ts'
+import { dimensions, readRaster, maskedRaster, maskBounds } from './raster.ts'
 
 // Independent centimetre grid with a 100 cm door, 160 cm window and an interior T-junction.
 function raster() {
@@ -28,6 +28,51 @@ function raster() {
 }
 
 describe('自动描图', () => {
+  it('遮盖写入不透明白像素，反向点选、边缘裁剪和逐步撤销不改变本机原图', () => {
+    const source = raster()
+    const before = source.data.slice()
+    const a = maskBounds(source, { x: 65.1, y: 55.9 }, { x: -1, y: 30.25 })!
+    const b = maskBounds(source, { x: 45, y: 35 }, { x: 1000, y: 1000 })!
+    expect(a).toEqual({ x: 0, y: 30, width: 66, height: 26 })
+    expect(b).toEqual({ x: 45, y: 35, width: 675, height: 525 })
+    expect(maskBounds(source, { x: 4, y: 4 }, { x: 4, y: 9 })).toBeUndefined()
+    const all = maskedRaster(source, [a, b])
+    const undo = maskedRaster(source, [a])
+    const at = (x: number, y: number) => (y * source.width + x) * 4
+    expect(Array.from(all.data.slice(at(360, 145), at(361, 145)))).toEqual([255, 255, 255, 255])
+    expect(undo.data[at(360, 145)]).toBe(48)
+    expect(undo.data[at(48, 40)]).toBe(255)
+    expect(maskedRaster(source, [])).toBe(source)
+    expect(source.data.every((v, i) => v === before[i])).toBe(true)
+    expect(tracePlan(maskedRaster(source, [{ x: 0, y: 0, width: 720, height: 560 }]), 1).walls).toEqual([])
+  })
+  it('定位缺失开口、单线开口及悬空端点，手工修正和移除后不留下无关提示', () => {
+    const source = raster()
+    const stripped = maskedRaster(source, [{ x: 110, y: 30, width: 160, height: 20 }])
+    const draft = tracePlan(stripped, 1)
+    const gap = reviewMarks(draft).find(m => m.cause === 'gap')
+    expect(gap).toMatchObject({ index: 0, ax: 110, ay: 40, bx: 270, by: 40 })
+    expect(draft.walls[0].openings).toHaveLength(0)
+    const single = maskedRaster(source, [{ x: 110, y: 35, width: 160, height: 15 }])
+    const weak = tracePlan(single, 1)
+    expect(reviewMarks(weak).some(m => m.cause === 'weakOpening' && m.index === 0)).toBe(true)
+    expect(JSON.stringify(weak.walls)).not.toContain('cause')
+    const removed = reviewMarks({ ...draft, walls: draft.walls.slice(1) })
+    expect(removed.some(m => m.cause === 'gap')).toBe(false)
+    expect(removed.some(m => m.cause === 'loose')).toBe(true)
+    draft.walls[0].openings.push({ kind: 'window', offset: 70, width: 160 })
+    expect(reviewMarks(draft).some(m => m.cause === 'gap')).toBe(false)
+  })
+  it('标出自动延长段并保留手工回退入口', () => {
+    const source = raster()
+    const cut = maskedRaster(source, [{ x: 560, y: 29, width: 130, height: 22 }])
+    const draft = tracePlan(cut, 1)
+    const extension = reviewMarks(draft).find(m => m.cause === 'extension')
+    expect(extension).toMatchObject({ index: 0, ax: 560, ay: 40, bx: 680, by: 40 })
+    draft.walls[0].bx = 560
+    expect(reviewMarks(draft).some(m => m.cause === 'extension')).toBe(false)
+    expect(checkDraft(draft.walls)).toContain('悬空')
+  })
   it('拒绝非位图、截断头、尺寸过大和无效比例', async () => {
     const png = new Uint8Array([137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,32,0,0,0,32,0])
     expect(dimensions(png)).toEqual([8192, 8192])

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Button } from '../../components/ui/button.tsx'
 import type { Actions } from './AgentPanel.tsx'
-import { matchesInventory } from './inventory.ts'
+import { matchesInventory, observationGaps } from './inventory.ts'
 import {
   errorText, field, itemName, minuteText, onText, timeText,
   type AgentItem, type AgentClient, type Insights, type Reading, type Memo,
@@ -31,7 +31,7 @@ export default function AgentMemory(actions: Actions) {
           {data.tools.learn && <option value="habit">建议 {data.items.filter(i => i.habit).length}</option>}
         </select>
       </div>
-      <p className="text-xs text-text-muted">试问「阅读灯过去半小时开了几次」。搜索只读，不会下发指令。</p>
+      <p className="text-xs text-text-muted">试问「沙发在哪里」或「阅读灯过去半小时开了几次」。搜索只读，不会下发指令。</p>
       <div className="max-h-[19dvh] space-y-1 overflow-y-auto md:max-h-[48dvh]">
         {!item && <p className="p-3 text-xs text-text-muted">{data.items.length ? '没有符合条件的物品。' : '本户暂无可见物品。'}</p>}
         {matches.map(i => <button type="button" key={i.id} onClick={() => select(i.id)}
@@ -63,6 +63,7 @@ function Editor({ data, client, change, busy, item }: Actions & { item: AgentIte
   const save = (next: Memo, message: string) => change(() => client.save(data.revision, item.id, next), message)
   return <fieldset disabled={busy} className="min-w-0 space-y-3">
     <h3 className="break-words font-semibold">{itemName(item)}</h3>
+    <p className="text-xs text-text-secondary">户型坐标（厘米） · X {+item.x.toFixed(2)}，Y {+item.y.toFixed(2)}。仅代表图上位置。</p>
     {item.kind === 'device' && <DeviceState client={client} item={item} zone={data.zone} now={data.now} />}
     {habit && <div className="space-y-2 rounded-lg bg-accent-soft p-3 text-xs">
       <p>你有 {habit.days} 天在 {minuteText(habit.minute)} 起的半小时内手动{habit.text}。是否每天提醒？</p>
@@ -141,8 +142,13 @@ function DeviceState({ item, zone, client, now }: { item: AgentItem; zone: strin
   return <div className="space-y-1 rounded-md bg-bg-app p-3 text-xs leading-relaxed">
     {item.status !== 'normal' && <p className="text-status-danger">设备状态异常，请先现场核对。</p>}
     {error || (!info ? '正在读取设备状态…' : <>
-      <p>近 30 分钟状态变化 · 关转开 {info.starts} 次、开转关 {info.stops} 次{info.partial ? '，记录不完整' : ''}。</p>
-      <p>其中由设备上报的新状态为开 {info.reportedStarts} 次、关 {info.reportedStops} 次。</p>
+      <p className="font-medium">住宅时间 · {timeText(info.windowStart, zone)} 至 {timeText(info.windowEnd, zone)}（{zone}）</p>
+      <p>近 30 分钟有效开关记录 {info.samples} 条{info.partial ? '，记录不完整' : ''}。仅记录变化，无法保证连续监测。</p>
+      {observationGaps(info).map(text => <p key={text} className="font-medium">{text}。</p>)}
+      {info.samples > 0 && <>
+        <p>可观察到的状态变化 · 关转开 {info.starts} 次、开转关 {info.stops} 次。</p>
+        <p>其中由设备上报的新状态为开 {info.reportedStarts} 次、关 {info.reportedStops} 次。</p>
+      </>}
       <p>本人成功指令 · 开 {info.commandsOn} 次、关 {info.commandsOff} 次{info.commandsPartial ? '，仅统计最近 501 次' : ''}。成功指令可能不改变状态。</p>
       {info.starts >= 3 && <p className="font-medium text-status-danger">开关较频繁，请核对操作记录和设备实际温度。</p>}
       {hot && <p className="font-semibold text-status-danger">设备于 {timeText(hot.at, zone)} 报告过热，请停止重复操作并核对现场。</p>}

@@ -1,5 +1,33 @@
 import { MAX_PIXELS, type Raster } from './trace.ts'
 
+export type Point = { x: number; y: number }
+export type Mask = { x: number; y: number; width: number; height: number }
+export const MAX_MASKS = 16
+
+// Round outwards and clip to the working bitmap, including the edge pixels.
+export function maskBounds({ width, height }: Raster, a: Point, b: Point): Mask | undefined {
+  const x = Math.max(0, Math.floor(Math.min(a.x, b.x)))
+  const y = Math.max(0, Math.floor(Math.min(a.y, b.y)))
+  const right = Math.min(width, Math.ceil(Math.max(a.x, b.x)))
+  const bottom = Math.min(height, Math.ceil(Math.max(a.y, b.y)))
+  if (!(right > x + 1 && bottom > y + 1)) return
+  return { x, y, width: right - x, height: bottom - y }
+}
+
+// The immutable source remains local for undo. Neither the worker nor the
+// visible canvas receives it while masks exist, including overlapping masks.
+export function maskedRaster(source: Raster, masks: Mask[]): Raster {
+  if (!masks.length) return source
+  const data = source.data.slice()
+  for (const m of masks) {
+    for (let y = m.y; y < m.y + m.height; y++) {
+      const offset = (y * source.width + m.x) * 4
+      data.fill(255, offset, offset + m.width * 4)
+    }
+  }
+  return { width: source.width, height: source.height, data }
+}
+
 // Inspect the encoded dimensions before creating any bitmap. Do not rely on
 // the extension, MIME supplied by the operating system or image metadata.
 export function dimensions(bytes: Uint8Array): [number, number] {

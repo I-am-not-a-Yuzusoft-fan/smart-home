@@ -29,7 +29,7 @@ func TestAgentBrowser(t *testing.T) {
 	}
 	plan, memory := agentSetup(t, "latest"), agentSetup(t, "latest")
 	memory.lamp(t)
-	memory.fixture(t, "INSERT INTO item(type_key,name,household_id) VALUES ('sofa','窗边沙发',$1)", memory.home)
+	memory.fixture(t, "INSERT INTO item(type_key,name,household_id,x,y) VALUES ('sofa','窗边沙发',$1,345.5,280)", memory.home)
 	var fixtures []map[string]string
 	for _, a := range []agentClient{plan, memory} {
 		server := httptest.NewServer(a.srv)

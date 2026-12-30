@@ -6,7 +6,11 @@ export type DraftWall = {
   openings: DraftOpening[]
 }
 export type Raster = { width: number; height: number; data: Uint8ClampedArray }
-export type Trace = { walls: DraftWall[]; uncertain: number }
+export type Hint = Pick<DraftWall, 'ax' | 'ay' | 'bx' | 'by'> & {
+  cause: 'gap' | 'extension' | 'weakOpening'
+}
+// Keep the evidence separate. Only plain walls are eligible for submission.
+export type Trace = { walls: DraftWall[]; hints: Hint[] }
 
 type Run = { start: number; end: number } // half-open, image pixels
 type Band = { center: number; thickness: number; spans: Run[] }
@@ -67,7 +71,7 @@ export function tracePlan({ width, height, data }: Raster, scale: number, cutoff
 
   const hs = bands(true), vs = bands(false)
   const walls: DraftWall[] = []
-  let uncertain = 0
+  const hints: Hint[] = []
 
   function extract(line: Band, cross: Band[], horizontal: boolean) {
     const { center, thickness, spans } = line
@@ -84,20 +88,30 @@ export function tracePlan({ width, height, data }: Raster, scale: number, cutoff
       const x = horizontal ? u : v, y = horizontal ? v : u
       return x < 0 || x >= width || y < 0 || y >= height ? 255 : gray[y * width + x]
     }
-    function opening(a: number, b: number): DraftOpening['kind'] | undefined {
+    function opening(a: number, b: number): { kind: DraftOpening['kind']; weak: boolean } | undefined {
       const n = b - a
+      let strokes = 0
       for (let v = -Math.ceil(thickness / 2); v <= thickness / 2; v++) {
         let marked = 0
         for (let u = a; u < b; u++) if (value(u, center + v) < 184) marked++
-        if (marked > n * 0.7) return 'window'
+        if (marked > n * 0.7) strokes++
+        if (strokes >= 2) return { kind: 'window', weak: false }
       }
+      if (strokes) return { kind: 'window', weak: true }
       for (const edge of [a, b]) for (const sign of [-1, 1]) {
         for (let u = edge - 2; u <= edge + 2; u++) {
           let marked = 0
           for (let v = Math.ceil(n * 0.12); v < n * 0.85; v++) if (value(u, center + sign * v) < 184) marked++
-          if (marked > n * 0.53) return 'door'
+          if (marked > n * 0.53) strokes++
+          if (strokes >= 2) return { kind: 'door', weak: false }
         }
       }
+      if (strokes) return { kind: 'door', weak: true }
+    }
+
+    function segment(lo: number, hi: number) {
+      const c = cm(center)
+      return { ax: horizontal ? lo : c, ay: horizontal ? c : lo, bx: horizontal ? hi : c, by: horizontal ? c : hi }
     }
 
     let start = 0
@@ -112,18 +126,19 @@ export function tracePlan({ width, height, data }: Raster, scale: number, cutoff
       if (b && gap <= 420 && (nearest(a.end) === undefined || nearest(b.start) === undefined ||
           nearest(a.end) === nearest(b.start))) {
         if (gap >= 30) {
-          const kind = opening(a.end, b.start)
-          if (kind) holes.push({ kind, offset: cm(a.end) - cm(spans[start].start), width: cm(b.start) - cm(a.end) })
-          else uncertain++
+          const match = opening(a.end, b.start)
+          if (match) holes.push({ kind: match.kind, offset: cm(a.end) - cm(spans[start].start), width: cm(b.start) - cm(a.end) })
+          if (!match || match.weak) {
+            hints.push({ ...segment(cm(a.end), cm(b.start)), cause: match ? 'weakOpening' : 'gap' })
+            if (hints.length > 500) throw new Error('间断过多，请遮盖干扰区域或先裁剪图纸。')
+          }
         }
         continue
       }
       const lo = cm(spans[start].start), hi = cm(nearest(a.end) ?? a.end)
-      const c = cm(center)
       if (hi - lo >= 48) {
         walls.push({
-          ax: horizontal ? lo : c, ay: horizontal ? c : lo,
-          bx: horizontal ? hi : c, by: horizontal ? c : hi,
+          ...segment(lo, hi),
           thickness: cm(thickness), openings: [...holes],
         })
         if (walls.length > MAX_WALLS) throw new Error('候选墙体超过 100 面，请裁剪为单层。')
@@ -147,12 +162,42 @@ export function tracePlan({ width, height, data }: Raster, scale: number, cutoff
       .map(o => horizontal ? o.ax - w.bx : o.ay - w.by)
       .filter(d => d > 0 && d <= 150)
     if (ends.length === 1) {
+      const ax = w.bx, ay = w.by
       if (horizontal) w.bx += ends[0]
       else w.by += ends[0]
-      uncertain++
+      hints.push({ ax, ay, bx: w.bx, by: w.by, cause: 'extension' })
     }
   }
-  return { walls, uncertain }
+  return { walls, hints }
+}
+
+export type ReviewMark = Pick<Hint, 'ax' | 'ay' | 'bx' | 'by'> & {
+  cause: Hint['cause'] | 'loose'
+  index: number
+}
+
+// Re-associate source-image evidence by position on each edit, independent
+// of wall ordering. Removed floors, gaps filled by the user and adjusted
+// openings should not leave a stale pointer on a different wall.
+export function reviewMarks({ walls, hints }: Trace): ReviewMark[] {
+  const marks: ReviewMark[] = []
+  for (const hint of hints) {
+    const index = walls.findIndex(w => w.ax <= hint.ax && w.ay <= hint.ay && w.bx >= hint.bx && w.by >= hint.by)
+    if (index === -1) continue
+    const w = walls[index]
+    const lo = hint.ax - w.ax + hint.ay - w.ay, hi = hint.bx - w.ax + hint.by - w.ay
+    if (hint.cause === 'weakOpening' && !w.openings.some(o => o.offset === lo && o.offset + o.width === hi)) continue
+    if (hint.cause === 'gap' && w.openings.some(o => o.offset <= lo && o.offset + o.width >= hi)) continue
+    marks.push({ ...hint, index })
+  }
+  walls.forEach((w, index) => {
+    for (const [x, y] of [[w.ax, w.ay], [w.bx, w.by]]) {
+      if (!walls.some((o, j) => j !== index && o.ax <= x && x <= o.bx && o.ay <= y && y <= o.by)) {
+        marks.push({ ax: x, ay: y, bx: x, by: y, cause: 'loose', index })
+      }
+    }
+  })
+  return marks
 }
 
 export function components(walls: DraftWall[]) {

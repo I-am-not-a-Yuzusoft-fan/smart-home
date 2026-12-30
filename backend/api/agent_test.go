@@ -48,16 +48,22 @@ func TestAgentPreviewPlanWholeUndo(t *testing.T) {
 	const preview = "/api/agent/plan/preview"
 	a.call(t, "POST", preview, body, 403)
 	a.call(t, "PUT", "/api/agent/tools", `{"enabled":true,"trace":true}`, 200)
+	a.call(t, "POST", preview, strings.Replace(body, `"walls":`, `"masks":[],"walls":`, 1), 400)
+	a.call(t, "POST", preview, strings.Replace(body, `"walls":`, `"data":"pretend bitmap","walls":`, 1), 400)
 	a.call(t, "POST", preview, strings.Replace(body, `"width":130`, `"width":900`, 1), 400)
 	a.call(t, "POST", preview, strings.Replace(body, `"version":1`, `"version":5`, 1), 409)
 	a.call(t, "POST", preview, strings.Replace(body, `"bx":210,"by":610`, `"bx":210,"by":604`, 1), 400)
 	s := a.call(t, "POST", preview, body, 200)
 	var ticket struct {
-		Token string `json:"token"`
-		Rooms int    `json:"rooms"`
+		Token    string `json:"token"`
+		Rooms    int    `json:"rooms"`
+		Segments int    `json:"segments"`
+		Doors    int    `json:"doors"`
+		Windows  int    `json:"windows"`
 	}
-	if err := json.Unmarshal([]byte(s), &ticket); err != nil || ticket.Token == "" || ticket.Rooms != 4 {
-		t.Fatalf("预览应识别四个区域: %s", s)
+	if err := json.Unmarshal([]byte(s), &ticket); err != nil || ticket.Token == "" || ticket.Rooms != 4 ||
+		ticket.Segments != 7 || ticket.Doors != 1 || ticket.Windows != 1 {
+		t.Fatalf("预览应展示四个区域、交叉切分后七段墙及一门一窗: %s", s)
 	}
 	if s := a.call(t, "GET", "/api/plan", "", 200); !strings.Contains(s, `"walls":[]`) {
 		t.Fatalf("预览写入了户型: %s", s)
@@ -82,12 +88,22 @@ func TestAgentObservedTransitions(t *testing.T) {
 	path := "/api/agent/insights/" + id.String()
 	a.call(t, "GET", path, "", 403)
 	a.call(t, "PUT", "/api/agent/tools", `{"enabled":true,"inventory":true}`, 200)
+	var empty struct {
+		WindowStart time.Time `json:"windowStart"`
+		WindowEnd   time.Time `json:"windowEnd"`
+		Samples     int       `json:"samples"`
+		Partial     bool      `json:"partial"`
+	}
+	if err := json.Unmarshal([]byte(a.call(t, "GET", path, "", 200)), &empty); err != nil ||
+		empty.WindowEnd.Sub(empty.WindowStart) != 30*time.Minute || empty.Samples != 0 || !empty.Partial {
+		t.Fatalf("无记录不能推断半小时内设备未开关: %+v", empty)
+	}
 	a.fixture(t, `INSERT INTO state_history(item_id,capability_key,value,source,recorded_at)
         SELECT $1,'on',to_jsonb(n IN (1,2,4)),'device',now()-interval '1 minute'*(8-n)
         FROM generate_series(1,4) n`, id)
 	t.Cleanup(func() { a.fixture(t, "DELETE FROM state_history WHERE item_id=$1", id) })
 	s := a.call(t, "GET", path, "", 200)
-	if !strings.Contains(s, `"starts":1`) || !strings.Contains(s, `"partial":true`) {
+	if !strings.Contains(s, `"starts":1`) || !strings.Contains(s, `"partial":true`) || !strings.Contains(s, `"missingBaseline":true`) {
 		t.Fatalf("无前序值，首次 true 未必是开机: %s", s)
 	}
 	a.fixture(t, `INSERT INTO state_history(item_id,capability_key,value,source,recorded_at) VALUES($1,'on','false','device',now()-interval '40 minutes')`, id)
@@ -105,6 +121,38 @@ func TestAgentObservedTransitions(t *testing.T) {
 		t.Fatalf("重复 true 不应多计：%s", s)
 	}
 	a.call(t, "GET", "/api/agent/insights/00000000-0000-4000-8000-000000000301", "", 404)
+}
+
+func TestAgentTruncatedHistoryAndMissingSamples(t *testing.T) {
+	a := agentSetup(t, "latest")
+	id := a.lamp(t)
+	path := "/api/agent/insights/" + id.String()
+	a.call(t, "PUT", "/api/agent/tools", `{"enabled":true,"inventory":true}`, 200)
+	a.fixture(t, `INSERT INTO state_history(item_id,capability_key,value,source,recorded_at) VALUES
+        ($1,'on','false','device',now()-interval '31 minutes'),
+        ($1,'on','false','timeout',now()-interval '28 minutes'),
+        ($1,'on','true','device',now()-interval '25 minutes')`, id)
+	if s := a.call(t, "GET", path, "", 200); !strings.Contains(s, `"starts":0`) || !strings.Contains(s, `"invalidSamples":1`) {
+		t.Fatalf("超时记录两侧不能推测设备已启动: %s", s)
+	}
+	a.fixture(t, `DELETE FROM state_history WHERE item_id=$1 AND recorded_at>now()-interval '30 minutes'`, id)
+	a.fixture(t, `INSERT INTO state_history(item_id,capability_key,value,source,recorded_at)
+        SELECT $1,'on','true','device',now()-interval '1 second'*n FROM generate_series(1,501) n`, id)
+	a.fixture(t, `INSERT INTO command_log (request_id,household_id,item_id,capability_key,target,status,source,created_by,created_at)
+        SELECT gen_random_uuid(),$1,$2,'on','true','ok','manual',$3,now()-interval '1 second'*n
+        FROM generate_series(1,501) n`, a.home, id, a.user)
+	if s := a.call(t, "GET", path, "", 200); !strings.Contains(s, `"starts":1`) || !strings.Contains(s, `"samples":501`) ||
+		!strings.Contains(s, `"partial":false`) || !strings.Contains(s, `"commandsPartial":false`) {
+		t.Fatalf("恰好 501 条应保留前序值且不标截断: %s", s)
+	}
+	a.fixture(t, `INSERT INTO state_history(item_id,capability_key,value,source,recorded_at)
+        VALUES ($1,'on','true','device',now()-interval '9 minutes')`, id)
+	a.fixture(t, `INSERT INTO command_log (request_id,household_id,item_id,capability_key,target,status,source,created_by,created_at)
+        VALUES (gen_random_uuid(),$1,$2,'on','false','ok','manual',$3,now()-interval '9 minutes')`, a.home, id, a.user)
+	if s := a.call(t, "GET", path, "", 200); !strings.Contains(s, `"starts":0`) || !strings.Contains(s, `"historyLimited":true`) ||
+		!strings.Contains(s, `"commandsPartial":true`) || !strings.Contains(s, `"commandsOn":501`) || !strings.Contains(s, `"commandsOff":0`) {
+		t.Fatalf("超过上限应提示截断且不跨越缺口计数: %s", s)
+	}
 }
 
 func TestAgentReminderAndSingleUseApproval(t *testing.T) {
@@ -240,6 +288,9 @@ func agentSetup(t *testing.T, channel string) agentClient {
 		t.Fatal(err)
 	}
 	cfg.MaxConns = 10
+	if os.Getenv("AGENT_LOAD_DIAGNOSTICS") == "1" {
+		cfg.ConnConfig.Tracer = agentLoadTracer{}
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -317,7 +368,11 @@ func (a *agentClient) login(t *testing.T, role string) {
 }
 
 func (a agentClient) request(method, path, body string) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	return a.requestContext(context.Background(), method, path, body)
+}
+
+func (a agentClient) requestContext(ctx context.Context, method, path, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequestWithContext(ctx, method, path, strings.NewReader(body))
 	a.authorize(req)
 	w := httptest.NewRecorder()
 	a.srv.ServeHTTP(w, req)
@@ -355,15 +410,16 @@ func TestAgentExplicitAccess(t *testing.T) {
 	off.call(t, "GET", "/api/agent", "", 404)
 	a := agentSetup(t, "latest")
 	item := uuid.New()
-	if _, err := a.pool.Exec(context.Background(), "INSERT INTO item (id,type_key,name,household_id) VALUES($1,'sofa','窗边沙发',$2)", item, a.home); err != nil {
+	if _, err := a.pool.Exec(context.Background(), "INSERT INTO item (id,type_key,name,household_id,x,y) VALUES($1,'sofa','窗边沙发',$2,123.25,456)", item, a.home); err != nil {
 		t.Fatal(err)
 	}
-	if s := a.call(t, "GET", "/api/agent", "", 200); strings.Contains(s, "窗边沙发") {
+	if s := a.call(t, "GET", "/api/agent", "", 200); strings.Contains(s, "窗边沙发") || strings.Contains(s, `"x":`) {
 		t.Fatal("默认不读取清单")
 	}
 	old := a
 	grants := `{"enabled":true,"inventory":true,"memory":true}`
-	if s := a.call(t, "PUT", "/api/agent/tools", grants, 200); !strings.Contains(s, "窗边沙发") {
+	if s := a.call(t, "PUT", "/api/agent/tools", grants, 200); !strings.Contains(s, "窗边沙发") ||
+		!strings.Contains(s, `"x":123.25`) || !strings.Contains(s, `"y":456`) {
 		t.Fatalf("缺少普通家具：%s", s)
 	}
 	old.call(t, "PUT", "/api/agent/tools", grants, 409)

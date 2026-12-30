@@ -13,6 +13,12 @@ type agentReading struct {
 }
 
 type agentInsights struct {
+	WindowStart     time.Time      `json:"windowStart"`
+	WindowEnd       time.Time      `json:"windowEnd"`
+	Samples         int            `json:"samples"`
+	MissingBaseline bool           `json:"missingBaseline"`
+	InvalidSamples  int            `json:"invalidSamples"`
+	HistoryLimited  bool           `json:"historyLimited"`
 	Readings        []agentReading `json:"readings"`
 	Recent          []agentReading `json:"recent"`
 	Starts          int            `json:"starts"`
@@ -60,16 +66,18 @@ func (a *agentRequest) insights() (any, error) {
 		return nil, err
 	}
 	from := a.now.Add(-30 * time.Minute)
+	result.WindowStart, result.WindowEnd = from, a.now
 	// Count only the viewer's successful on/off requests. A successful
 	// command can be a no-op. It does not prove a physical transition.
 	err = a.tx.QueryRow(a.ctx, `WITH recent AS (
-	    SELECT target FROM command_log
+	    SELECT target,created_at,id FROM command_log
 	    WHERE household_id=$1 AND item_id=$2 AND created_by=$3 AND status='ok'
 	      AND capability_key='on' AND target IN ('true'::jsonb,'false'::jsonb)
 	      AND created_at BETWEEN $4 AND $5
-	    ORDER BY created_at DESC,id DESC LIMIT 501)
+	    ORDER BY created_at DESC,id DESC LIMIT 502)
 	    SELECT count(*) FILTER (WHERE target='true'::jsonb),
-	           count(*) FILTER (WHERE target='false'::jsonb),count(*)=501 FROM recent`,
+	           count(*) FILTER (WHERE target='false'::jsonb),(SELECT count(*)>501 FROM recent)
+	    FROM (SELECT target FROM recent ORDER BY created_at DESC,id DESC LIMIT 501) counted`,
 		a.home, item.ID, a.user, from, a.now).
 		Scan(&result.CommandsOn, &result.CommandsOff, &result.CommandsPartial)
 	if err != nil {
@@ -82,7 +90,7 @@ func (a *agentRequest) insights() (any, error) {
         UNION ALL
         (SELECT id,value,source,recorded_at FROM state_history
           WHERE item_id=$2 AND capability_key='on' AND recorded_at BETWEEN $3 AND $4
-          ORDER BY recorded_at DESC,id DESC LIMIT 501))
+          ORDER BY recorded_at DESC,id DESC LIMIT 502))
         SELECT CASE WHEN jsonb_typeof(value)='boolean' THEN value::boolean END,source,recorded_at
         FROM samples WHERE EXISTS(SELECT 1 FROM item WHERE id=$2 AND household_id=$1)
         ORDER BY recorded_at DESC,id DESC`, a.home, item.ID, from, a.now)
@@ -92,22 +100,30 @@ func (a *agentRequest) insights() (any, error) {
 	defer series.Close()
 	var newer *bool
 	var reported bool
-	boundary := false
-	for count := 0; series.Next(); count++ {
-		if count >= 501 {
-			result.Partial = true
-			break
-		}
+	result.MissingBaseline = true
+	for series.Next() {
 		var value *bool
 		var source string
 		var at time.Time
 		if err := series.Scan(&value, &source, &at); err != nil {
 			return nil, err
 		}
-		boundary = at.Before(from)
+		boundary := at.Before(from)
+		if !boundary && result.Samples+result.InvalidSamples >= 501 {
+			// The extra row detects truncation. Never pair the 501st value
+			// with an older baseline across a gap in the returned samples.
+			result.HistoryLimited = true
+			break
+		}
 		if value == nil || source == "timeout" {
 			value = nil
-			result.Partial = true
+			if !boundary {
+				result.InvalidSamples++
+			}
+		} else if boundary {
+			result.MissingBaseline = false
+		} else {
+			result.Samples++
 		}
 		if newer != nil && *newer && value != nil && !*value {
 			result.Starts++
@@ -128,6 +144,6 @@ func (a *agentRequest) insights() (any, error) {
 		newer = value
 		reported = source == "device"
 	}
-	result.Partial = result.Partial || !boundary
+	result.Partial = result.HistoryLimited || result.MissingBaseline || result.InvalidSamples > 0 || result.Samples == 0
 	return result, series.Err()
 }

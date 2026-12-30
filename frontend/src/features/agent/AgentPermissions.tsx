@@ -4,7 +4,7 @@ import type { Actions } from './AgentPanel.tsx'
 import { timeText, type Tools } from './client.ts'
 
 const grants = [
-  ['inventory', '读取物品与状态', '查看授权范围内的设备、家具、近期状态及本人近半小时开关指令计数。', 'enabled'],
+  ['inventory', '读取物品与状态', '查看获准设备和家具的房间与户型坐标、近期状态及本人近半小时开关指令计数。', 'enabled'],
   ['memory', '私人记忆', '在本组服务器为每件物品保存我的备注。其他家庭成员不可见。', 'inventory'],
   ['learn', '从我的操作学习', '授权后，仅分析近 30 天本人成功的手动操作。至少 3 天相似才建议。', 'inventory'],
   ['reminders', '每日提醒', '按住宅时区提醒。在前台页面内显示，到期后最多保留 1 小时。', 'memory'],
