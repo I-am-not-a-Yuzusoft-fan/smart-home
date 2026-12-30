@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -21,6 +22,38 @@ import (
 // or hiding the controls in the client never grants access to these routes.
 func agentEnabled() bool {
 	return os.Getenv("RELEASE_CHANNEL") == "latest" && os.Getenv("AGENT_ENABLED") == "true"
+}
+
+func agentReadPath(path string) bool {
+	if path == "/api/agent" || path == "/api/agent/tick" {
+		return true
+	}
+	id, ok := strings.CutPrefix(path, "/api/agent/insights/")
+	return ok && id != "" && !strings.Contains(id, "/")
+}
+
+// Admit polling reads before even the deployment check acquires a connection.
+// The next handler checks the current deployment and session after the wait.
+// Writes, including revocations and preview cancellation, never use these slots.
+func (s *Server) limitAgentReads(next http.Handler) http.Handler {
+	var reads requestSlots
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || !agentReadPath(r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		wait, cancel := context.WithTimeout(r.Context(), 1500*time.Millisecond)
+		release, err := reads.acquire(wait)
+		cancel()
+		if err != nil {
+			w.Header().Set("X-App-Build", s.buildID())
+			w.Header().Set("Retry-After", "1")
+			writeError(w, 503, gen.INTERNAL, "Agent 读取繁忙，请稍后刷新。")
+			return
+		}
+		defer release()
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) registerAgent(r chi.Router) {

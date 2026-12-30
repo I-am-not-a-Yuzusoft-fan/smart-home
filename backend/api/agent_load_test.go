@@ -195,6 +195,7 @@ func TestAgentMicroLoad(t *testing.T) {
 				}()
 			}
 		}
+		before := pool.Stat()
 		began := time.Now()
 		close(start)
 		var values [3][]metric
@@ -207,7 +208,8 @@ func TestAgentMicroLoad(t *testing.T) {
 			values[sample.kind] = append(values[sample.kind], sample)
 		}
 		elapsed := time.Since(began)
-		t.Logf("%s %d requests, %d invalid, %.2f req/s in %s; pool limit %d", stage.name, total, invalid, float64(total)/elapsed.Seconds(), elapsed, people[0].actor.pool.Config().MaxConns)
+		after := pool.Stat()
+		t.Logf("%s %d requests, %d invalid, %.2f req/s in %s; pool limit %d new=%d end=%d", stage.name, total, invalid, float64(total)/elapsed.Seconds(), elapsed, after.MaxConns(), after.NewConnsCount()-before.NewConnsCount(), after.TotalConns())
 		for k, name := range []string{"tick", "dashboard", "insights"} {
 			xs := values[k]
 			slices.SortFunc(xs, func(a, b metric) int { return cmp.Compare(a.elapsed, b.elapsed) })
