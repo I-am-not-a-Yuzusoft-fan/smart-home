@@ -1,0 +1,202 @@
+{
+  "version": 1,
+  "exportedAt": "2026-12-30T14:25:50Z",
+  "items": [
+    {
+      "name": "书房书桌",
+      "typeKey": "desk",
+      "x": 530,
+      "y": 495,
+      "rotation": 180
+    },
+    {
+      "name": "书房台灯",
+      "typeKey": "desk_lamp",
+      "x": 575,
+      "y": 488,
+      "rotation": 0
+    },
+    {
+      "name": "书房灯带",
+      "typeKey": "light_strip",
+      "x": 580,
+      "y": 540,
+      "rotation": 180
+    },
+    {
+      "name": "空气净化器",
+      "typeKey": "purifier",
+      "x": 430,
+      "y": 340,
+      "rotation": 0
+    },
+    {
+      "name": "主卧主灯",
+      "typeKey": "ceiling_light",
+      "roomName": "主卧",
+      "x": 580,
+      "y": 150,
+      "rotation": 0
+    },
+    {
+      "name": "主卧双人床",
+      "typeKey": "bed",
+      "roomName": "主卧",
+      "x": 555,
+      "y": 100,
+      "rotation": 0
+    },
+    {
+      "name": "主卧床头灯",
+      "typeKey": "lamp",
+      "roomName": "主卧",
+      "x": 432,
+      "y": 42,
+      "rotation": 0
+    },
+    {
+      "name": "主卧空调",
+      "typeKey": "ac",
+      "roomName": "主卧",
+      "x": 735,
+      "y": 180,
+      "rotation": 90
+    },
+    {
+      "name": "主卧窗帘",
+      "typeKey": "curtain",
+      "roomName": "主卧",
+      "x": 580,
+      "y": 0,
+      "rotation": 0
+    },
+    {
+      "name": "主卧衣柜",
+      "typeKey": "wardrobe",
+      "roomName": "主卧",
+      "x": 565,
+      "y": 263,
+      "rotation": 180
+    },
+    {
+      "name": "卫生间加湿器",
+      "typeKey": "humidifier",
+      "roomName": "卫生间",
+      "x": 900,
+      "y": 220,
+      "rotation": 0
+    },
+    {
+      "name": "厨房智能插座",
+      "typeKey": "smart_plug",
+      "roomName": "厨房",
+      "x": 930,
+      "y": 460,
+      "rotation": 0
+    },
+    {
+      "name": "三人沙发",
+      "typeKey": "sofa",
+      "roomName": "客厅",
+      "x": 115,
+      "y": 55,
+      "rotation": 0
+    },
+    {
+      "name": "入户门锁",
+      "typeKey": "smart_lock",
+      "roomName": "客厅",
+      "x": 325,
+      "y": 0,
+      "rotation": 0
+    },
+    {
+      "name": "客厅主灯",
+      "typeKey": "ceiling_light",
+      "roomName": "客厅",
+      "x": 200,
+      "y": 150,
+      "rotation": 0
+    },
+    {
+      "name": "客厅人体",
+      "typeKey": "sensor_pir",
+      "roomName": "客厅",
+      "x": 240,
+      "y": 40,
+      "rotation": 0
+    },
+    {
+      "name": "客厅光照",
+      "typeKey": "sensor_lux",
+      "roomName": "客厅",
+      "x": 380,
+      "y": 70,
+      "rotation": 0
+    },
+    {
+      "name": "客厅温湿度",
+      "typeKey": "sensor_th",
+      "roomName": "客厅",
+      "x": 380,
+      "y": 120,
+      "rotation": 0
+    },
+    {
+      "name": "客厅电视",
+      "typeKey": "smart_tv",
+      "roomName": "客厅",
+      "x": 115,
+      "y": 278,
+      "rotation": 180
+    },
+    {
+      "name": "客厅空调",
+      "typeKey": "ac",
+      "roomName": "客厅",
+      "x": 220,
+      "y": 22,
+      "rotation": 0
+    },
+    {
+      "name": "客厅窗帘",
+      "typeKey": "curtain",
+      "roomName": "客厅",
+      "x": 290,
+      "y": 300,
+      "rotation": 180
+    },
+    {
+      "name": "客厅落地扇",
+      "typeKey": "fan",
+      "roomName": "客厅",
+      "x": 35,
+      "y": 220,
+      "rotation": 0
+    },
+    {
+      "name": "米家智能台灯",
+      "typeKey": "mijia_desk_lamp",
+      "roomName": "客厅",
+      "x": 128,
+      "y": 200,
+      "rotation": 0
+    },
+    {
+      "name": "茶几",
+      "typeKey": "table",
+      "roomName": "客厅",
+      "x": 115,
+      "y": 145,
+      "rotation": 0
+    },
+    {
+      "name": "阳台推窗器",
+      "typeKey": "smart_window",
+      "roomName": "阳台",
+      "x": 200,
+      "y": 450,
+      "rotation": 180
+    }
+  ]
+}
