@@ -35,6 +35,16 @@ readonly GREEN_SERVER_SHA256="087ded8922848adae5201205c134d4d718610c95ab37036ff6
 
 readonly SWITCH_SQL="$OPS_DIR/scripts/switch_channel.sql"
 
+# 全局临时文件路径，确保 EXIT/INT/TERM/HUP 退出时一定清除，不受函数 local 作用域影响。
+TMP_ENV=""
+cleanup() {
+  if [[ -n "${TMP_ENV:-}" && -e "$TMP_ENV" ]]; then
+    rm -f -- "$TMP_ENV"
+  fi
+  TMP_ENV=""
+}
+trap cleanup EXIT INT TERM HUP
+
 die() { echo "ERROR: $*" >&2; exit 1; }
 
 load_env() {
@@ -114,6 +124,20 @@ check_drain() {
   fi
 }
 
+verify_readyz() {
+  local phase="$1" expected_active="$2" expected_channel="$3" expected_rev="$4"
+  local readyz_json r_ready r_active r_ch r_build
+  readyz_json=$(curl -sS --max-time 15 "$SERVICE_URL/api/readyz")
+  echo "${phase} /api/readyz: $readyz_json"
+  r_ready=$(printf '%s' "$readyz_json" | jq -r 'if .ready == null then "" else (.ready | tostring) end')
+  r_active=$(printf '%s' "$readyz_json" | jq -r 'if .active == null then "" else (.active | tostring) end')
+  r_ch=$(printf '%s' "$readyz_json" | jq -r '.channel // ""')
+  r_build=$(printf '%s' "$readyz_json" | jq -r '.buildId // ""')
+  if [[ "$r_ready" != "true" || "$r_active" != "$expected_active" || "$r_ch" != "$expected_channel" || "$r_build" != "$expected_rev" ]]; then
+    die "${phase}校验失败：期望 ready=true active=$expected_active channel=$expected_channel buildId=$expected_rev，实际 ready=$r_ready active=$r_active channel=$r_ch buildId=$r_build"
+  fi
+}
+
 do_switch() {
   local target="$1"
   local pkg_dir expected_sha256 agent_flag
@@ -141,14 +165,18 @@ do_switch() {
   actual_sha256=$(sha256sum "$pkg_dir/server" | awk '{print $1}')
   [[ "$actual_sha256" == "$expected_sha256" ]] || die "发布包 SHA-256 校验失败：期望 $expected_sha256，实际 $actual_sha256"
 
-  local cur_ch readyz_json live_ch live_active
+  local cur_ch readyz_json live_ch live_active live_ready live_build live_rev
   cur_ch=$(db_query_scalar "SELECT active_channel FROM public.deployment_guard WHERE singleton;")
+  live_rev=$(gcloud run services describe "$SERVICE" --project="$PROJECT" --region="$REGION" \
+    --format='value(status.latestReadyRevisionName)' --quiet)
   readyz_json=$(curl -sS --max-time 10 "$SERVICE_URL/api/readyz" || echo '{}')
+  live_ready=$(printf '%s' "$readyz_json" | jq -r 'if .ready == null then "" else (.ready | tostring) end')
   live_ch=$(printf '%s' "$readyz_json" | jq -r '.channel // ""')
-  live_active=$(printf '%s' "$readyz_json" | jq -r '.active // false')
+  live_active=$(printf '%s' "$readyz_json" | jq -r 'if .active == null then "" else (.active | tostring) end')
+  live_build=$(printf '%s' "$readyz_json" | jq -r '.buildId // ""')
 
-  if [[ "$cur_ch" == "$target" && "$live_ch" == "$target" && "$live_active" == "true" ]]; then
-    echo "目标渠道 [$target] 已处于活动状态且主域名核对一致，无需重复切换。"
+  if [[ "$cur_ch" == "$target" && "$live_ready" == "true" && "$live_ch" == "$target" && "$live_active" == "true" && -n "$live_rev" && "$live_build" == "$live_rev" ]]; then
+    echo "目标渠道 [$target]（修订 $live_rev）已处于活动状态且主域名核对一致，无需重复切换。"
     exit 0
   fi
 
@@ -171,10 +199,9 @@ do_switch() {
 
   # 3. 以干净发布包重新发布到 Starter Tier Cloud Run（不使用被组织策略拒绝的 update-traffic）
   echo "-> 步骤 3/4：重新发布目标干净包 [$target]..."
-  local tmp_env
-  tmp_env=$(mktemp "$OPS_DIR/env/.switch-env.XXXXXX.yaml")
-  trap 'rm -f "${tmp_env:-}"' EXIT
-  cat > "$tmp_env" <<EOF
+  mkdir -p "$OPS_DIR/env"
+  TMP_ENV=$(mktemp "$OPS_DIR/env/.switch-env.XXXXXX.yaml")
+  cat > "$TMP_ENV" <<EOF
 DATABASE_URL: "$APP_DATABASE_URL"
 SESSION_SECRET: "$SESSION_SECRET"
 HOUSEHOLD_REGISTRATION_CODE: "$HOUSEHOLD_REGISTRATION_CODE"
@@ -193,7 +220,7 @@ SQL_DIR: "sql"
 DB_MAX_CONNS: "10"
 COMMAND_TIMEOUT: "10s"
 EOF
-  chmod 0600 "$tmp_env"
+  chmod 0600 "$TMP_ENV"
 
   CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud alpha run deploy "$SERVICE" \
     --project="$PROJECT" \
@@ -210,37 +237,46 @@ EOF
     --timeout=900s \
     --max=1 \
     --no-cpu-boost \
-    --env-vars-file="$tmp_env" \
+    --env-vars-file="$TMP_ENV" \
     --labels="managed-by=antigravity,channel=$target" \
     --quiet
 
-  local new_rev
+  # 部署命令返回后立即删除临时环境变量文件，不等到进程退出。
+  cleanup
+
+  local new_rev traffic_rev traffic_pct
   new_rev=$(gcloud run services describe "$SERVICE" --project="$PROJECT" --region="$REGION" \
     --format='value(status.latestReadyRevisionName)' --quiet)
+  [[ -n "$new_rev" ]] || die "未能获取新发布修订名，已保持 paused 状态"
+  traffic_rev=$(gcloud run services describe "$SERVICE" --project="$PROJECT" --region="$REGION" \
+    --format='value(status.traffic[0].revisionName)' --quiet)
+  traffic_pct=$(gcloud run services describe "$SERVICE" --project="$PROJECT" --region="$REGION" \
+    --format='value(status.traffic[0].percent)' --quiet)
+  if [[ "$traffic_rev" != "$new_rev" || "$traffic_pct" != "100" ]]; then
+    die "实际流量未 100% 指向新修订（期望 $new_rev 100%，实际 $traffic_rev ${traffic_pct}%），已保持 paused 状态"
+  fi
 
   # 校验主域名 buildId / channel / ready=true / active=false
   sleep 3
-  readyz_json=$(curl -sS --max-time 15 "$SERVICE_URL/api/readyz")
-  echo "预检 /api/readyz: $readyz_json"
-  local r_ready r_active r_ch r_build
-  r_ready=$(printf '%s' "$readyz_json" | jq -r '.ready')
-  r_active=$(printf '%s' "$readyz_json" | jq -r '.active')
-  r_ch=$(printf '%s' "$readyz_json" | jq -r '.channel')
-  r_build=$(printf '%s' "$readyz_json" | jq -r '.buildId')
-  if [[ "$r_ready" != "true" || "$r_active" != "false" || "$r_ch" != "$target" || "$r_build" != "$new_rev" ]]; then
-    die "新修订 [$new_rev] 预检未通过（ready=$r_ready active=$r_active channel=$r_ch buildId=$r_build），已保持 paused 状态，请排查或执行 bash switch-home.sh stable 恢复"
-  fi
+  verify_readyz "预检" "false" "$target" "$new_rev"
 
-  # 4. 激活目标渠道并复验
+  # 4. 激活目标渠道并严格复核主域名修订、渠道、就绪态、激活态及数据库状态
   echo "-> 步骤 4/4：激活目标渠道 paused -> $target..."
   switch_channel_sql "paused" "$target"
   sleep 2
-  readyz_json=$(curl -sS --max-time 15 "$SERVICE_URL/api/readyz")
-  echo "激活后 /api/readyz: $readyz_json"
-  r_active=$(printf '%s' "$readyz_json" | jq -r '.active')
-  [[ "$r_active" == "true" ]] || die "激活后 active 仍非 true，请立即执行 bash switch-home.sh status 核查"
+  verify_readyz "激活后" "true" "$target" "$new_rev"
 
-  echo "切换完成：当前活动渠道=$target，修订=$new_rev。请提醒家庭成员刷新页面。"
+  local final_ch final_traffic_rev final_traffic_pct
+  final_ch=$(db_query_scalar "SELECT active_channel FROM public.deployment_guard WHERE singleton;")
+  final_traffic_rev=$(gcloud run services describe "$SERVICE" --project="$PROJECT" --region="$REGION" \
+    --format='value(status.traffic[0].revisionName)' --quiet)
+  final_traffic_pct=$(gcloud run services describe "$SERVICE" --project="$PROJECT" --region="$REGION" \
+    --format='value(status.traffic[0].percent)' --quiet)
+  if [[ "$final_ch" != "$target" || "$final_traffic_rev" != "$new_rev" || "$final_traffic_pct" != "100" ]]; then
+    die "激活后终检不一致（db=$final_ch traffic=$final_traffic_rev ${final_traffic_pct}% 期望 $target/$new_rev 100%），请立即执行 bash switch-home.sh status 核查"
+  fi
+
+  echo "切换完成：当前活动渠道=$target，修订=$new_rev（100%）。请提醒家庭成员刷新页面。"
 }
 
 main() {
