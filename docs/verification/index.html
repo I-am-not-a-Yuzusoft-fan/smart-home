@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>两版家庭试用 · 本机验收记录</title>
+<style>
+*{box-sizing:border-box}html{color:#172e38;background:#f3f5f4;font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+body{margin:0}main{width:min(1170px,96%);margin:auto;padding:36px 16px 50px}
+header{display:flex;align-items:center;justify-content:space-between;gap:20px;flex-wrap:wrap;border-top:3px solid #172e38;padding-top:19px}
+h1,h2,p{margin:0}h1{font-size:clamp(24px,3.4vw,37px);line-height:1.28;letter-spacing:-.05em;font-weight:680}
+h2{font-size:19px}small,.muted,footer{color:#51656e;font-size:13px}.kicker{font-weight:700;letter-spacing:.15em;color:#22665b;font-size:12px;margin-bottom:8px}
+code{font:13px ui-monospace,Consolas,monospace}.tag{border:1px solid #b7ccc8;background:#e9f1ed;border-radius:5px;padding:5px 10px}
+nav{display:flex;gap:7px;flex-wrap:wrap;margin:24px 0 16px}button{font:inherit;color:#28414a;border:1px solid #c8d4d2;border-radius:7px;padding:8px 15px;background:white;cursor:pointer;min-height:44px}
+button:hover{background:#e8eeeb}button[aria-pressed=true]{background:#183b41;color:white;border-color:#183b41}button:focus-visible,a:focus-visible{outline:3px solid #c96300;outline-offset:3px}
+a{color:#17586b;text-underline-offset:3px}#hint{margin-bottom:18px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.box{background:white;border:1px solid #d7e0dd;border-radius:11px;padding:20px 23px;min-width:0}
+article{border-top:4px solid var(--ink)!important}.blue{--ink:#225eab}.green{--ink:#167256}article h2{color:var(--ink)}
+.flex{display:flex;gap:10px;align-items:center;justify-content:space-between}.big{font-size:33px;line-height:1.25;font-weight:650;letter-spacing:-.035em}
+.metric{margin:20px 0 14px;align-items:end}.metric>div{display:grid}.right{text-align:right}article .right b{font-size:21px}
+.balance{height:12px;background:#f0f2f3;display:flex;overflow:hidden;border-radius:3px}.balance span{background:var(--ink)}.balance .c{background:#eaa54c}.balance .f{background:#9c502f}
+.reason{font-size:13px;margin:7px 0 14px}.lat{margin-top:12px}.lat b{color:var(--ink)}.track{background:#f0f3f2;position:relative;height:7px;border-radius:2px;margin-top:6px}
+.track i{background:var(--ink);display:block;height:100%;border-radius:2px}.track em{position:absolute;width:2px;height:13px;top:-3px;background:#354e59}
+.lat .muted{margin-top:5px}.compare{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;background:#f4f6f6;margin-top:18px;padding:12px;border-radius:6px}
+.compare div{display:grid;align-content:start}.compare b{font-size:17px;font-weight:600}.summary{margin-top:13px;border-top:1px solid #e2e8e6;padding-top:10px}
+.lower{margin-top:16px}.lower h2{margin-bottom:8px}table{width:100%;border-collapse:collapse}th,td{padding:9px 2px;text-align:right;border-bottom:1px solid #e3e9e7;font-weight:400}
+th:first-child,td:first-child{text-align:left}thead th{font-size:13px;color:#52656d}td{font-weight:560}tr:last-child td,tr:last-child th{border:0}
+footer{margin:22px 0;display:grid;gap:6px}p,footer,td,th{overflow-wrap:anywhere}.key{display:inline-block;width:3px;height:11px;background:#354e59;vertical-align:middle;margin:0 6px}
+@media(max-width:780px){.grid{grid-template-columns:1fr}main{width:100%;padding:20px 12px}.box{padding:16px}nav{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}button{font-size:14px;padding:6px}.metric{margin:12px 0}.big{font-size:30px}header{gap:10px}.tag{font-size:12px}td,th{font-size:14px}}
+@media(max-width:375px){.metric .big{font-size:25px}.metric .right b{font-size:17px}.reason{font-size:12px}nav{grid-template-columns:1fr 1fr}}
+@media print{nav{display:none}main{width:100%;padding:0}.box{break-inside:avoid}*{print-color-adjust:exact}}
+</style>
+<main>
+<header>
+  <div><div class="kicker">SMART HOME &nbsp; / &nbsp; 软件工程验收</div><h1>两版家庭试用对照</h1></div>
+  <small class="tag">本机仿真 &nbsp;·&nbsp; 2026-12-30 &nbsp;·&nbsp; 双实例</small>
+</header>
+<nav aria-label="切换测试场景"></nav>
+<p id="hint" class="muted"></p>
+<section class="grid" id="cards" aria-live="polite" aria-atomic="true"></section>
+<noscript>交互对照需要 JavaScript。可直接查看同一目录中的 measurements.json 或软件工程实测报告。</noscript>
+<section class="grid lower">
+ <div class="box"><h2>一致性与回归</h2><table id="tests"></table>
+ <p class="muted">两版同时编辑的每组测试均要求恰好一人写入成功，另一人先收到冲突，再主动核对。常规测试数不含单独运行的 Agent 浏览器和压测。</p></div>
+ <div class="box"><h2>发布与恢复</h2><table id="ops"></table>
+ <p class="muted">三轮独立数据库演练。切换包含暂停和应用复核，未计云端流量传播。副本恢复到可读写的时间含授权和业务验证。</p></div>
+</section>
+<section class="grid lower">
+ <div class="box"><h2>权限与过载</h2><table id="guard"></table>
+ <p class="muted">权限检查取每版六档之和。另以 48 并发做三轮 15,000 次请求，逐轮统计未清除的设备占用。缺值表示压测后标记写入收到 409，未执行核对。</p></div>
+ <div class="box"><h2>最新版 Agent 首次读取</h2><table id="agent"></table>
+ <p class="muted" id="tail"></p></div>
+</section>
+<footer>
+ <p>常规压力测试每户 8 盏模拟灯。每实例限 1 vCPU、512 MiB、10 条应用连接。竖线<span class="key"></span>为设计档 P95 目标。P95 表示至少 95% 的对应样本耗时不超过所列值。单组实验数据无法推算云端容量。</p>
+ <p>核对完整结果请查看 <a href="../notes/20-双版本软件工程实测报告.md">工程报告</a>、<a href="measurements.json">数据记录</a> 和 <a href="../notes/19-微型部署与蓝绿回滚.md">运维手册</a>。本页可离线打开，不会发起外部请求。</p>
+</footer>
+</main>
+<script type="application/json" id="metrics">{"extended":{"stable":{"denied":[156,52],"revoked":60,"before":[2,2,1],"after":[0,0,0],"c":149},"latest":{"denied":[156,52],"revoked":60,"before":[4,null,3],"after":[0,0,0],"c":152}},"latest":{"cold":[100.418,94.315],"release":[93.977,104.323],"deployed":[38.345,16.76],"previous":264.738},"versions":{"stable":{"commit":"496f8a0d","go":289,"race":289,"ui":196,"cases":26,"review":18,"d":{"1":{"n":1500,"ok":1500,"read":{"n":1050,"p50":2.4,"p95":5.7,"p99":10.4},"write":{"n":450,"p50":33.4,"p95":66.1,"p99":81.7},"f":0,"c":0,"t":450,"raw":572.5,"good":572.5,"old":148,"oldWrite":39.2,"push":1424.6,"mem":12.57,"db":10,"groupDB":20,"elapsed":2.6,"err":0,"hist":453,"held":0,"mismatch":0},"2":{"n":1500,"ok":1500,"read":{"n":1050,"p50":3.2,"p95":9.7,"p99":19.8},"write":{"n":450,"p50":37.3,"p95":71.7,"p99":84.5},"f":0,"c":0,"t":450,"raw":973.4,"good":973.4,"old":116,"oldWrite":57.7,"push":1445.8,"mem":13.68,"db":10,"groupDB":20,"elapsed":1.5,"err":0,"hist":456,"held":0,"mismatch":0},"3":{"n":1500,"ok":1500,"read":{"n":1050,"p50":5.4,"p95":34.2,"p99":44.1},"write":{"n":450,"p50":53,"p95":103.5,"p99":128.1},"f":0,"c":0,"t":450,"raw":977.2,"good":977.2,"old":94,"oldWrite":88.4,"push":1444.5,"mem":14.45,"db":10,"groupDB":20,"elapsed":1.5,"err":0,"hist":458,"held":0,"mismatch":0},"over":{"n":1500,"ok":1500,"read":{"n":1050,"p50":15.2,"p95":61.2,"p99":78.6},"write":{"n":450,"p50":92.8,"p95":189.3,"p99":220.1},"f":0,"c":0,"t":450,"raw":1005.8,"good":1005.8,"old":141,"oldWrite":143.5,"push":1495.2,"mem":16.86,"db":10,"groupDB":20,"elapsed":1.5,"err":0,"hist":455,"held":0,"mismatch":0},"fault":{"n":1500,"ok":1379,"read":{"n":1050,"p50":5.6,"p95":32.6,"p99":41.8},"write":{"n":329,"p50":53.4,"p95":104.7,"p99":137.3},"f":120,"c":1,"t":450,"raw":977.4,"good":898.5,"old":null,"oldWrite":null,"push":1424.6,"mem":13.99,"db":10,"groupDB":20,"elapsed":1.5,"err":0,"hist":362,"held":0,"mismatch":0},"soak":{"n":7240,"ok":7240,"read":{"n":5069,"p50":3.9,"p95":10.6,"p99":16.3},"write":{"n":2171,"p50":32.8,"p95":58.2,"p99":146.4},"f":0,"c":0,"t":2171,"raw":8,"good":8,"old":null,"oldWrite":null,"push":1159.4,"mem":13.87,"db":10,"groupDB":20,"elapsed":905,"err":0,"hist":2180,"held":0,"mismatch":0}}},"latest":{"commit":"39668569","go":310,"race":310,"ui":210,"cases":26,"review":18,"d":{"1":{"n":1500,"ok":1500,"read":{"n":1050,"p50":2.2,"p95":4.8,"p99":10.8},"write":{"n":450,"p50":30.7,"p95":62.9,"p99":66.4},"f":0,"c":0,"t":450,"raw":619.4,"good":619.4,"old":144,"oldWrite":51.2,"push":1422.1,"mem":12.81,"db":10,"groupDB":20,"elapsed":2.4,"err":0,"hist":453,"held":0,"mismatch":0},"2":{"n":1500,"ok":1500,"read":{"n":1050,"p50":3.3,"p95":9.9,"p99":17.4},"write":{"n":450,"p50":37.2,"p95":72,"p99":81.5},"f":0,"c":0,"t":450,"raw":984,"good":984,"old":114,"oldWrite":59.6,"push":1470.4,"mem":12.88,"db":10,"groupDB":20,"elapsed":1.5,"err":0,"hist":456,"held":0,"mismatch":0},"3":{"n":1500,"ok":1500,"read":{"n":1050,"p50":5.1,"p95":30.5,"p99":43.4},"write":{"n":450,"p50":51.9,"p95":100.8,"p99":127.2},"f":0,"c":0,"t":450,"raw":1011.3,"good":1011.3,"old":93,"oldWrite":75.1,"push":1506,"mem":13.77,"db":10,"groupDB":20,"elapsed":1.5,"err":0,"hist":459,"held":0,"mismatch":0},"over":{"n":1500,"ok":1497,"read":{"n":1050,"p50":13.2,"p95":78.8,"p99":94.1},"write":{"n":447,"p50":94.9,"p95":234.9,"p99":282.2},"f":0,"c":3,"t":450,"raw":872.5,"good":870.8,"old":169,"oldWrite":105,"push":1264.5,"mem":17.2,"db":10,"groupDB":20,"elapsed":1.7,"err":0,"hist":455,"held":0,"mismatch":0},"fault":{"n":1500,"ok":1374,"read":{"n":1050,"p50":5.7,"p95":31,"p99":41},"write":{"n":324,"p50":59.4,"p95":97.2,"p99":107},"f":126,"c":0,"t":450,"raw":991.2,"good":907.9,"old":null,"oldWrite":null,"push":1476.9,"mem":14.42,"db":10,"groupDB":20,"elapsed":1.5,"err":0,"hist":366,"held":0,"mismatch":0},"soak":{"n":7240,"ok":7240,"read":{"n":5069,"p50":3.8,"p95":9.6,"p99":14.6},"write":{"n":2171,"p50":32.9,"p95":59,"p99":149.1},"f":0,"c":0,"t":2171,"raw":8,"good":8,"old":null,"oldWrite":null,"push":1189.2,"mem":13.81,"db":10,"groupDB":20,"elapsed":905,"err":0,"hist":2180,"held":0,"mismatch":0}}}},"releases":[["蓝转绿",640,704,828],["绿转蓝",656,735,1032],["蓝版重启",844,906,922],["绿版重启",813,906,1140],["恢复至可读写",5078,5407,5719]]}</script>
+<script>
+'use strict'
+const {versions, releases, extended, latest} = JSON.parse(document.querySelector('#metrics').textContent)
+const profiles = [
+ ['1','1 户 · 8 并发','8 盏灯，单户没有跨家庭负例。'],
+ ['2','2 户 · 16 并发','16 盏灯，两个家庭相互核对不可见和不可控。'],
+ ['3','3 户 · 24 并发','24 盏灯，覆盖同组 3 户的全部 6 个有方向的跨户配对。'],
+ ['over','48 并发','3 户探索性过载。不能据此承诺更大部署规模。'],
+ ['fault','设备故障','3 户、24 并发，模拟器按 30% 概率随机拒绝。失败单列，样本比例会波动。'],
+ ['soak','15 分钟','3 户，每组目标 8 次请求/秒。两版在独立容器网络和独立数据库中同时运行。']
+]
+const $ = selector => document.querySelector(selector)
+const fmt = value => value.toLocaleString('zh-CN',{maximumFractionDigits:1})
+const channels = [['stable','稳定版','blue'],['latest','最新版','green']]
+function latency(name, v, limit) {
+  const width = Math.max(limit * 1.1, v.p95 * 1.1)
+  return `<div class="lat">
+      <div class="flex"><span>成功${name} · P95</span><b>${fmt(v.p95)} ms</b></div>
+      <div class="track" aria-hidden="true"><i style="width:${v.p95/width*100}%"></i><em style="left:${limit/width*100}%"></em></div>
+      <div class="flex muted"><span>P50　${fmt(v.p50)}　 P99　${fmt(v.p99)} ms</span><span>目标 ${limit} ms</span></div>
+    </div>`
+}
+function card(key, label, color, profile) {
+  const v=versions[key], p=v.d[profile], ratio=100*p.write.n/p.t
+  const prev=p.old === null ? `<div><small>数据库核对</small><b>${p.mismatch} 处不符</b></div>
+    <div><small>亮度实际变化 · 含核验</small><b>${fmt(p.hist)} 次</b></div>` :
+    `<div><small>冲突数 · 优化前 → 本次</small><b>${p.old} → ${p.c}</b></div>
+    <div><small>写 P95 · 前 → 后 (ms)</small><b>${p.oldWrite} → ${p.write.p95}</b></div>`
+  return `<article class="box ${color}">
+    <div class="flex"><h2>${label}</h2><code>${v.commit}</code></div>
+    <div class="metric flex">
+      <div><small>成功写入 / 写入请求</small><span class="big">${fmt(p.write.n)} / ${fmt(p.t)}</span></div>
+      <div class="right"><small>写入成功率</small><b>${ratio.toFixed(2)}%</b></div>
+    </div>
+    <div class="balance" aria-hidden="true"><span style="width:${ratio}%"></span><span class="c" style="width:${100*p.c/p.t}%"></span><span class="f" style="width:${100*p.f/p.t}%"></span></div>
+    <div class="reason">冲突 ${p.c} 次　设备拒绝 ${p.f} 次　非预期错误 ${p.err} 次</div>
+    ${latency('读',p.read,250)}${latency('写',p.write,500)}
+    <div class="compare">${prev}
+      <div><small>成功请求 / 秒</small><b>${fmt(p.good)}</b></div>
+      <div><small>跨实例标记 · 最大值</small><b>${fmt(p.push)} ms</b></div>
+    </div>
+    <div class="summary muted">共 ${fmt(p.n)} 次请求，耗时 ${fmt(p.elapsed)} 秒。单实例采样峰值 ${fmt(p.mem)} MiB、${p.db} 条数据库连接。历史和最终值不符 ${p.mismatch} 处。</div>
+  </article>`
+}
+function show(profile) {
+  const [id,name,hint] = profiles.find(([key])=>key===profile)
+  document.querySelectorAll('button[data-profile]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.profile===id))
+  $('#hint').textContent=name+'　'+hint+' 亮度压测按指定数值写入，带版本的双人编辑另测。'
+  $('#cards').innerHTML=channels.map(t=>card(...t,id)).join('')
+}
+for(const [id,name] of profiles){
+  const b=document.createElement('button')
+  b.textContent=name
+  b.dataset.profile=id
+  b.addEventListener('click',()=>show(id))
+  $('nav').append(b)
+}
+function table(header,rows){
+  return '<thead><tr>'+header.map(h=>'<th scope="col">'+h+'</th>').join('')+
+    '</tr></thead><tbody>'+rows.map(([h,...vals])=>'<tr><th scope="row">'+h+'</th>'+
+    vals.map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')+'</tbody>'
+}
+$('#tests').innerHTML=table(['项目','稳定版','最新版'],[
+ ['后端常规','go'],['竞态检测','race'],['前端单测','ui'],['户型回归','cases'],['双人编辑','review']
+].map(([name,k])=>[name,...channels.map(([id])=>versions[id][k]+(k==='review'?' 组':' 项'))]))
+$('#ops').innerHTML=table(['流程','中位数','最短 – 最长'],releases.map(([name,a,b,c])=>[name,b+' ms',a+' – '+c+' ms']))
+const pair = x => x.map(t => t ?? '缺值').join(' / ')
+$('#guard').innerHTML=table(['核对项','稳定版','最新版'],[
+ ['跨户拒绝 · 读 / 写',v=>pair(v.denied)],['退出后旧凭据拒绝',v=>v.revoked],
+ ['占用残留 · 修复前',v=>pair(v.before)],['占用残留 · 本次',v=>pair(v.after)],
+ ['过载冲突 / 13,500 写',v=>v.c]
+].map(([label,f])=>[label,...channels.map(([ch])=>f(extended[ch]))]))
+const ms = v => v.toFixed(1)+' ms'
+$('#agent').innerHTML=table(['本机测量','P95'],[
+ ['冷池对照 · 六轮中位',latest.cold.map(ms).join(' → ')],
+ ['最终单进程 · 空池',ms(latest.release[0])],
+ ['空池 + 同时手动控制',ms(latest.release[1])],
+ ['已就绪双实例 · 首次 72 读',ms(latest.deployed[0])],
+ ['已就绪双实例 · 后续 1,512 读',ms(latest.deployed[1])]
+])
+$('#tail').textContent='单进程取三个接口中的最慢值，混合读取曾达 '+ms(latest.previous)+'，超过 250 ms。双实例为合并分位数。未测云平台冷启动。'
+show('3')
+</script>
+</html>
