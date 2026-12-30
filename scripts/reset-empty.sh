@@ -9,8 +9,8 @@ DB_URL="${DB_URL:-postgres://postgres:spike@127.0.0.1:5433/smarthome?sslmode=dis
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 if command -v psql >/dev/null 2>&1; then
-  psql_cmd() { psql "$DB_URL" -q -v ON_ERROR_STOP=1 -c "$1"; }
-  psql_scalar() { psql "$DB_URL" -tA -c "$1"; }
+  psql_cmd() { psql -X "$DB_URL" -q -v ON_ERROR_STOP=1 -c "$1"; }
+  psql_scalar() { psql -X "$DB_URL" -tA -c "$1"; }
 else
   command -v docker >/dev/null 2>&1 || {
     echo "既没有 psql，也没有 docker：装一个，或用 docker compose up -d db 后重试" >&2; exit 1; }

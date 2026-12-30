@@ -31,6 +31,11 @@ def label(name):
     return page.get_by_label(name, exact=True).first
 
 
+def alert(message):
+    # 顶栏还保留了供读屏器播报家庭告警的空白区域，不能仅凭 role 判定校验成功。
+    return page.get_by_role("alert").filter(has_text=message)
+
+
 def click(name):
     btn(name).click()
     page.wait_for_timeout(110)
@@ -56,6 +61,12 @@ def log(response):
 
 
 def reset():
+    # 模拟响应丢失后，先恢复本页的撤销记录，再按原始快照重置。
+    unknown = alert("保存结果未知")
+    if unknown.is_visible():
+        unknown.get_by_role("button", name="重新读取", exact=True).click()
+        expect(unknown).to_have_count(0)
+        expect(btn("重置")).to_be_enabled()
     if page.locator("[role=alertdialog]").count():
         page.keyboard.press("Escape")
     page.keyboard.press("Escape")
@@ -100,7 +111,7 @@ def run(fn):
             traceback.extract_tb(e.__traceback__)[1].lineno,
             str(e)[:140],
             writes[count:][-4:],
-            page.locator("[role=alert]").all_inner_texts(),
+            alert(re.compile(r"\S")).all_inner_texts(),
             flush=True,
         )
         errors.append(fn.__name__)
@@ -411,20 +422,17 @@ def invalid_walls():
     assert not btn("撤销").is_enabled()
     click("忽略")
     move(430, 744, 697, 744)
-    for prop, value in [
-        ("厚度（厘米）", "abc"),
-        ("长度（米）", "-2"),
-        ("起点 X", "5001"),
-        ("弧度（度）", "181"),
+    for prop, value, message in [
+        ("厚度（厘米）", "abc", "请填写有效的墙体数值"),
+        ("长度（米）", "-2", "墙长不能小于"),
+        ("起点 X", "5001", "墙体端点必须在"),
+        ("弧度（度）", "181", "弧度必须在"),
     ]:
         before = len(writes)
         label(prop).fill(value)
         click("应用")
-        assert len(writes) == before and page.locator("[role=alert]").count(), (
-            prop,
-            value,
-            writes[-1:],
-        )
+        expect(alert(message)).to_be_visible()
+        assert len(writes) == before, (prop, value, writes[-1:])
         click("忽略")
         click("关闭")
         page.mouse.click(550, 744)
@@ -466,22 +474,33 @@ def room():
 
 
 def furniture():
+    sofa = next(i for i in initial["items"] if i["typeKey"] == "sofa")
     page.mouse.click(421, 365)
     page.locator("#insp-name").fill("   ")
     click("保存属性")
-    expect(txt("名称不能为空")).to_be_visible()
+    expect(alert("名称不能为空")).to_be_visible()
     page.locator("#insp-name").fill("新沙发")
     for deg in ["90°", "180°", "270°", "0°", "90°"]:
         click(deg)
+        expect(page.locator("#insp-rot")).to_have_value(deg[:-1])
+    # 演示沙发旋转时会自动贴墙，与客厅空调碰撞。先证实拦截，再挪到空白处。
+    before = len(writes)
     click("保存属性")
-    assert any(r["name"] == "新沙发" and r["rotation"] == 90 for r in data("items"))
+    expect(alert("与「客厅空调」重叠")).to_be_visible()
+    assert len(writes) == before and snapshot() == initial
+    page.locator("#insp-y").fill("680")
+    click("保存属性")
+    expect(alert("与「客厅空调」重叠")).to_have_count(0)
+    saved = next(r for r in data("items") if r["id"] == sofa["id"])
+    assert saved["name"] == "新沙发" and saved["rotation"] == 90 and saved["y"] == 680
     click("删除")
     click("取消")
     click("删除")
     click("确认删除")
     assert len(data("items")) == len(initial["items"]) - 1
     click("撤销")
-    assert len(data("items")) == len(initial["items"])
+    restored = data("items")
+    assert len(restored) == len(initial["items"]) and saved in restored
 
 
 def empty_coordinate():
@@ -489,9 +508,8 @@ def empty_coordinate():
     page.locator("#insp-x").fill("")
     before = len(writes)
     click("保存属性")
-    assert len(writes) == before and page.locator("[role=alert]").count(), (
-        "空坐标被当成了零"
-    )
+    expect(alert("坐标与旋转必须是数字")).to_be_visible()
+    assert len(writes) == before and snapshot() == initial, "空坐标被当成了零"
 
 
 def underlay():
@@ -501,7 +519,8 @@ def underlay():
     file.set_input_files(
         {"name": "bad.png", "mimeType": "image/png", "buffer": b"not a png"}
     )
-    expect(page.locator("[role=alert]").first).to_be_visible()
+    bad_file = alert(re.compile("只支持 PNG|图片内容损坏"))
+    expect(bad_file).to_be_visible()
     assert btn("撤销").is_disabled()
     file.set_input_files(
         {
@@ -513,6 +532,7 @@ def underlay():
         }
     )
     label("显示底图").wait_for()
+    expect(bad_file).to_have_count(0)
     label("显示底图").click()
     page.wait_for_timeout(250)
     assert not data()["underlay"]["visible"]
@@ -545,16 +565,17 @@ def spatial_texture_retry():
         route.abort()
 
     page.route("**/textures/wall_plaster.jpg", unavailable)
+    warning = alert("部分贴图未加载")
     try:
         txt("3D").click()
-        expect(page.get_by_role("alert")).to_contain_text("部分贴图未加载")
+        expect(warning).to_be_visible()
         assert len(attempts) == 3
     finally:
         page.unroute("**/textures/wall_plaster.jpg", unavailable)
     with page.expect_response(lambda r: r.url.endswith("/textures/wall_plaster.jpg") and r.ok):
-        click("重新读取")
+        warning.get_by_role("button", name="重新读取", exact=True).click()
     page.wait_for_function("() => window.drawn.has('/textures/wall_plaster.jpg')")
-    expect(page.get_by_role("alert")).to_have_count(0)
+    expect(warning).to_have_count(0)
     txt("2D").click()
 
 
@@ -596,14 +617,25 @@ def sample_retry():
     click("底图")
     panel = page.locator("section[aria-label=底图]")
     panel.locator("select").select_option(index=1)
-    page.route("**/synthetic/index.json", lambda r: r.abort())
-    click("垫示例图")
-    expect(page.locator("[role=alert]").first).to_be_visible()
-    assert not data().get("underlay")
-    page.unroute("**/synthetic/index.json")
-    click("垫示例图")
+    pattern = "**/synthetic/index.json"
+    attempts = []
+
+    def unavailable(route):
+        attempts.append(route.request.url)
+        route.abort()
+
+    warning = alert(re.compile("Failed to fetch|示例定标数据加载失败|示例图加载失败"))
+    page.route(pattern, unavailable)
+    try:
+        click("垫示例图")
+        expect(warning).to_be_visible()
+        assert len(attempts) == 1 and not data().get("underlay")
+    finally:
+        page.unroute(pattern, unavailable)
+    with page.expect_response(lambda r: r.url.endswith("/synthetic/index.json") and r.ok):
+        click("垫示例图")
     label("显示底图").wait_for()
-    page.wait_for_timeout(300)
+    expect(warning).to_have_count(0)
     assert data().get("underlay")
     click("关闭")
 
@@ -640,9 +672,12 @@ def templates():
     assert cards.count() == 24
     for card in cards.all():
         title = card.get_attribute("title")
+        match = re.search(r"「([^」]+)」$", title or "")
+        assert match, title
+        name = match.group(1)
+        expect(card.get_by_text(name, exact=True)).to_be_visible()
         try:
             text = drag_preview(card, 465, 583)
-            name = title[5:-1]
             assert name in text and "cm" in text, (title, text)
             preview = page.locator("main [role=status]").first
             art = preview.locator("svg")
@@ -725,19 +760,32 @@ def lost_write():
         route.abort()
 
     page.route("**/api/walls", fail)
-    move(420, 745, 645, 745)
-    expect(page.locator("[role=alert]").first).to_contain_text("保存结果未知")
-    page.unroute("**/api/walls", fail)
-    click("重新读取")
+    unknown = alert("保存结果未知")
+    try:
+        move(420, 745, 645, 745)
+        expect(unknown).to_be_visible()
+        expect(btn("撤销")).to_be_disabled()
+    finally:
+        page.unroute("**/api/walls", fail)
+    with page.expect_response(lambda r: r.url.endswith("/api/plan") and r.ok):
+        unknown.get_by_role("button", name="重新读取", exact=True).click()
+    expect(unknown).to_have_count(0)
     expect(btn("撤销")).to_be_enabled()
     assert attempts == [201] and len(data()["walls"]) == len(initial["walls"]) + 1
 
 
 def menu():
-    for name in ["类型管理", "查看操作日志", "外观与主题工坊", "用户菜单"]:
+    # 对话框和工具栏按需加载。先确认面板已挂载，避免 Esc 早于键盘监听器。
+    for name, content in [
+        ("类型管理", page.get_by_role("dialog", name="类型管理")),
+        ("查看操作日志", page.get_by_role("dialog", name="操作与命令日志")),
+        ("外观与主题工坊", page.get_by_role("heading", name="外观与主题工坊")),
+        ("用户菜单", btn("物品批量导入 / 导出")),
+    ]:
         click(name)
+        expect(content).to_be_visible()
         page.keyboard.press("Escape")
-        page.wait_for_timeout(260)
+        expect(content).to_be_hidden()
     click("打开智能管家")
     click("收起智能管家")
     page.keyboard.press("?")
@@ -746,8 +794,10 @@ def menu():
     page.wait_for_timeout(260)
     click("用户菜单")
     click("物品批量导入 / 导出")
+    imports = page.get_by_role("dialog", name="物品批量导入与导出")
+    expect(imports).to_be_visible()
     page.keyboard.press("Escape")
-    page.wait_for_timeout(260)
+    expect(imports).to_be_hidden()
     filter_room = label("按房间筛选")
     filter_room.select_option(index=1)
     filter_room.select_option(index=0)
@@ -801,10 +851,10 @@ def item_limits():
         count = len(writes)
         field.fill(value)
         click("保存属性")
-        assert len(writes) == count and page.locator("[role=alert]").count(), (
-            id,
-            value,
-        )
+        message = ("坐标与旋转必须是数字" if not value else
+                   "旋转角度必须在" if id == "rot" else "坐标必须在")
+        expect(alert(message)).to_be_visible()
+        assert len(writes) == count, (id, value)
         field.fill(old)
     page.locator("#insp-x").fill("0")
     page.locator("#insp-y").fill("5000")
@@ -833,6 +883,10 @@ with sync_playwright() as p:
         if(img.src) window.drawn.add(new URL(img.src).pathname);
         return make.call(this,img,...args)
     }""")
+    config = page.request.get(url + "/api/public/config", max_redirects=0)
+    if not config.ok or config.json().get("demo") is not True:
+        b.close()
+        raise SystemExit("测试只允许连接独立的本机演示服务")
     page.goto(url, timeout=20000)
     page.locator("[autocomplete=username]").fill("zhang")
     page.locator("[autocomplete=current-password]").fill("demo1234")

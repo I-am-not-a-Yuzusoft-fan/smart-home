@@ -17,6 +17,16 @@ fi
 API_PORT="${API_PORT:-8081}"
 WEB_PORT="${WEB_PORT:-5173}"
 
+if [[ -n "${K_SERVICE:-}${CLOUD_RUN_JOB:-}${MICRO_GROUP:-}" || "${DEMO_MODE:-true}" != true ]]; then
+  echo "start.sh 只启动本机演示。正式组请使用迁移作业与独立运行账号。" >&2
+  exit 1
+fi
+demo_url='postgres://postgres:spike@127.0.0.1:5433/smarthome?sslmode=disable'
+if [[ "${DB_URL:-$demo_url}" != "$demo_url" || "${DATABASE_URL:-$demo_url}" != "$demo_url" ]]; then
+  echo "自选开发库请直接启动 API 和前端，避免向错误的库写入演示数据。" >&2
+  exit 1
+fi
+export MIJIA_TRANSPORT="${MIJIA_TRANSPORT:-test}"
 command -v docker >/dev/null || { echo "需要 docker" >&2; exit 1; }
 command -v go >/dev/null || { echo "需要 go 1.27+" >&2; exit 1; }
 command -v npm >/dev/null || { echo "需要 npm" >&2; exit 1; }
@@ -36,15 +46,25 @@ for _ in $(seq 1 60); do
   sleep 1
 done
 
-if ! docker exec smarthome-db psql -U postgres -d smarthome -tAc \
-  "SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'app_user'" | grep -q 1; then
-  echo "==> 首次启动：执行全量迁移（sql/0*.sql）并写入演示数据"
-  bash scripts/reset.sh
-elif ! docker exec smarthome-db psql -U postgres -d smarthome -tAc \
-  "SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'butler_dismissed_suggestion'" | grep -q 1; then
-  echo "⚠️  检测到已有本地数据库缺少最新迁移表（butler_dismissed_suggestion）。" >&2
-  echo "    为避免覆盖本地已画户型，未自动清库；请先导出需要保留的数据后执行：bash scripts/reset.sh" >&2
-fi
+state=$(docker exec smarthome-db psql -X -v ON_ERROR_STOP=1 -U postgres -d smarthome -tAc "
+  SELECT CASE
+    WHEN to_regclass('public.app_user') IS NULL AND NOT EXISTS(SELECT FROM pg_tables WHERE schemaname='public') THEN 'empty'
+    WHEN to_regclass('public.request_window') IS NOT NULL
+      AND EXISTS(SELECT FROM information_schema.columns WHERE table_schema='public' AND table_name='plan_meta' AND column_name='layout_revision')
+      AND EXISTS(SELECT FROM information_schema.columns WHERE table_schema='public' AND table_name='app_user' AND column_name='panel')
+      THEN 'current'
+    ELSE 'old' END")
+case "$state" in
+  empty)
+    echo "==> 初始化空白演示库"
+    bash scripts/reset.sh ;;
+  current)
+    bound=$(docker exec smarthome-db psql -X -v ON_ERROR_STOP=1 -U postgres -d smarthome -tAc "SELECT EXISTS(SELECT FROM deployment_guard)")
+    [[ "$bound" == f ]] || { echo "该数据库已属于部署组，不能启动演示。" >&2; exit 1; } ;;
+  *)
+    echo "原数据库需要升级。请先备份，参照部署手册在副本执行迁移。未清空数据。" >&2
+    exit 1 ;;
+esac
 
 # 先装前端依赖：node_modules 不入库，干净克隆上没有它
 if [ ! -d frontend/node_modules ]; then
@@ -52,8 +72,16 @@ if [ ! -d frontend/node_modules ]; then
   ( cd frontend && npm ci )
 fi
 
-# 会话密钥每次启动随机生成：默认常量写在源码里，等于谁都能伪造 Cookie
-export SESSION_SECRET="${SESSION_SECRET:-dev-$(date +%s)-$RANDOM}"
+# 仅在本机首次创建，避免重启后无法读取本机演示配置。
+mkdir -p "$ROOT/.cache"
+if [ -z "${SESSION_SECRET:-}" ]; then
+  export SESSION_SECRET
+  SESSION_SECRET=$(node -e '
+    const fs = require("node:fs"), file = ".cache/demo-session";
+    if (!fs.existsSync(file)) fs.writeFileSync(file, require("node:crypto").randomBytes(32).toString("hex"), {flag:"wx", mode:0o600});
+    process.stdout.write(fs.readFileSync(file,"utf8"));
+  ')
+fi
 
 echo "==> 编译并启动后端（:${API_PORT}）"
 # 直接跑编译产物而不是 go run：go run 不转发信号，Ctrl-C 后子进程会留着占端口
@@ -62,7 +90,7 @@ mkdir -p "$ROOT/.cache"
 API_BIN="$ROOT/.cache/smarthome-api"
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) API_BIN="$API_BIN.exe" ;; esac
 ( cd backend && go build -o "$API_BIN" ./cmd/api )
-ADDR=":$API_PORT" "$API_BIN" &
+ADDR="127.0.0.1:$API_PORT" "$API_BIN" &
 API_PID=$!
 
 echo "==> 启动前端（:${WEB_PORT}）"
