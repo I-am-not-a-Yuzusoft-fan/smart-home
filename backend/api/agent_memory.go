@@ -127,9 +127,19 @@ func (a *agentRequest) catalog(id *uuid.UUID) ([]agentItem, error) {
 	return out, rows.Err()
 }
 
-func (a *agentRequest) item(id uuid.UUID) (agentItem, error) {
+func (a *agentRequest) checkItemAccess(id uuid.UUID) error {
 	if id == uuid.Nil || !store.CanViewItem(a.ctx, id) {
-		return agentItem{}, agentMissing()
+		return agentMissing()
+	}
+	if !a.tools.Enabled || !a.tools.Inventory {
+		return agentDenied()
+	}
+	return nil
+}
+
+func (a *agentRequest) item(id uuid.UUID) (agentItem, error) {
+	if err := a.checkItemAccess(id); err != nil {
+		return agentItem{}, err
 	}
 	items, err := a.catalog(&id)
 	if err != nil {

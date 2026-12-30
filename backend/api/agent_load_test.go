@@ -25,6 +25,8 @@ type agentProbe struct {
 	mu          sync.Mutex
 	wait, query time.Duration
 	statements  map[string]int
+	batches     int
+	batched     int
 }
 
 func (agentLoadTracer) TraceAcquireStart(ctx context.Context, _ *pgxpool.Pool, _ pgxpool.TraceAcquireStartData) context.Context {
@@ -49,6 +51,29 @@ func (agentLoadTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pg
 }
 
 func (agentLoadTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryEndData) {
+	finishAgentProbe(ctx)
+}
+
+func (agentLoadTracer) TraceBatchStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceBatchStartData) context.Context {
+	if p, ok := ctx.Value(agentProbeKey{}).(*agentProbe); ok {
+		p.mu.Lock()
+		p.batches++
+		p.batched += data.Batch.Len()
+		for _, q := range data.Batch.QueuedQueries {
+			p.statements[q.SQL]++
+		}
+		p.mu.Unlock()
+	}
+	return context.WithValue(ctx, agentStartKey{}, time.Now())
+}
+
+func (agentLoadTracer) TraceBatchQuery(context.Context, *pgx.Conn, pgx.TraceBatchQueryData) {}
+
+func (agentLoadTracer) TraceBatchEnd(ctx context.Context, _ *pgx.Conn, _ pgx.TraceBatchEndData) {
+	finishAgentProbe(ctx)
+}
+
+func finishAgentProbe(ctx context.Context) {
 	if p, ok := ctx.Value(agentProbeKey{}).(*agentProbe); ok {
 		p.mu.Lock()
 		p.query += time.Since(ctx.Value(agentStartKey{}).(time.Time))
@@ -63,8 +88,50 @@ func (p *agentProbe) summary() string {
 	for _, n := range p.statements {
 		total += n
 	}
-	return fmt.Sprintf("acquire=%s query=%s statements=%d repeated=%d",
-		p.wait.Round(time.Microsecond), p.query.Round(time.Microsecond), total, total-len(p.statements))
+	return fmt.Sprintf("acquire=%s query=%s statements=%d repeated=%d batches=%d batched=%d",
+		p.wait.Round(time.Microsecond), p.query.Round(time.Microsecond), total, total-len(p.statements), p.batches, p.batched)
+}
+
+func TestAgentTelemetryScopeBeforeBatch(t *testing.T) {
+	t.Setenv("AGENT_LOAD_DIAGNOSTICS", "1")
+	a := agentSetup(t, "latest")
+	id := a.lamp(t)
+	other := agentSetup(t, "latest")
+	foreign := other.lamp(t)
+	sofa := uuid.New()
+	a.fixture(t, `INSERT INTO item (id,type_key,name,household_id) VALUES($1,'sofa','沙发',$2)`, sofa, a.home)
+
+	check := func(target uuid.UUID, status int) {
+		t.Helper()
+		p := &agentProbe{statements: make(map[string]int)}
+		ctx := context.WithValue(t.Context(), agentProbeKey{}, p)
+		got := a.requestContext(ctx, "GET", "/api/agent/insights/"+target.String(), "")
+		if got.Code != status {
+			t.Fatalf("detail returned %d, want %d", got.Code, status)
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		for sql := range p.statements {
+			sql = strings.ToLower(sql)
+			if strings.Contains(sql, "agent_memo") || strings.Contains(sql, "room_name") {
+				t.Error("device detail should not load private notes or room labels")
+			}
+			if status != 200 && (strings.Contains(sql, "capability_state") ||
+				strings.Contains(sql, "command_log") || strings.Contains(sql, "state_history")) {
+				t.Error("telemetry was queried before authorizing a device")
+			}
+		}
+		if status == 200 && (p.batches != 1 || p.batched != 3) {
+			t.Errorf("expected one batch of three reads, got %d batches of %d reads", p.batches, p.batched)
+		}
+	}
+	check(id, 403)
+	a.call(t, "PUT", "/api/agent/tools", `{"enabled":true,"inventory":true}`, 200)
+	check(sofa, 400)
+	check(foreign, 404)
+	check(id, 200)
+	a.call(t, "DELETE", "/api/agent", "", 200)
+	check(id, 403)
 }
 
 // Compare with a new pool in which only the connections are initialized.
@@ -141,16 +208,44 @@ func TestAgentMicroLoad(t *testing.T) {
 	}
 	pool := people[0].actor.pool
 	diagnose := os.Getenv("AGENT_LOAD_DIAGNOSTICS") == "1"
+	ready := os.Getenv("AGENT_LOAD_READY") == "1"
 	pool.Reset()
 	for _, stage := range []struct {
 		name   string
 		cycles int
-	}{{"cold", 1}, {"warm", 10}, {"preconnected", 1}} {
+	}{{"cold", 1}, {"warm", 10}, {"ready", 1}, {"preconnected", 1}, {"mixed", 1}} {
+		var startup time.Duration
+		if stage.name == "ready" {
+			if !ready {
+				continue
+			}
+			// main.go pings the pool before accepting traffic. Report this
+			// separately from the original cold burst, including the ping cost.
+			pool.Reset()
+			at := time.Now()
+			if err := pool.Ping(t.Context()); err != nil {
+				t.Fatal("database readiness check failed")
+			}
+			startup = time.Since(at)
+		}
 		if stage.name == "preconnected" {
 			if !diagnose {
-				break
+				continue
 			}
 			preconnectAgentPool(t, pool)
+		}
+		mixed := stage.name == "mixed"
+		if mixed {
+			if !ready {
+				continue
+			}
+			// Start the same three simulated lamps in the on state. Household
+			// admins will switch them off while 24 tabs poll on a reset pool.
+			for home := range households {
+				p := people[home*users]
+				p.actor.fixture(t, `UPDATE capability_state SET value='true' WHERE item_id=$1 AND capability_key='on'`, p.id)
+			}
+			pool.Reset()
 		}
 		total := households * users * tabs * stage.cycles * 3
 		type metric struct {
@@ -161,6 +256,27 @@ func TestAgentMicroLoad(t *testing.T) {
 		}
 		samples := make(chan metric, total)
 		start := make(chan struct{})
+		type receipt struct {
+			person  reader
+			id      uuid.UUID
+			code    int
+			elapsed time.Duration
+		}
+		var manual chan receipt
+		if mixed {
+			manual = make(chan receipt, households)
+			for home := range households {
+				p := people[home*users]
+				go func() {
+					id := uuid.New()
+					body := `{"capabilityKey":"on","value":false,"requestId":"` + id.String() + `"}`
+					<-start
+					at := time.Now()
+					res := p.actor.request("POST", "/api/items/"+p.id.String()+"/commands", body)
+					manual <- receipt{p, id, res.Code, time.Since(at)}
+				}()
+			}
+		}
 		for index, person := range people {
 			for range tabs {
 				go func() {
@@ -208,7 +324,33 @@ func TestAgentMicroLoad(t *testing.T) {
 			values[sample.kind] = append(values[sample.kind], sample)
 		}
 		elapsed := time.Since(began)
+		var receipts []receipt
+		if mixed {
+			for range households {
+				receipts = append(receipts, <-manual)
+			}
+		}
 		after := pool.Stat()
+		if mixed {
+			var longest time.Duration
+			for _, r := range receipts {
+				longest = max(longest, r.elapsed)
+				var committed bool
+				err := pool.QueryRow(t.Context(), `SELECT count(*)=1 FROM command_log c
+				    JOIN capability_state s ON s.item_id=c.item_id AND s.capability_key=c.capability_key
+				    WHERE c.request_id=$1 AND c.household_id=$2 AND c.item_id=$3 AND c.created_by=$4
+				    AND c.source='manual' AND c.status='ok' AND c.target='false' AND s.value='false'`,
+					r.id, r.person.actor.home, r.person.id, r.person.actor.user).Scan(&committed)
+				if r.code != 202 || err != nil || !committed {
+					t.Errorf("mixed load control failed, status %d", r.code)
+				}
+			}
+			t.Logf("mixed controls=%d max=%s", len(receipts), longest.Round(time.Microsecond))
+		}
+		if stage.name == "ready" {
+			t.Logf("ready ping=%s before=%d ping+requests=%s", startup.Round(time.Microsecond),
+				before.TotalConns(), (startup + elapsed).Round(time.Microsecond))
+		}
 		t.Logf("%s %d requests, %d invalid, %.2f req/s in %s; pool limit %d new=%d end=%d", stage.name, total, invalid, float64(total)/elapsed.Seconds(), elapsed, after.MaxConns(), after.NewConnsCount()-before.NewConnsCount(), after.TotalConns())
 		for k, name := range []string{"tick", "dashboard", "insights"} {
 			xs := values[k]

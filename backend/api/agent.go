@@ -226,16 +226,26 @@ func (a *agentRequest) load() error {
 			return agentDenied()
 		}
 	}
-	// Serialize updates on the actor row, including the first opt-in. Neither
-	// concurrent browser edits nor a household change can resurrect old grants.
-	q := `SELECT h.time_zone FROM app_user u JOIN household h ON h.id=u.household_id
-	      WHERE u.id=$1 AND u.household_id=$2 AND u.role=$3 AND u.access_revision::text=$4
+	const actor = ` FROM app_user u JOIN household h ON h.id=u.household_id `
+	const scope = ` WHERE u.id=$1 AND u.household_id=$2 AND u.role=$3 AND u.access_revision::text=$4
 	      AND NOT (u.access_policy @> '{"restricted":true}'::jsonb)`
-	if write {
-		q += " FOR NO KEY UPDATE OF u"
-	}
 	var homeZone string
-	if err := a.tx.QueryRow(a.ctx, q, a.user, a.home, a.account.Role, a.account.AccessRevision).Scan(&homeZone); err != nil {
+	var err error
+	if write {
+		// Writers must lock the actor first. A separate statement below reads
+		// the newest profile after any writer we waited for has committed.
+		const lock = "SELECT h.time_zone" + actor + scope + " FOR NO KEY UPDATE OF u"
+		err = a.tx.QueryRow(a.ctx, lock, a.user, a.home, a.account.Role, a.account.AccessRevision).Scan(&homeZone)
+	} else {
+		// GET already uses one repeatable-read snapshot. Fetch the same scope
+		// and only this user's profile in a single round trip. An absent profile
+		// means revision zero with every tool off.
+		const read = `SELECT h.time_zone,COALESCE(p.revision,0),COALESCE(p.tools,'{}'::jsonb),p.learn_from` +
+			actor + ` LEFT JOIN agent_profile p ON p.owner_id=u.id AND p.household_id=u.household_id ` + scope
+		err = a.tx.QueryRow(a.ctx, read, a.user, a.home, a.account.Role, a.account.AccessRevision).
+			Scan(&homeZone, &a.revision, &a.tools, &a.learnFrom)
+	}
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return agentDenied()
 		}
@@ -246,16 +256,17 @@ func (a *agentRequest) load() error {
 		return agentDenied()
 	}
 	a.now = time.Now().In(zone)
+	if !write {
+		return nil
+	}
 	err = a.tx.QueryRow(a.ctx, `SELECT revision,tools,learn_from FROM agent_profile WHERE owner_id=$1 AND household_id=$2`, a.user, a.home).
 		Scan(&a.revision, &a.tools, &a.learnFrom)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
-	if write {
-		revision, err := strconv.ParseInt(a.req.Header.Get("X-Agent-Revision"), 10, 64)
-		if err != nil || revision != a.revision {
-			return agentStale()
-		}
+	revision, err := strconv.ParseInt(a.req.Header.Get("X-Agent-Revision"), 10, 64)
+	if err != nil || revision != a.revision {
+		return agentStale()
 	}
 	return nil
 }
