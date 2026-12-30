@@ -175,7 +175,7 @@ do_switch() {
   live_active=$(printf '%s' "$readyz_json" | jq -r 'if .active == null then "" else (.active | tostring) end')
   live_build=$(printf '%s' "$readyz_json" | jq -r '.buildId // ""')
 
-  if [[ "$cur_ch" == "$target" && "$live_ready" == "true" && "$live_ch" == "$target" && "$live_active" == "true" && -n "$live_rev" && "$live_build" == "$live_rev" ]]; then
+  if [[ "${FORCE_REDEPLOY:-0}" != "1" && "$cur_ch" == "$target" && "$live_ready" == "true" && "$live_ch" == "$target" && "$live_active" == "true" && -n "$live_rev" && "$live_build" == "$live_rev" ]]; then
     echo "目标渠道 [$target]（修订 $live_rev）已处于活动状态且主域名核对一致，无需重复切换。"
     exit 0
   fi
@@ -214,7 +214,7 @@ AUTO_SEED: "false"
 AUTO_MIGRATE: "false"
 MIGRATE_ONLY: "false"
 COOKIE_SECURE: "true"
-MIJIA_TRANSPORT: "disabled"
+MIJIA_TRANSPORT: "${MIJIA_TRANSPORT:-cloud}"
 STATIC_DIR: "public"
 SQL_DIR: "sql"
 DB_MAX_CONNS: "10"
