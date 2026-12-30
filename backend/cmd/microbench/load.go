@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -68,6 +69,7 @@ type loadSummary struct {
 	DeviceFailures int                `json:"expectedDeviceFailures"`
 	FailureLatency latency            `json:"deviceFailureMs"`
 	Conflict       int                `json:"conflicts"`
+	Reasons        map[string]int     `json:"conflictReasons"`
 	Unexpected     int                `json:"unexpected"`
 	HTTP           map[int]int        `json:"httpStatus"`
 	PerHome        []int              `json:"requestsPerHome"`
@@ -83,10 +85,39 @@ type loadSummary struct {
 
 type observation struct {
 	home, server                   int
-	op                             string
+	op, reason                     string
 	status, bytes                  int
 	success, conflict, unavailable bool
 	elapsed                        time.Duration
+}
+
+// Only label recognized refusals. Unknown responses never copy names,
+// device details, timestamps or other free text into measurement reports.
+func conflictReason(body []byte) string {
+	var problem struct {
+		Error struct{ Code, Message string }
+	}
+	if json.Unmarshal(body, &problem) != nil || problem.Error.Code != "CONFLICT" {
+		return ""
+	}
+	switch problem.Error.Message {
+	case "设备正在处理另一项操作或绑定已变更，请先刷新":
+		return "busyOrRebound"
+	case "设备已有较新的操作，旧请求已跳过":
+		return "superseded"
+	case "设备状态已变化，请刷新并重新确认":
+		return "staleState"
+	case "设备调节队列已满，请稍后刷新并重新确认":
+		return "queueFull"
+	case "设备调节等待超时，请刷新并重新确认":
+		return "waitExpired"
+	case "请求号已被使用，请核对原操作":
+		return "reusedID"
+	}
+	if strings.HasPrefix(problem.Error.Message, "设备正在使用，保护期至 ") {
+		return "protected"
+	}
+	return "other"
 }
 
 func (s *scenario) request(ctx context.Context, i int) observation {
@@ -117,8 +148,8 @@ func (s *scenario) request(ctx context.Context, i int) observation {
 		o.success = confirmed(r, cmd)
 		o.unavailable = s.result.Config.Failures && unavailable(r)
 		if r.status == 409 {
-			var problem struct{ Error struct{ Code string } }
-			o.conflict = json.Unmarshal(r.body, &problem) == nil && problem.Error.Code == "CONFLICT"
+			o.reason = conflictReason(r.body)
+			o.conflict = o.reason != ""
 		}
 		return o
 	}
@@ -152,7 +183,7 @@ func (s *scenario) request(ctx context.Context, i int) observation {
 }
 
 func (s *scenario) load(ctx context.Context, c config) loadSummary {
-	stats := loadSummary{HTTP: map[int]int{}, Failures: map[string]int{}, PerHome: make([]int, c.Homes), Operations: map[string]latency{}}
+	stats := loadSummary{Reasons: map[string]int{}, HTTP: map[int]int{}, Failures: map[string]int{}, PerHome: make([]int, c.Homes), Operations: map[string]latency{}}
 	var all, reads, writes, rejected, deviceFailures histogram
 	perOp := map[string]*histogram{}
 	jobs := make(chan int)
@@ -224,6 +255,7 @@ func (s *scenario) load(ctx context.Context, c config) loadSummary {
 			deviceFailures.add(o.elapsed)
 		case o.conflict:
 			stats.Conflict++
+			stats.Reasons[o.reason]++
 			rejected.add(o.elapsed)
 		default:
 			stats.Unexpected++
