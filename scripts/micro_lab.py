@@ -253,9 +253,57 @@ class Lab:
             match = re.match(r"([0-9.]+)\s*([a-zA-Z]+)", raw)
             return round(float(match[1]) * {"B": 2**-20, "KiB": 2**-10, "MiB": 1, "GiB": 1024}[match[2]], 3)
         rows = [line.split("|") for line in raw.splitlines()]
+        require(len(rows) == len(pair), "Incomplete resource sample")
+        # Disposable network, one IP per replica. Keep only the counts, sorted
+        # independently of Docker's stats output, without recording addresses.
+        pools = json.loads(self.sql("""SELECT COALESCE(json_agg(n ORDER BY n DESC),'[]')
+            FROM (SELECT count(*) n FROM pg_stat_activity WHERE application_name LIKE 'smart-home-%'
+                  GROUP BY client_addr) clients"""))
+        require(len(pools) <= len(pair), "Unexpected application clients")
+        pools.extend([0] * (len(pair) - len(pools)))
         return {"memoryMiB": [mib(x[0]) for x in rows],
                 "cpuPercent": [float(x[1].rstrip("%")) for x in rows],
-                "connections": int(self.sql("SELECT count(*) FROM pg_stat_activity WHERE application_name LIKE 'smart-home-%'"))}
+                "connections": sum(pools), "poolSizesDescending": pools}
+
+
+def audit_writes(lab, result):
+    # This fixture only issues simulated brightness writes. The initial
+    # catalog value is 0. History omits successful writes of the same value.
+    # Compare the entire ordered series after all HTTP clients have stopped.
+    check = json.loads(lab.sql("""WITH accepted AS (
+        SELECT item_id, applied_value, completed_at, id,
+               lag(applied_value,1,'0'::jsonb) OVER
+                  (PARTITION BY item_id ORDER BY completed_at,id) AS previous
+        FROM command_log WHERE status='ok'
+      ), expected AS (
+        SELECT item_id, jsonb_agg(applied_value ORDER BY completed_at,id) AS levels
+        FROM accepted WHERE applied_value IS DISTINCT FROM previous GROUP BY item_id
+      ), actual AS (
+        SELECT item_id,jsonb_agg(value ORDER BY id) AS levels FROM state_history
+        WHERE capability_key='brightness' GROUP BY item_id
+      ) SELECT json_build_object(
+        'accepted',(SELECT count(*) FROM accepted),
+        'historyChanges',(SELECT count(*) FROM state_history),
+        'pending',(SELECT count(*) FROM command_log WHERE completed_at IS NULL OR receipt_deadline IS NOT NULL),
+        'leased',(SELECT count(*) FROM control_device WHERE lease_owner IS NOT NULL),
+        'incorrectReceipt',(SELECT count(*) FROM command_log c LEFT JOIN item i ON i.id=c.item_id
+          LEFT JOIN app_user u ON u.id=c.created_by WHERE c.household_id IS DISTINCT FROM i.household_id
+          OR c.household_id IS DISTINCT FROM u.household_id OR c.capability_key IS DISTINCT FROM 'brightness'
+          OR CASE WHEN c.status='ok' THEN c.applied_value IS DISTINCT FROM c.target ELSE c.applied_value IS NOT NULL END),
+        'historyMismatch',(SELECT count(*) FROM expected e FULL JOIN actual a USING (item_id)
+          WHERE e.levels IS DISTINCT FROM a.levels),
+        'finalMismatch',(SELECT count(*) FROM item i LEFT JOIN expected e ON e.item_id=i.id
+          LEFT JOIN capability_state s ON s.item_id=i.id AND s.capability_key='brightness'
+          WHERE s.value IS DISTINCT FROM COALESCE(e.levels->-1,'0'::jsonb)))"""))
+    # One successful replay batch and two cross-replica markers per home
+    # outside the measured load, plus the optional fault verification series.
+    expected = (result["load"]["successfulWriteMs"]["n"] + 3 * result["config"]["homes"]
+                + (result.get("faultChecks") or {}).get("successfulChanges", 0))
+    require(check["accepted"] == expected and 0 < check["historyChanges"] <= expected,
+            "Successful request and receipt counts disagree")
+    require(not any(check[k] for k in ("pending", "leased", "incorrectReceipt", "historyMismatch", "finalMismatch")),
+            "Receipt, history or final brightness mismatch")
+    return check
 
 
 def bench(args):
@@ -266,6 +314,7 @@ def bench(args):
             opts["image"] = args.image
         pair = lab.pair(args.channel, **opts)
         image_id = docker("inspect", "--format", "{{.Image}}", pair[0].id)
+        require(docker("inspect", "--format", "{{.Image}}", pair[1].id) == image_id, "Replica image drift")
         ports = ",".join(str(app.port) for app in pair)
         command = [binary, "--ports", ports, "--homes", str(args.homes), "--workers", str(args.workers)]
         if args.failures:
@@ -291,11 +340,18 @@ def bench(args):
                     runner.kill()
         result = json.loads(stdout)
         require(bool(samples), "No telemetry")
+        for app in pair:
+            app.wait(True, timeout=5)
+            require(docker("inspect", "--format", "{{.RestartCount}}", app.id) == "0", "Unexpected restart")
         result["container"] = {"image": image_id, "dbImage": PG_IMAGE, "cpuPerApp": 1, "mibPerApp": 512,
+                               "healthyAtEnd": len(pair), "restarts": 0,
+                               "maxSinglePool": max(s["poolSizesDescending"][0] for s in samples),
                                "startupReadyMs": [app.ready_ms for app in pair],
                                "maxAppConnections": max(s["connections"] for s in samples),
                                "maxAppMiB": max(max(s["memoryMiB"]) for s in samples),
                                "samples": samples}
+        if runner.returncode == 0 and result["passed"]:
+            result["writeAudit"] = audit_writes(lab, result)
         Path(args.output).write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(args.channel, args.homes, result["passed"], result.get("failure", ""), result["load"]["requests"],
               result["load"]["successfulReadMs"], result["load"]["successfulWriteMs"], flush=True)
