@@ -1,3 +1,4 @@
+import { currentBuildHeaders, observeBuild, observeConfig } from './buildFence.ts'
 import { fetchApi } from './planSession.ts'
 import { accessSignal, expireSession } from './sessionBoundary.ts'
 
@@ -17,6 +18,8 @@ export type AccessPolicy = {
 }
 
 export type PublicConfig = {
+  buildId?: string
+  agentEnabled?: boolean
   demo: boolean
   version: string
   channel: 'stable' | 'latest'
@@ -90,9 +93,11 @@ async function requestWithResponse<T>(
       ...(unsafe ? { 'X-Requested-With': 'fetch' } : {}),
       ...(init?.body && !(init.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
       ...init?.headers,
+      ...currentBuildHeaders(),
     },
   })
   signal.throwIfAborted()
+  observeBuild(res.headers.get('X-App-Build'))
   if (res.status === 401 && !path.startsWith('/api/auth/') && !path.startsWith('/api/public/')) {
     expireSession()
   }
@@ -123,7 +128,7 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
 /** 取当前会话用户；未登录时抛 401 的 ApiError。 */
 export const getMe = () => request<SessionUser>('/api/auth/me', { signal: AbortSignal.timeout(10_000) })
 
-export const publicConfig = () => request<PublicConfig>('/api/public/config', { signal: AbortSignal.timeout(8000) })
+export const publicConfig = () => request<PublicConfig>('/api/public/config', { signal: AbortSignal.timeout(8000) }).then(observeConfig)
 
 /** 用账号口令换会话 Cookie。 */
 export const login = (username: string, password: string) =>
