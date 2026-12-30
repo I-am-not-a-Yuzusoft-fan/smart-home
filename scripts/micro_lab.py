@@ -157,7 +157,7 @@ class Lab:
                       "-v", "ON_ERROR_STOP=1", "-d", "micro", *options,
                       data=Path(__file__).with_name(file).read_bytes())
 
-    def prepare(self, channel, image=None, concurrent=False):
+    def prepare(self, channel, image=None, parallel=False):
         """Initialize with the owner, then serve with a non-owner login."""
         if channel in self.prepared:
             return
@@ -166,7 +166,7 @@ class Lab:
         def migrate(_):
             job = self.start(channel, wait=False, image=image, migration=True)
             require(docker("wait", job, timeout=90) == "0", "Migration job failed")
-        if concurrent:
+        if parallel:
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
                 list(executor.map(migrate, range(2)))
         else:
@@ -222,7 +222,7 @@ class Lab:
         return instance
 
     def pair(self, channel, **options):
-        self.prepare(channel, options.get("image"), concurrent=True)
+        self.prepare(channel, options.get("image"), parallel=True)
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             pair = list(pool.map(lambda _: self.start(channel, **options), range(2)))
         if channel == "latest":

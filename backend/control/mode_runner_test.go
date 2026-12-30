@@ -174,10 +174,14 @@ func TestModeRunnerAdvanceSkipsAlreadyCompletedNode(t *testing.T) {
 	q := storegen.New(pool)
 	leaveModeID := uuid.MustParse("00000000-0000-4000-8000-000000000502")
 	adminID := uuid.MustParse("00000000-0000-4000-8000-000000000001")
-	mode, err := runner.GetMode(context.Background(), leaveModeID)
+	// Use a real admission snapshot. A bare mode definition does not prove
+	// which device bindings were authorized when a run started.
+	origin := control.NewModeRunner(pool, cmdInner, nil)
+	original, err := origin.StartWithRequest(context.Background(), leaveModeID, adminID, "manual", control.StartRequest{ConfirmHousehold: true})
 	if err != nil {
-		t.Fatalf("GetMode 失败: %v", err)
+		t.Fatalf("StartWithRequest 失败: %v", err)
 	}
+	waitRunDone(t, origin, uuid.UUID(original.Run.ID.Bytes), 5*time.Second)
 
 	runID := uuid.New()
 	now := time.Now()
@@ -185,7 +189,7 @@ func TestModeRunnerAdvanceSkipsAlreadyCompletedNode(t *testing.T) {
 		ID:                 pgtype.UUID{Bytes: runID, Valid: true},
 		ModeID:             pgtype.UUID{Bytes: leaveModeID, Valid: true},
 		Status:             control.RunStatusRunning,
-		DefinitionSnapshot: mode.Definition,
+		DefinitionSnapshot: original.Run.DefinitionSnapshot,
 		TriggeredBy:        pgtype.UUID{Bytes: adminID, Valid: true},
 		Source:             "manual",
 		StartedAt:          pgtype.Timestamptz{Time: now, Valid: true},

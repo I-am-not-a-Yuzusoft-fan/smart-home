@@ -379,6 +379,9 @@ func (r *ModeRunner) Advance(ctx context.Context, runID uuid.UUID) error {
 	if err = json.Unmarshal(detail.Run.DefinitionSnapshot, &def); err != nil {
 		return err
 	}
+	if def.Targets == nil {
+		return r.endOutstanding(ctx, runID, RunStatusFailed, "历史场景缺少设备版本，请重新预览后执行")
+	}
 	actor := uuid.UUID(detail.Run.TriggeredBy.Bytes)
 	if !detail.Run.TriggeredBy.Valid || actor == uuid.Nil {
 		return ErrForbidden

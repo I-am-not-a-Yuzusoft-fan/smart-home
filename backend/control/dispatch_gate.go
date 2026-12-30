@@ -60,9 +60,8 @@ func (h *Handler) checkDispatch(ctx context.Context, c Command, d commandItem, c
         AND ($7::uuid IS NULL OR EXISTS(
           SELECT 1 FROM run r WHERE r.id=$7 AND r.household_id=i.household_id AND r.triggered_by=a.id
             AND r.status='running' AND (r.deadline_at IS NULL OR r.deadline_at>clock_timestamp())
-            AND CASE WHEN r.definition_snapshot ? '_controlTargets'
-                 THEN r.definition_snapshot->'_controlTargets'->>(i.id::text)=$6
-                 ELSE r.deadline_at IS NULL AND r.request_id IS NULL AND i.updated_at<=r.started_at END))
+            AND r.definition_snapshot->'_controlTargets'->>(i.id::text)=$6
+          FOR SHARE OF r NOWAIT))
         AND ($8::timestamptz IS NULL OR EXISTS(
           SELECT 1 FROM capability_state s WHERE s.item_id=i.id AND s.capability_key=$9 AND s.updated_at=$8))
     )`, c.ItemID, store.HouseholdFrom(ctx), claim.owner, c.CreatedBy, (h.timeout + finishTimeout).Milliseconds(),
