@@ -80,14 +80,15 @@ func (h *Handler) permit(ctx context.Context, tx pgx.Tx, c Command, d commandIte
 	}
 	var offAt pgtype.Timestamptz
 	err := tx.QueryRow(ctx, `INSERT INTO control_device(item_id,lease_owner,lease_until,last_attempt_at)
- SELECT i.id,$3,clock_timestamp()+$4*interval '1 millisecond',clock_timestamp()
- FROM item i WHERE i.id=$1 AND i.household_id=$2 AND i.updated_at=$5
+ SELECT i.id,$5,clock_timestamp()+$6*interval '1 millisecond',clock_timestamp()
+ FROM item i WHERE i.id=$1 AND i.household_id=$2 AND i.updated_at=$7
+ AND (NOT $8::boolean OR NOT EXISTS (`+earlierAdjustments+`))
  ON CONFLICT(item_id) DO UPDATE SET lease_owner=excluded.lease_owner,
   lease_until=excluded.lease_until,last_attempt_at=excluded.last_attempt_at
  WHERE control_device.lease_owner IS NULL OR control_device.lease_until<clock_timestamp()
- RETURNING last_off_at`, c.ItemID, hh, t.owner, leaseMS, d.updatedAt).Scan(&offAt)
+ RETURNING last_off_at`, c.ItemID, hh, t.intentAt, t.receiptID, t.owner, leaseMS, d.updatedAt, canWaitForAdjustment(c, d)).Scan(&offAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return conflict("设备正在处理另一项操作或绑定已变更，请先刷新")
+		return errDeviceBusy
 	}
 	if err != nil {
 		return err
