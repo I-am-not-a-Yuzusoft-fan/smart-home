@@ -32,6 +32,11 @@ def docker(*args, data=None, env=None, timeout=120, binary=False):
     # passwords are never interpolated into command lines.
     result = subprocess.run(["docker", *args], input=data, capture_output=True,
                             env=env, timeout=timeout, check=False)
+    if args[0] == "logs":
+        # A process can write secrets to either stream, including on panic.
+        # Never include raw log text in a failing test's error message.
+        require(result.returncode == 0, "Could not inspect container output")
+        return (result.stdout + b"\n" + result.stderr).decode("utf8", errors="replace")
     if result.returncode:
         raise RuntimeError("Docker step failed (" + args[0] + "): " +
                            result.stderr.decode("utf8", errors="replace")[:320])
@@ -126,7 +131,7 @@ class Lab:
             docker("network", "rm", self.network)
 
     def run(self, options, variables, image):
-        opts = ["run", "-d", "--network", self.group, "--label", "smart-home.lab=" + self.group]
+        opts = ["run", "-d", "--pull", "never", "--network", self.group, "--label", "smart-home.lab=" + self.group]
         for name in variables:
             opts.extend(["--env", name])
         cid = docker(*opts, *options, image, env={**os.environ, **variables})
@@ -149,12 +154,12 @@ class Lab:
                 time.sleep(.4)
         raise RuntimeError("PostgreSQL unavailable")
 
-    def admin_script(self, file, **names):
+    def admin_script(self, file, database="micro", **names):
         options = []
         for key, value in names.items():
             options.extend(["-v", key + "=" + value])
         return docker("exec", "-i", self.db, "psql", "-U", "postgres", "-XAtq",
-                      "-v", "ON_ERROR_STOP=1", "-d", "micro", *options,
+                       "-v", "ON_ERROR_STOP=1", "-d", database, *options,
                       data=Path(__file__).with_name(file).read_bytes())
 
     def prepare(self, channel, image=None, parallel=1):
@@ -182,6 +187,9 @@ class Lab:
 
     def start(self, channel, group=None, failure_rate="0", wait=True, database="micro", image=None, migration=False):
         require(channel in ("stable", "latest"), "Unexpected channel")
+        if database != "micro":
+            require(database == "recovery" and not migration and channel in self.prepared,
+                    "Recovery uses the restored schema and existing runtime login")
         tag = image or "smart-home-local:" + channel
         require(re.fullmatch("smart-home-local:[a-z0-9.-]+", tag), "Use a locally built lab image")
         # Fail before docker run if a tag is absent. Never fetch a project image.
@@ -201,7 +209,7 @@ class Lab:
           "K_SERVICE": "local-simulation", "K_REVISION": channel + "-" + self.group,
         }
         start = time.monotonic()
-        cid = self.run(["--pull", "never", "--publish", "127.0.0.1::8080",
+        cid = self.run(["--publish", "127.0.0.1::8080",
                         "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                         "--cpus=1", "--memory=512m"], env, tag)
         if not wait:
@@ -233,10 +241,10 @@ class Lab:
             server.wait(True)
         return pair
 
-    def activate(self, target):
+    def activate(self, target, database="micro"):
         require(target in ("stable", "latest", "paused"), "Invalid activation")
-        current = self.sql("SELECT active_channel FROM deployment_guard WHERE singleton")
-        self.admin_script("switch_channel.sql", group_id=self.group, **{"from": current, "to": target})
+        current = self.sql("SELECT active_channel FROM deployment_guard WHERE singleton", database)
+        self.admin_script("switch_channel.sql", database=database, group_id=self.group, **{"from": current, "to": target})
 
     def sample(self, pair):
         ids = [app.id for app in pair]
