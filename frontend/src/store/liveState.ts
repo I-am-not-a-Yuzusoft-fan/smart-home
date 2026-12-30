@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import type { Run, RunStatus, RunStepStatus } from '../api/client.ts'
+import type { CapabilityState, Run, RunStatus, RunStepStatus } from '../api/client.ts'
 
 /** 一条设备状态。字段名与 04-详细设计说明书 §3.2 的封套一致。 */
 export type LiveState = {
@@ -32,6 +32,7 @@ type LiveStore = {
   latestRunId: string | null
   connected: boolean
   lastSeq: number | null
+  reconcileItemStates: (itemId: string, readings: CapabilityState[]) => void
   applyEnvelope: (envelope: { seq: number; type: string; payload: unknown }) => void
   seedRun: (run: Run) => void
   setConnected: (connected: boolean) => void
@@ -39,6 +40,14 @@ type LiveStore = {
 }
 
 const keyOf = (itemId: string, capabilityKey: string) => `${itemId}:${capabilityKey}`
+
+// HTTP 回读与 WS 可交错到达。Date.parse 只保留毫秒，继续比较亚毫秒部分，原文用于下次条件写入。
+function newest(previous: LiveState | undefined, incoming: LiveState) {
+  if (!previous || previous.ts === incoming.ts) return incoming
+  const delta = Date.parse(previous.ts) - Date.parse(incoming.ts)
+  const tail = (ts: string) => (ts.match(/\.(\d+)/)?.[1] ?? '').padEnd(9, '0').slice(3)
+  return delta > 0 || (delta === 0 && tail(previous.ts) > tail(incoming.ts)) ? previous : incoming
+}
 
 // 浏览器会把握手阶段的 401 与普通网络中断都表现为异常关闭。
 // 由当前工作台复核身份，避免对已过期的会话持续建立新连接。
@@ -57,6 +66,17 @@ export const useLiveStore = create<LiveStore>((set, get) => ({
   lastSeq: null,
   setConnected: (connected) => set({ connected }),
   reset: () => set({ connected: false, states: {}, lastChange: undefined, runSteps: {}, runStatuses: {}, latestRunId: null, lastSeq: null }),
+  reconcileItemStates: (itemId, readings) => set((store) => {
+    const states = { ...store.states }
+    for (const row of readings) {
+      if (row.itemId !== itemId || !row.updatedAt) continue
+      const key = keyOf(itemId, row.capabilityKey)
+      states[key] = newest(states[key], {
+        itemId, capabilityKey: row.capabilityKey, value: row.value, source: row.source, ts: row.updatedAt,
+      })
+    }
+    return { states }
+  }),
   seedRun: (run) =>
     set((store) => {
       const existing = store.runSteps[run.id] ?? {}
@@ -83,11 +103,14 @@ export const useLiveStore = create<LiveStore>((set, get) => ({
     if (envelope.type === 'snapshot') {
       const payload = envelope.payload as { states?: LiveState[] }
       const states = payload.states ?? []
-      set({
+      set((store) => ({
         lastSeq: envelope.seq,
         lastChange: undefined,
-        states: Object.fromEntries(states.map((s) => [keyOf(s.itemId, s.capabilityKey), s])),
-      })
+        states: Object.fromEntries(states.map((s) => {
+          const key = keyOf(s.itemId, s.capabilityKey)
+          return [key, newest(store.states[key], s)]
+        })),
+      }))
       return
     }
     if (envelope.type !== 'state' && envelope.type !== 'run_step') return
@@ -98,10 +121,15 @@ export const useLiveStore = create<LiveStore>((set, get) => ({
     }
     if (envelope.type === 'state') {
       const state = envelope.payload as LiveState
+      const key = keyOf(state.itemId, state.capabilityKey)
+      if (newest(get().states[key], state) !== state) {
+        set({ lastSeq: envelope.seq })
+        return
+      }
       set((store) => ({
         lastSeq: envelope.seq,
         lastChange: state,
-        states: { ...store.states, [keyOf(state.itemId, state.capabilityKey)]: state },
+        states: { ...store.states, [key]: state },
       }))
       return
     }

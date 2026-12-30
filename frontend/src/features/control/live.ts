@@ -4,6 +4,18 @@ import type { LiveState } from '../../store/liveState.ts'
 /** 只读传感器的过期窗口（毫秒）：超过此时长未更新则标为不可用，绝不展示过期读数。 */
 export const STALE_WINDOW_MS = 60_000
 
+type Reading = { value: unknown; ts?: string }
+export type ControlDraft = { base: Reading; value: unknown }
+
+/** 连调只改目标。即使值相同，其他人更新过的版本也应由用户重新确认。 */
+export function editControlDraft(previous: ControlDraft | undefined, value: unknown, reading: Reading): ControlDraft {
+  return { base: previous?.base ?? reading, value }
+}
+
+export function draftNeedsReview(draft: ControlDraft, reading: Reading) {
+  return draft.base.ts !== reading.ts || draft.base.value !== reading.value
+}
+
 const optionLabel = (capability: Capability, value: unknown): string => {
   if (!capability.options) return String(value)
   return capability.options.find((option) => option.value === value)?.label ?? String(value)
@@ -101,7 +113,7 @@ export function liveValuesFor(
   const values: Record<string, unknown> = {}
   for (const capability of type?.capabilities ?? []) {
     const state = states[`${itemId}:${capability.key}`]
-    if (!state || !hasReading(capability, state.value)) continue
+    if (!state || state.source === 'timeout' || !hasReading(capability, state.value)) continue
     if (isCapabilityStale(capability, state.ts, nowMs)) continue
     values[capability.key] = state.value
   }

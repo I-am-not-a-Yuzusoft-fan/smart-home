@@ -3,6 +3,23 @@ import { ApiError } from '../../api/client.ts'
 import { dispatchWithFreshRequestId, retryFailedCommand } from './retry.ts'
 
 describe('回执丢失后重试', () => {
+  it('核对到超时记录，即使数值相同也不能显示已确认或追加写入', async () => {
+    const send = vi.fn().mockRejectedValue(new Error('断线'))
+    const first = await dispatchWithFreshRequestId('a', 'on', '开关', true, send, () => 'one', 'v1')
+    if (first.ok) throw Error('应为待核实')
+    const check = await retryFailedCommand(first.failed, send, async () => [
+      { itemId: 'a', capabilityKey: 'on', updatedAt: 'v1', source: 'timeout', value: true },
+    ])
+    expect(check).toMatchObject({ ok: false, failed: { unknown: true } })
+    expect(send).toHaveBeenCalledOnce()
+  })
+  it('409 必须重新核对，不能走丢失回执的重传路径', async () => {
+    const send = vi.fn().mockRejectedValue(new ApiError(409, 'CONFLICT', '设备处于启停保护中'))
+    const result = await dispatchWithFreshRequestId('a', 'brightness', '亮度', 70, send, () => 'one', 'v1')
+    expect(result).toMatchObject({ ok: false, failed: { conflict: true, unknown: false, message: '设备处于启停保护中' } })
+    if (!result.ok) await retryFailedCommand(result.failed, send, async () => [])
+    expect(send).toHaveBeenCalledOnce()
+  })
   it('重传前核对当前读数，复用原请求号，防止二次执行', async () => {
     const send = vi.fn().mockRejectedValueOnce(new Error('设备响应超时')).mockResolvedValueOnce({ status: 'ok' })
     const first = await dispatchWithFreshRequestId('lamp', 'on', '开关', true, send, () => 'req-old', 't1')

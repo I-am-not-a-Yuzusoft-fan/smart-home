@@ -16,10 +16,10 @@ type Props = {
   admin: boolean
   connected: boolean
   zone: string
-  refreshId: string
+  commandPending: boolean
 }
 
-export default function SafetyPanel({ item, type, writable, admin, connected, zone, refreshId }: Props) {
+export default function SafetyPanel({ item, type, writable, admin, connected, zone, commandPending }: Props) {
   const [monitor, setMonitor] = useState<SafetyStatus>()
   const [error, setError] = useState('')
   const [changeError, setChangeError] = useState('')
@@ -51,11 +51,11 @@ export default function SafetyPanel({ item, type, writable, admin, connected, zo
   }, [item.id])
 
   useEffect(() => {
-    if (saving || !connected) return
+    if (saving || !connected || commandPending) return
     void load()
     const timer = window.setInterval(() => { if (!document.hidden) void load() }, 30_000)
     return () => { ++generation.current; window.clearInterval(timer) }
-  }, [connected, load, saving, refreshId])
+  }, [connected, load, saving, commandPending])
 
   async function change(capabilityKey: string, duration: number, simulatedOccupied?: boolean) {
     if (saving || !connected || !capabilityKey) return

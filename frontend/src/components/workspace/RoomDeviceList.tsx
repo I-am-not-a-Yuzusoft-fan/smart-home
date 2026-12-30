@@ -1,10 +1,11 @@
-import { randomId } from '../../lib/randomId.ts'
 import { Heart, PencilRuler, Search, Sparkles, Type } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { sendItemCommand, type Item, type ItemType, type Room, type SessionUser } from '../../api/client.ts'
 import { canWrite, sensitive } from '../../features/access/access.ts'
 import { liveValuesFor, stampedSummary } from '../../features/control/live.ts'
+import { reviewConflict, usePendingCommands, withDeviceCommand } from '../../features/control/pending.ts'
+import { dispatchWithFreshRequestId } from '../../features/control/retry.ts'
 import { useNow } from '../../features/control/useNow.ts'
 import { deviceReady } from '../../features/device/binding.ts'
 import { ItemIcon } from '../../lib/icons.tsx'
@@ -63,7 +64,8 @@ export default function RoomDeviceList({
 
   const [q, setQ] = useState('')
   const [filterMode, setFilterMode] = useState<FilterMode>('all')
-  const [togglingId, setTogglingId] = useState<string | null>(null)
+  const pending = usePendingCommands((s) => s.byItem)
+  const conflicts = usePendingCommands((s) => s.conflicts)
   const liveStates = useLiveStore((s) => s.states)
   const nowMs = useNow()
 
@@ -110,21 +112,16 @@ export default function RoomDeviceList({
   }, [devices, roomNameByHash])
 
   async function quickToggle(item: Item, capKey: string, nextValue: boolean) {
-    if (!connected || sensitive(item) || !canWrite(user, item, capKey, Date.now()) || togglingId) return
-    setTogglingId(item.id)
-    try {
-      await sendItemCommand(item.id, {
-        capabilityKey: capKey,
-        value: nextValue,
-        requestId: randomId(),
-        expectedUpdatedAt: liveStates[item.id + ':' + capKey]?.ts,
-      })
-      toast.success(`${item.name} 已${nextValue ? '开启' : '关闭'}`)
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message + ' 请先在详情核对最新设备状态。' : '请先核对最新设备状态。')
-    } finally {
-      setTogglingId(null)
-    }
+    if (!connected || sensitive(item) || !canWrite(user, item, capKey, Date.now()) || pending[item.id] || conflicts[item.id]) return
+    const stamp = liveStates[item.id + ':' + capKey]?.ts
+    if (!stamp) return
+    await withDeviceCommand(item.id, '开关', async (signal) => {
+      const result = await dispatchWithFreshRequestId(item.id, capKey, '开关', nextValue, sendItemCommand, undefined, stamp)
+      if (!result.ok && result.failed.conflict) await reviewConflict(item.id, result.failed, signal)
+      if (signal.aborted) return
+      if (result.ok) toast.success(`${item.name} 已${nextValue ? '开启' : '关闭'}`)
+      else toast.error(`${item.name} · ${result.failed.message} 请先在详情核对最新设备状态。`)
+    })
   }
 
   return (
@@ -229,6 +226,8 @@ export default function RoomDeviceList({
                     const known = powerCap && typeof vals[powerCap.key] === 'boolean'
                     const quick = powerCap && !sensitive(dev) && canWrite(user, dev, powerCap.key, nowMs)
                     const selected = dev.id === selectedItemId
+                    const active = pending[dev.id]
+                    const conflict = conflicts[dev.id]
                     const title = group.label + ' ' + dev.name
                     const saved = favorites.includes(dev.id)
                     return (
@@ -257,6 +256,10 @@ export default function RoomDeviceList({
                               {!connected && ready ? '缓存 · ' : ''}{summary || typ?.name || dev.typeKey}
                             </span>
                             {time && <span className={cn('block tabular-nums text-text-muted', large ? 'text-sm' : 'text-[11px]')} title="状态更新时间">{time}</span>}
+                            {active && <span role="status" className="block text-xs text-accent">
+                              {active.label} · {nowMs - active.startedAt >= 3000 ? '仍在等待确认，请勿重复操作' : '正在等待确认'}
+                            </span>}
+                            {conflict && <span className="block text-xs text-status-warning">操作冲突，点此核对详情</span>}
                           </span>
                         </button>
                         <Button variant="ghost" size="icon" className={cn('min-h-8 min-w-8', saved ? 'text-accent' : 'text-text-muted')}
@@ -266,7 +269,7 @@ export default function RoomDeviceList({
                         {quick && known && (
                           <button type="button" role="switch" aria-checked={isOn}
                             aria-label={`${title} 开关`} title={`${isOn ? '关闭' : '开启'}${dev.name}`}
-                            disabled={!connected || !!togglingId}
+                            disabled={!connected || !!active || !!conflict || !liveStates[dev.id + ':' + powerCap.key]?.ts}
                             onClick={() => void quickToggle(dev, powerCap.key, !isOn)}
                             className="flex h-11 min-w-11 cursor-pointer items-center justify-center rounded-md focus-visible:outline-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-50"
                           >

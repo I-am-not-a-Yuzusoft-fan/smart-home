@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { ApiError, type CommandInput, type Item, type ItemType, type Mode, type ModeNode, type SessionUser } from '../../api/client.ts'
 import { canRunWhole, closeLamp, individualLamps, lampIssue, occupiedRooms, readLamp } from './departure.ts'
+import { withDeviceCommand } from '../control/pending.ts'
 
 const user: SessionUser = { id: 'u', username: 'u', displayName: '用户', role: 'member', householdId: 'h' }
 const lamp: Item = { id: 'light', typeKey: 'lamp', kind: 'device', roomHash: 'r1', roomName: '卧室', name: '床头灯', x: 1, y: 1, rotation: 0 }
@@ -29,6 +30,14 @@ function fixture() {
 }
 
 describe('离家逐项确认', () => {
+  it('同一台灯已有列表或详情操作时，离家入口不得追加关灯命令', async () => {
+    const { request, service, send } = fixture()
+    await withDeviceCommand(lamp.id, '开关', async () => {
+      const result = await closeLamp(request, service)
+      expect(result.message).toContain('未下发')
+    })
+    expect(send).not.toHaveBeenCalled()
+  })
   it('完整场景按动作逐项确认，等待不算动作，未知、有人或未确认时不运行', () => {
     const effects = [{}, { delay: true }, {}]
     expect(canRunWhole('unknown', [], effects, [0, 2])).toBe(false)

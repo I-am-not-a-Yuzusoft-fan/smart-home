@@ -175,15 +175,38 @@ def restore(lab, source, admin, cookie, guest, lamp, passwords, sensitive):
     start = time.monotonic()
     lab.sql("CREATE DATABASE recovery")
     docker("exec", "-i", lab.db, "pg_restore", "-U", "postgres", "-d", "recovery",
-           "--exit-on-error", "--single-transaction", data=backup)
+           "--exit-on-error", "--single-transaction", "--no-owner", "--no-privileges", data=backup)
     restore_ms = millis(start)
     require(fingerprint(lab, "recovery") == snapshot, "Recovered data fingerprint differs")
     quarantine_copy(lab, snapshot, acl, revision)
+    # No privileges travel from the backup to the restored service. The grant
+    # must fail closed on an incorrect database, group or privileged login.
+    names = {"database": "recovery", "group_id": lab.group,
+             "target_db": "recovery", "runtime_role": "local_app"}
+    for invalid in ({"group_id": lab.group + "-other"}, {"target_db": "micro"}, {"runtime_role": "postgres"}):
+        try:
+            lab.admin_script("grant_runtime.sql", **{**names, **invalid})
+        except RuntimeError:
+            require(lab.sql("SELECT NOT has_table_privilege('local_app','app_user','select')", "recovery") == "t",
+                    "Recovery granted access before validation")
+        else:
+            raise RuntimeError("Runtime grant did not check its deployment scope")
+    lab.grant_runtime("recovery")
     verified_ms = millis(start)
     restored = lab.start("stable", database="recovery")
     restored.wait(False)
     expect(restored, 503, "/api/items", cookie=cookie)
     expect(source, 503, "/api/items", cookie=cookie)
+    # Both copies share a group and are paused. The group alone cannot
+    # prevent a mistaken activation against the source connection.
+    try:
+        lab.admin_script("switch_channel.sql", database="micro", group_id=lab.group, target_db="recovery",
+                         **{"from": "paused", "to": "stable"})
+    except RuntimeError:
+        source.wait(False)
+        restored.wait(False)
+    else:
+        raise RuntimeError("Cutover accepted the wrong database within this group")
     # The SQL script never opens service. Here only the private test copy is
     # activated, after checking the fixture's ACL against the known snapshot.
     lab.activate("stable", database="recovery")
@@ -242,6 +265,7 @@ def restore(lab, source, admin, cookie, guest, lamp, passwords, sensitive):
             "restoreVerifyMs": verified_ms, "restoreToReadWriteMs": business_ms, "exerciseMs": millis(start),
             "fingerprintMatched": True, "recoveredInQuarantine": True, "groupAndDatabaseGuards": True,
             "oldSessionsRefused": 3, "oldInvitesAndPairingRefused": True, "replacementInviteUsed": True,
+            "runtimeRegranted": True, "unsafeGrantsRefused": 3, "wrongDatabaseCutoverBlocked": True,
             "aclPreserved": True, "readOnlyThenRevoked": True, "modelSettingReadable": True,
             "agentApprovalsCleared": True, "agentNotePreserved": True, "runningSceneCancelled": True,
             "oldPreviewAndReceiptNotReplayed": True, "readWriteVerified": True, "endedPaused": True}
@@ -296,8 +320,20 @@ def exercise(report):
         start = time.monotonic()
         lab.prepare("stable", parallel=6)
         report["coldMigration"] = {"jobs": 6, "elapsedMs": millis(start)}
+        # New group: both compatible schemas and runtime grants before
+        # opening either application revision. Upgrade: pause the old writer
+        # across the first Agent migration and its additional privileges.
+        lab.prepare("latest")
         blue, blue_two = lab.pair("stable")
         isolated, report["upgrade"] = upgrade_previous(other)
+        other.activate("paused")
+        isolated.wait(False)
+        expect(isolated, 503, "/api/items")
+        other.prepare("latest")
+        isolated.wait(False)
+        other.activate("stable")
+        isolated.wait(True)
+        report["upgrade"]["pausedAgentMigration"] = True
         report["stableColdStartMs"] = [blue.ready_ms, blue_two.ready_ms]
         report["runtimeNoDDLOrCutover"] = True
         require(lab.sql("SELECT count(*) FROM app_user") == "0", "Production seeded demo users")

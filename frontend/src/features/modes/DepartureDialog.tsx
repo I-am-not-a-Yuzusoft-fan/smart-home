@@ -8,6 +8,7 @@ import {
 import { Button } from '../../components/ui/button.tsx'
 import { useLiveStore } from '../../store/liveState.ts'
 import { useNow } from '../control/useNow.ts'
+import { usePendingCommands } from '../control/pending.ts'
 import {
   canRunWhole, closeLamp, individualLamps, lampIssue, occupiedRooms, readLamp,
   type Choice, type DepartureResult, type Presence,
@@ -34,6 +35,7 @@ export default function DepartureDialog({ mode, user, items, types, running, onR
   const request = useRef<AbortController | null>(null)
   const states = useLiveStore((s) => s.states)
   const connected = useLiveStore((s) => s.connected)
+  const { byItem, conflicts } = usePendingCommands()
   const now = useNow(1000)
   const lamps = individualLamps(mode, items, types)
   const impact = impactOf(mode, items, types)
@@ -120,7 +122,8 @@ export default function DepartureDialog({ mode, user, items, types, running, onR
             {lamps.map((lamp) => {
               const choice = choices[lamp.id]
               const result = results[lamp.id]
-              const issue = lampIssue(lamp, user, states, occupied, now, choice)
+              const issue = byItem[lamp.id] ? '正在等待其他操作完成' : conflicts[lamp.id]
+                ? '操作冲突，请先查看设备详情' : lampIssue(lamp, user, states, occupied, now, choice)
               const name = lamp.roomName + ' · ' + lamp.name
               return <div className="space-y-2 rounded-md border border-border-default p-3" key={lamp.id}>
                 <p className="break-words font-medium">{name} · {result ? '关灯' : issue || '开启 → 关闭'}</p>

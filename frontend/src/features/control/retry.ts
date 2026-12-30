@@ -9,6 +9,7 @@ export type FailedCommand = {
   failedRequestId: string
   message: string
   unknown: boolean
+  conflict?: boolean
   previousTimestamp?: string
   startedAt: number
 }
@@ -31,12 +32,13 @@ export async function dispatchWithFreshRequestId(
     await send(itemId, { capabilityKey, value, requestId, expectedUpdatedAt: previousTimestamp })
     return { ok: true, requestId }
   } catch (e) {
-    const unknown = !(e instanceof ApiError) || ['DEVICE_TIMEOUT', 'INTERNAL', 'BAD_RESPONSE'].includes(e.code)
+    const conflict = e instanceof ApiError && e.status === 409
+    const unknown = !conflict && (!(e instanceof ApiError) || ['DEVICE_TIMEOUT', 'INTERNAL', 'BAD_RESPONSE'].includes(e.code))
     const cause = e instanceof Error ? e.message : '设备命令执行失败'
     return {
       ok: false,
       failed: {
-        itemId, capabilityKey, capabilityName, value, failedRequestId: requestId, unknown, previousTimestamp, startedAt,
+        itemId, capabilityKey, capabilityName, value, failedRequestId: requestId, unknown, conflict, previousTimestamp, startedAt,
         message: unknown ? '结果待核实。' + cause : cause,
       },
     }
@@ -49,7 +51,7 @@ export async function retryFailedCommand(
   send: SendCommandFn,
   read: (itemId: string) => Promise<CapabilityState[]> = listItemStates,
 ): Promise<Attempt> {
-  if (!failed.unknown) return { ok: false, failed }
+  if (!failed.unknown || failed.conflict) return { ok: false, failed }
   const stop = (message: string, keep = false): Attempt => ({ ok: false, failed: { ...failed, message, unknown: keep } })
   let states: CapabilityState[]
   try {
@@ -58,7 +60,9 @@ export async function retryFailedCommand(
     return stop('无法核实最新状态，未重发。请检查网络。', true)
   }
   const latest = states.find((state) => state.capabilityKey === failed.capabilityKey)
-  if (!latest) return stop('没有可用读数，未重发。请重新读取。', true)
+  if (!latest || latest.source === 'timeout' || latest.value == null || latest.value === 'unavailable') {
+    return stop('没有可用读数，未重发。请重新读取。', true)
+  }
   if (latest.value === failed.value) return { ok: true, requestId: failed.failedRequestId, verified: true }
   if (!failed.previousTimestamp || failed.previousTimestamp !== latest.updatedAt) {
     return stop('设备状态已变化，未重发。请核对后重新操作。')

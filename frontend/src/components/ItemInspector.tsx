@@ -4,7 +4,11 @@ import { toast } from 'sonner'
 import { listItemStates, sendItemCommand, type SessionUser, type Capability, type DeviceBinding, type Item, type ItemType, type Room } from '../api/client.ts'
 import { canWrite, describeWindow, sensitive } from '../features/access/access.ts'
 import SafetyPanel from '../features/control/SafetyPanel.tsx'
-import { hasReading, readingLabel, isCapabilityStale, liveValuesFor, mergeControlValues, stampedSummary } from '../features/control/live.ts'
+import {
+  draftNeedsReview, editControlDraft, hasReading, readingLabel, isCapabilityStale, liveValuesFor,
+  mergeControlValues, stampedSummary, type ControlDraft,
+} from '../features/control/live.ts'
+import { checkDeviceReading, reviewConflict, usePendingCommands, withDeviceCommand } from '../features/control/pending.ts'
 import {
   dispatchWithFreshRequestId,
   retryFailedCommand,
@@ -88,11 +92,10 @@ export default function ItemInspector({
   const [wallOffset, setWallOffset] = useState('0')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [capabilityValues, setCapabilityValues] = useState<CapabilityValues>({})
-  const [draftValues, setDraftValues] = useState<CapabilityValues>({})
-  const [controlState, setControlState] = useState<'idle' | 'sending' | 'ok' | 'error'>('idle')
+  const [drafts, setDrafts] = useState<Record<string, ControlDraft>>({})
+  const pending = usePendingCommands((s) => item ? s.byItem[item.id] : undefined)
   const [failedCommand, setFailedCommand] = useState<FailedCommand | null>(null)
-  const [stateUpdatedAt, setStateUpdatedAt] = useState<Record<string, string>>({})
+  const conflict = usePendingCommands((s) => item ? s.conflicts[item.id] : undefined)
   const [propsOpen, setPropsOpen] = useState(mode === 'edit')
   const [bindingOpen, setBindingOpen] = useState(false)
   const [homekitBindingOpen, setHomekitBindingOpen] = useState(false)
@@ -109,11 +112,7 @@ export default function ItemInspector({
     () => (item ? liveValuesFor(liveStates, item.id, type, nowMs) : {}),
     [liveStates, item, type, nowMs],
   )
-  const mergedValues = useMemo<CapabilityValues>(
-    () => mergeControlValues(capabilityValues, liveValues, draftValues),
-    [capabilityValues, liveValues, draftValues],
-  )
-  const updatedAtOf = (key: string) => liveStates[`${item?.id}:${key}`]?.ts ?? stateUpdatedAt[key]
+  const updatedAtOf = (key: string) => liveStates[`${item?.id}:${key}`]?.ts
 
   useEffect(() => {
     if (!item) return
@@ -126,21 +125,17 @@ export default function ItemInspector({
     let cancelled = false
     setConfirm(undefined)
     setError(null)
-    setControlState('idle')
     setFailedCommand(null)
-    setDraftValues({})
+    setDrafts({})
     setBindingOpen(false)
     setHomekitBindingOpen(false)
     if (item.kind === 'device') {
       void listItemStates(item.id)
         .then((states) => {
           if (cancelled) return
-          setCapabilityValues(Object.fromEntries(states.map((state) => [state.capabilityKey, state.value])))
-          setStateUpdatedAt(Object.fromEntries(states.map((state) => [state.capabilityKey, state.updatedAt])))
+          useLiveStore.getState().reconcileItemStates(item.id, states)
         })
         .catch((e) => { if (!cancelled) setError(e instanceof Error ? e.message : '读取设备状态失败') })
-    } else {
-      setCapabilityValues({})
     }
     return () => { cancelled = true }
   }, [item?.id, item?.name, item?.roomHash, item?.x, item?.y, item?.rotation, item?.wallOffset])
@@ -171,8 +166,22 @@ export default function ItemInspector({
   const grant = user.policy?.grants?.find((g) => g.itemId === item.id)
   const writableCaps = (type?.capabilities ?? []).filter((c) => c.writable && canWrite(user, item, c.key, nowMs))
   const contextName = (item.roomName || '未分配房间') + ' ' + item.name
-  const validControls = liveConnected && controlState !== 'sending'
-  const confirmedValue = (key: string) => liveStates[`${item.id}:${key}`]?.value ?? capabilityValues[key]
+  const validControls = liveConnected && !pending
+  const confirmedValue = (key: string) => liveValues[key]
+  const reading = (key: string) => ({ value: confirmedValue(key), ts: updatedAtOf(key) })
+  const draftValues: CapabilityValues = Object.fromEntries(writableCaps
+    .filter((cap) => drafts[cap.key]).map((cap) => [cap.key, drafts[cap.key].value]))
+  const mergedValues = mergeControlValues({}, liveValues, draftValues)
+  const needsReview = (key: string) => !!(
+    (drafts[key] && draftNeedsReview(drafts[key], reading(key))) ||
+    conflict?.capabilityKey === key
+  )
+  const canSend = validControls && !conflict
+  const discardDraft = (key: string) => setDrafts((current) => {
+    const next = { ...current }
+    delete next[key]
+    return next
+  })
   const hasStale = Boolean(
     type?.capabilities.some((capability) => isCapabilityStale(capability, updatedAtOf(capability.key), nowMs)),
   )
@@ -250,39 +259,38 @@ export default function ItemInspector({
     capabilityKey: string,
     capabilityName: string,
     res: Awaited<ReturnType<typeof dispatchWithFreshRequestId>>,
+    signal: AbortSignal,
   ) {
+    if (signal.aborted) return
     if (!res.ok) {
+      if (res.failed.conflict) {
+        await reviewConflict(itemId, res.failed, signal)
+        if (!signal.aborted) toast.error(`${itemName} · ${res.failed.message}`)
+        return
+      }
       setFailedCommand(res.failed)
       setError(res.failed.message)
-      setControlState('error')
-      toast.error(res.failed.message)
+      toast.error(`${itemName} · ${res.failed.message}`)
       return
     }
-    setDraftValues((current) => {
-      const next = { ...current }
-      delete next[capabilityKey]
-      return next
-    })
+    discardDraft(capabilityKey)
     setFailedCommand(null)
     setError(null)
-    try {
-      const states = await listItemStates(itemId)
-      setCapabilityValues(Object.fromEntries(states.map((state) => [state.capabilityKey, state.value])))
-      setStateUpdatedAt(Object.fromEntries(states.map((state) => [state.capabilityKey, state.updatedAt])))
-    } catch {
-      // 状态同步已通过 WS 广播推进，刷新列表失败不阻断命令成功态
-    }
-    setControlState('ok')
-    toast.success(res.verified ? '已核实目标状态，未重发' : `${itemName} · ${capabilityName} 已更新`)
+    const verified = await checkDeviceReading(itemId, capabilityKey, signal)
+    if (signal.aborted) return
+    if (!verified) toast.message(`${itemName} · 操作已确认，暂未读到最新状态。请核对后再操作。`)
+    else toast.success(res.verified ? '已核实目标状态，未重发' : `${itemName} · ${capabilityName} 已更新`)
   }
 
   async function dispatchCapability(capabilityKey: string, capabilityName: string, nextValue?: unknown, confirmed = false) {
     if (!item || !validControls || !canWrite(user, item, capabilityKey, Date.now())) return
     const val = nextValue !== undefined ? nextValue : mergedValues[capabilityKey]
     const cap = writableCaps.find((c) => c.key === capabilityKey)
-    if (!cap || !hasReading(cap, val)) return
+    if (!cap || !hasReading(cap, val) || needsReview(capabilityKey) || conflict) return
     const current = confirmedValue(capabilityKey)
-    const ts = updatedAtOf(capabilityKey)
+    const draft = drafts[capabilityKey]
+    if (cap.type !== 'bool' && (!draft || val === current)) return
+    const ts = draft ? draft.base.ts : updatedAtOf(capabilityKey)
     if (!confirmed && (sensitive(item) || !hasReading(cap, current))) {
       setConfirm({ cap, value: val, current, ts, room: item.roomHash, at: Date.now() })
       return
@@ -292,23 +300,25 @@ export default function ItemInspector({
       setError('设备状态、房间或确认时限已变化。请核对后重新操作。')
       return
     }
-    setControlState('sending')
-    setError(null)
-    setFailedCommand(null)
-    const res = await dispatchWithFreshRequestId(
-      item.id, capabilityKey, capabilityName, val,
-      (id, payload) => sendItemCommand(id, payload, confirmed && sensitive(item)), undefined, ts,
-    )
-    await finishCommandAttempt(item.id, item.name, capabilityKey, capabilityName, res)
+    await withDeviceCommand(item.id, capabilityName, async (signal) => {
+      setError(null)
+      setFailedCommand(null)
+      const res = await dispatchWithFreshRequestId(
+        item.id, capabilityKey, capabilityName, val,
+        (id, payload) => sendItemCommand(id, payload, confirmed && sensitive(item)), undefined, ts,
+      )
+      await finishCommandAttempt(item.id, item.name, capabilityKey, capabilityName, res, signal)
+    })
   }
 
   async function retryLastCommand() {
-    if (!item || !failedCommand || failedCommand.itemId !== item.id || controlState === 'sending') return
+    if (!item || !failedCommand?.unknown || failedCommand.itemId !== item.id || !canSend) return
     const target = failedCommand
     if (!liveConnected || sensitive(item) || !canWrite(user, item, target.capabilityKey, Date.now())) return
-    setControlState('sending')
-    const res = await retryFailedCommand(target, sendItemCommand)
-    await finishCommandAttempt(item.id, item.name, target.capabilityKey, target.capabilityName, res)
+    await withDeviceCommand(item.id, target.capabilityName, async (signal) => {
+      const res = await retryFailedCommand(target, sendItemCommand)
+      await finishCommandAttempt(item.id, item.name, target.capabilityKey, target.capabilityName, res, signal)
+    })
   }
 
   return (
@@ -325,7 +335,7 @@ export default function ItemInspector({
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>取消</AlertDialogCancel>
-            <AlertDialogAction disabled={!confirm || !validControls || nowMs - confirm.at > 30_000}
+            <AlertDialogAction disabled={!confirm || !canSend || nowMs - confirm.at > 30_000}
               onClick={() => { if (confirm) void dispatchCapability(confirm.cap.key, confirm.cap.name, confirm.value, true) }}>
               {confirm && nowMs - confirm.at > 30_000 ? '确认已过期' : '确认下发'}
             </AlertDialogAction>
@@ -367,7 +377,7 @@ export default function ItemInspector({
               variant="outline"
               size="xs"
               className="shrink-0"
-              disabled={!validControls}
+              disabled={!canSend}
               onClick={() => void retryLastCommand()}
             >
               <RotateCcw className="h-3 w-3" />
@@ -440,8 +450,46 @@ export default function ItemInspector({
           ) : null}
 
           {!liveConnected && <p role="status" className="text-xs text-status-warning">仅显示最近记录。同步后才能控制，请勿重复下发。</p>}
+          {pending && <p role="status" className="rounded-md bg-accent-soft p-2 text-xs text-text-primary">
+            {pending.label} · 正在核对设备回执。{nowMs - pending.startedAt >= 3000 ? '等待时间较长，请勿重复操作，其他设备仍可使用。' : '请稍候。'}
+          </p>}
           {grant && <p className="text-xs text-text-muted">{grant.control ? `可控时段 · ${describeWindow(grant)}（${user.timeZone || 'Asia/Shanghai'}）` : '仅授权查看'}</p>}
           {!isAdmin && (sensitive(item) || !item.roomHash) && <p className="text-xs text-text-muted">门锁、插座和未分配设备仅限管理员操作。</p>}
+          {type.capabilities.filter((cap) => needsReview(cap.key)).map((cap) => {
+            const key = cap.key
+            const failed = conflict?.capabilityKey === key ? conflict : undefined
+            const unavailable = failed && !failed.verified
+            const draft = drafts[key]
+            const writable = writableCaps.includes(cap)
+            return (
+              <section key={key} className="space-y-2 rounded-md border border-status-warning/30 bg-status-warning-soft p-2 text-xs leading-relaxed">
+                {failed && <p role="alert" className="font-medium">{failed.message}</p>}
+                <p role="status">
+                  {failed ? '操作冲突，未自动重发。' : '编辑期间状态已变化。'}
+                  {unavailable ? '暂时无法核实最新状态。' : `${cap.name}当前为${readingLabel(cap, confirmedValue(key))}。`}
+                  {draft && writable ? `草稿为${readingLabel(cap, draft.value)}，保留后仍需点应用。` :
+                    failed ? `原目标为${readingLabel(cap, failed.value)}。请核对状态后重新选择目标。` : '请核对状态后重新选择目标。'}
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {unavailable && <Button variant="soft" size="xs" disabled={!validControls}
+                    onClick={() => void withDeviceCommand(item.id, '仅读取状态',
+                      (signal) => reviewConflict(item.id, failed, signal), failed)}>仅读取最新状态</Button>}
+                  {draft && writable && !unavailable && draft.value !== confirmedValue(key) && (
+                    <Button variant="soft" size="xs" disabled={!validControls}
+                      onClick={() => {
+                        const next = editControlDraft(undefined, draft.value, reading(key))
+                        setDrafts((current) => ({ ...current, [key]: next }))
+                        failed?.dismiss()
+                      }}>核对后保留{cap.name}草稿</Button>
+                  )}
+                  <Button variant="outline" size="xs" disabled={!!pending}
+                    onClick={() => { discardDraft(key); failed?.dismiss() }}>
+                    {draft ? `放弃${cap.name}草稿` : '取消本次操作'}
+                  </Button>
+                </div>
+              </section>
+            )
+          })}
           <CapabilityForm
             contextName={contextName}
             capabilities={type.capabilities.map((c) => writableCaps.includes(c) ? c : { ...c, writable: false })}
@@ -454,18 +502,22 @@ export default function ItemInspector({
             idPrefix={`control-${item.id}`}
             onChange={(key, value) => {
               const cap = writableCaps.find((c) => c.key === key)
-              if (!cap || !validControls) return
+              if (!cap || !canSend) return
               if (cap.type === 'bool') void dispatchCapability(key, cap.name, value)
-              else setDraftValues((current) => ({ ...current, [key]: value }))
+              else {
+                const base = reading(key)
+                setDrafts((current) => ({ ...current, [key]: editControlDraft(current[key], value, base) }))
+                if (failedCommand?.capabilityKey === key) { setFailedCommand(null); setError(null) }
+              }
             }}
-            disabled={!validControls}
+            disabled={!canSend}
           />
 
           {writableCaps.filter((c) => c.type === 'bool' && !hasReading(c, confirmedValue(c.key))).map((cap) => (
             <div className="flex flex-wrap items-center gap-2" key={cap.key}>
               <span className="text-xs text-text-muted">{cap.name}未知，指定目标</span>
               {[true, false].map((value) => (
-                <Button size="xs" key={String(value)} disabled={!validControls}
+                <Button size="xs" key={String(value)} disabled={!canSend}
                   onClick={() => void dispatchCapability(cap.key, cap.name, value)}>
                   {cap.key === 'locked' ? (value ? '上锁' : '解锁') : (value ? '开启' : '关闭')}
                 </Button>
@@ -482,7 +534,8 @@ export default function ItemInspector({
                     key={capability.key}
                     variant={Object.prototype.hasOwnProperty.call(draftValues, capability.key) ? 'default' : 'soft'}
                     size="xs"
-                    disabled={!validControls || mergedValues[capability.key] === undefined}
+                    disabled={!canSend || needsReview(capability.key) || !drafts[capability.key] ||
+                      !hasReading(capability, mergedValues[capability.key]) || mergedValues[capability.key] === confirmedValue(capability.key)}
                     onClick={() => void dispatchCapability(capability.key, capability.name)}
                   >
                     <Send className="h-3 w-3" />
@@ -493,7 +546,7 @@ export default function ItemInspector({
           ) : null}
 
           <SafetyPanel item={item} type={type} writable={user.policy?.restricted ? [] : writableCaps}
-            admin={isAdmin} connected={liveConnected} zone={user.timeZone || 'Asia/Shanghai'} refreshId={controlState} />
+            admin={isAdmin} connected={liveConnected} zone={user.timeZone || 'Asia/Shanghai'} commandPending={!!pending} />
           <HistoryChart itemId={item.id} capabilities={type.capabilities} />
         </section>
       ) : null}

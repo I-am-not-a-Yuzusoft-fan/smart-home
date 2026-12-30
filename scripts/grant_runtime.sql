@@ -1,7 +1,29 @@
--- For a dedicated database, after migrations. Use psql -v runtime_role=...
--- Require a fresh LOGIN role without ownership, superuser or inherited DDL rights.
+-- Run after migrations on the dedicated group database, as its owner.
+-- psql -X -v group_id=team01 -v target_db=homes -v runtime_role=homes_app ...
 \set ON_ERROR_STOP on
 BEGIN;
+SET LOCAL search_path = pg_catalog, public;
+SET LOCAL lock_timeout = '5s';
+
+-- Matching exactly one row is mandatory. Reject an unintended database,
+-- a different group and privileged logins before granting table access.
+SELECT r.oid AS verified_runtime_oid
+  FROM pg_roles r
+  JOIN pg_database d ON d.datname=current_database()
+  JOIN public.deployment_guard g ON g.singleton AND g.group_id=:'group_id'
+ WHERE r.rolname=:'runtime_role' AND r.rolcanlogin AND current_database()=:'target_db'
+   AND NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls)
+   AND NOT pg_has_role(r.oid,d.datdba,'MEMBER')
+   AND NOT has_database_privilege(r.oid,d.oid,'CREATE')
+   AND NOT has_schema_privilege(r.oid,'public','CREATE')
+   AND NOT has_column_privilege(r.oid,'public.deployment_guard','active_channel','UPDATE')
+   AND NOT has_column_privilege(r.oid,'public.deployment_guard','group_id','UPDATE')
+   AND NOT has_column_privilege(r.oid,'public.deployment_guard','activation','UPDATE')
+   AND NOT has_table_privilege(r.oid,'public.schema_migrations','UPDATE')
+   AND NOT has_table_privilege(r.oid,'public.physical_binding_quarantine','SELECT')
+   AND NOT EXISTS (SELECT FROM pg_class c WHERE c.relnamespace='public'::regnamespace
+                     AND pg_has_role(r.oid,c.relowner,'MEMBER'))
+ \gset
 GRANT USAGE ON SCHEMA public TO :"runtime_role";
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
  public.app_user, public.household, public.item, public.item_type, public.corner,
