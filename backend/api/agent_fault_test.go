@@ -53,6 +53,42 @@ func TestAgentRevokedWhileWaitingForDevice(t *testing.T) {
 	}
 }
 
+func TestAgentUsesDeviceThermalProtection(t *testing.T) {
+	a := agentSetup(t, "latest")
+	id := a.lamp(t)
+	a.fixture(t, `UPDATE item SET attrs='{"maxDeviceTemperature":42}' WHERE id=$1`, id)
+	meta := a.call(t, "PUT", "/api/agent/tools", `{"enabled":true,"inventory":true,"memory":true,"reminders":true,"lights":true}`, 200)
+	var profile struct{ Now time.Time }
+	if err := json.Unmarshal([]byte(meta), &profile); err != nil {
+		t.Fatal(err)
+	}
+	a.call(t, "PUT", "/api/agent/memory/"+id.String(), fmt.Sprintf(`{"minute":%d,"target":true}`, profile.Now.Hour()*60+profile.Now.Minute()), 200)
+	attempt := func(expected int) {
+		t.Helper()
+		preview := a.call(t, "POST", "/api/agent/preview", `{"itemId":"`+id.String()+`"}`, 200)
+		var ticket struct{ Token string }
+		if err := json.Unmarshal([]byte(preview), &ticket); err != nil {
+			t.Fatal(err)
+		}
+		a.call(t, "POST", "/api/agent/confirm", `{"itemId":"`+id.String()+`","token":"`+ticket.Token+`"}`, expected)
+	}
+	a.fixture(t, `INSERT INTO capability_state(item_id,capability_key,value,source,updated_at) VALUES($1,'temperature','20','device',now())`, id)
+	attempt(409) // room temperature cannot replace a device reading
+	a.fixture(t, `INSERT INTO capability_state(item_id,capability_key,value,source,updated_at)
+	    VALUES($1,'device_temperature','32','device',now()-interval '2 minutes')`, id)
+	attempt(409) // stale
+	a.fixture(t, `UPDATE capability_state SET value='42',updated_at=now() WHERE item_id=$1 AND capability_key='device_temperature'`, id)
+	attempt(409) // limit reached
+	a.fixture(t, `UPDATE capability_state SET value='30',updated_at=now() WHERE item_id=$1 AND capability_key='device_temperature'`, id)
+	a.fixture(t, `INSERT INTO capability_state(item_id,capability_key,value,source,updated_at) VALUES($1,'overheated','true','device',now())`, id)
+	attempt(409)
+	if !strings.Contains(a.call(t, "GET", "/api/agent", "", 200), `"on":false`) {
+		t.Fatal("过温或机身温度未知时不允许从 Agent 开灯")
+	}
+	a.fixture(t, `UPDATE capability_state SET value='false',updated_at=now() WHERE item_id=$1 AND capability_key='overheated'`, id)
+	attempt(200)
+}
+
 // Force a connection loss after the simulator commit but before any response
 // bytes reach the browser. A new HTTP process object has no in-memory tickets.
 func TestAgentLostResponseAndRestart(t *testing.T) {

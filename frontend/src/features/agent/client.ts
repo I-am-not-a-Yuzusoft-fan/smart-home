@@ -17,6 +17,7 @@ export type Tick = { poll: boolean; revision: number; due: number }
 export type Reading = { key: string; value: boolean | number; at: string; source: string }
 export type Insights = {
   readings: Reading[]; recent: Reading[]; partial: boolean; starts: number; stops: number
+  reportedStarts: number; reportedStops: number
   commandsOn: number; commandsOff: number; commandsPartial: boolean
 }
 type Ticket = { token: string; expires: string }
@@ -24,13 +25,13 @@ export type LightPreview = Ticket & { item: AgentItem }
 export type PlanPreview = Ticket & { rooms: number; segments: number; area: number }
 export type Draft = { version: number; walls: DraftWall[] }
 
-export function agentClient(user: AgentUser) {
+export function agentClient({ id: userID, householdId, accessRevision }: AgentUser) {
   function call<T>(path: string, method = 'GET', revision?: number, body?: unknown) {
     return request<T>('/api/agent' + path, {
       method, cache: 'no-store',
       headers: {
-        'X-Agent-User': user.id, 'X-Agent-Home': user.householdId ?? '',
-        'X-Agent-Access': user.accessRevision ?? '',
+        'X-Agent-User': userID, 'X-Agent-Home': householdId ?? '',
+        'X-Agent-Access': accessRevision ?? '',
         ...(revision != null ? { 'X-Agent-Revision': String(revision) } : {}),
       },
       body: body === undefined ? undefined : JSON.stringify(body),

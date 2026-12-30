@@ -21,7 +21,6 @@ export type PublicConfig = {
   buildId?: string
   agentEnabled?: boolean
   demo: boolean
-  agentEnabled?: boolean
   version: string
   channel: 'stable' | 'latest'
   registrationCodeRequired: boolean

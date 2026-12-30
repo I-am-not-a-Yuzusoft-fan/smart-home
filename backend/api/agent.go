@@ -169,7 +169,9 @@ func (s *Server) agent(fn func(*agentRequest) (any, error)) http.HandlerFunc {
 			}
 			if _, err = s.commands.Handle(r.Context(), *a.command); err != nil {
 				var ce *control.CommandError
-				if errors.As(err, &ce) && ce.Code != "DEVICE_TIMEOUT" {
+				if errors.Is(err, control.ErrForbidden) {
+					writeError(w, 403, gen.FORBIDDEN, "当前权限无法执行，请刷新并核对授权。")
+				} else if errors.As(err, &ce) && ce.Code != "DEVICE_TIMEOUT" {
 					writeError(w, 409, gen.CONFLICT, ce.Message)
 				} else {
 					writeError(w, 503, gen.INTERNAL, "结果待核实，请查看设备当前状态，不要重复操作。")

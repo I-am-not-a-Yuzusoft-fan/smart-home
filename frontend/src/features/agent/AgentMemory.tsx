@@ -115,6 +115,7 @@ const labels: Record<string, [string, string]> = {
   on: ['电源', ''], brightness: ['亮度', '%'], volume: ['音量', '%'], target_temp: ['目标温度', ' ℃'],
   position: ['开合度', '%'], color_temp: ['色温', ' K'], temperature: ['温度', ' ℃'], humidity: ['湿度', '%'],
   illuminance: ['照度', ' lx'], occupied: ['有人', ''], open: ['打开', ''], locked: ['上锁', ''],
+  device_temperature: ['设备温度', ' ℃'], overheated: ['设备报告过热', ''], power_w: ['功率', ' W'],
 }
 
 function readText(r: Reading, zone: string) {
@@ -135,13 +136,17 @@ function DeviceState({ item, zone, client, now }: { item: AgentItem; zone: strin
       .catch(e => { if (live) setError(errorText(e)) })
     return () => { live = false }
   }, [client, item.id, now])
+  const temperature = info?.readings.find(r => r.key === 'device_temperature' && typeof r.value === 'number')
+  const hot = info?.readings.find(r => r.key === 'overheated' && r.value === true)
   return <div className="space-y-1 rounded-md bg-bg-app p-3 text-xs leading-relaxed">
     {item.status !== 'normal' && <p className="text-status-danger">设备状态异常，请先现场核对。</p>}
     {error || (!info ? '正在读取设备状态…' : <>
       <p>近 30 分钟状态变化 · 关转开 {info.starts} 次、开转关 {info.stops} 次{info.partial ? '，记录不完整' : ''}。</p>
+      <p>其中由设备上报的新状态为开 {info.reportedStarts} 次、关 {info.reportedStops} 次。</p>
       <p>本人成功指令 · 开 {info.commandsOn} 次、关 {info.commandsOff} 次{info.commandsPartial ? '，仅统计最近 501 次' : ''}。成功指令可能不改变状态。</p>
       {info.starts >= 3 && <p className="font-medium text-status-danger">开关较频繁，请核对操作记录和设备实际温度。</p>}
-      <p>{info.readings.some(r => r.key === 'temperature')
+      {hot && <p className="font-semibold text-status-danger">设备于 {timeText(hot.at, zone)} 报告过热，请停止重复操作并核对现场。</p>}
+      <p>{temperature ? '上次上报 · ' + readText(temperature, zone) : info.readings.some(r => r.key === 'temperature')
         ? '环境温度无法代表设备内部温度。' : '无温度读数，无法判断设备是否过热。'}</p>
       <details>
         <summary className="cursor-pointer text-accent">状态与最近开关记录</summary>

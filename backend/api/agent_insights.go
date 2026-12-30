@@ -17,6 +17,8 @@ type agentInsights struct {
 	Recent          []agentReading `json:"recent"`
 	Starts          int            `json:"starts"`
 	Stops           int            `json:"stops"`
+	ReportedStarts  int            `json:"reportedStarts"`
+	ReportedStops   int            `json:"reportedStops"`
 	CommandsOn      int            `json:"commandsOn"`
 	CommandsOff     int            `json:"commandsOff"`
 	CommandsPartial bool           `json:"commandsPartial"`
@@ -40,7 +42,8 @@ func (a *agentRequest) insights() (any, error) {
         FROM capability_state cs JOIN item i ON i.id=cs.item_id
         WHERE i.household_id=$1 AND i.id=$2
           AND cs.capability_key IN ('on','brightness','color_temp','target_temp','position','volume',
-            'temperature','humidity','illuminance','occupied','open','locked')
+            'temperature','humidity','illuminance','occupied','open','locked','device_temperature','overheated','power_w')
+          AND (cs.capability_key NOT IN ('device_temperature','overheated','power_w') OR cs.source='device')
           AND cs.source<>'timeout' AND jsonb_typeof(cs.value) IN ('number','boolean') ORDER BY cs.capability_key`, a.home, item.ID)
 	if err != nil {
 		return nil, err
@@ -88,6 +91,7 @@ func (a *agentRequest) insights() (any, error) {
 	}
 	defer series.Close()
 	var newer *bool
+	var reported bool
 	boundary := false
 	for count := 0; series.Next(); count++ {
 		if count >= 501 {
@@ -107,15 +111,22 @@ func (a *agentRequest) insights() (any, error) {
 		}
 		if newer != nil && *newer && value != nil && !*value {
 			result.Starts++
+			if reported {
+				result.ReportedStarts++
+			}
 		}
 		if newer != nil && !*newer && value != nil && *value {
 			result.Stops++
+			if reported {
+				result.ReportedStops++
+			}
 		}
 		if value != nil && !boundary && len(result.Recent) < 6 {
 			b, _ := json.Marshal(*value)
 			result.Recent = append(result.Recent, agentReading{"on", b, at, source})
 		}
 		newer = value
+		reported = source == "device"
 	}
 	result.Partial = result.Partial || !boundary
 	return result, series.Err()

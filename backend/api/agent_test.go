@@ -91,12 +91,16 @@ func TestAgentObservedTransitions(t *testing.T) {
 		t.Fatalf("无前序值，首次 true 未必是开机: %s", s)
 	}
 	a.fixture(t, `INSERT INTO state_history(item_id,capability_key,value,source,recorded_at) VALUES($1,'on','false','device',now()-interval '40 minutes')`, id)
+	a.fixture(t, `INSERT INTO capability_state(item_id,capability_key,value,source,updated_at) VALUES
+	    ($1,'device_temperature','37.2','device',now()),($1,'overheated','false','device',now())`, id)
+	a.fixture(t, `UPDATE state_history SET source='automation' WHERE item_id=$1 AND recorded_at=(SELECT max(recorded_at) FROM state_history WHERE item_id=$1)`, id)
 	a.fixture(t, `INSERT INTO command_log (request_id,household_id,item_id,capability_key,target,status,source,created_by,created_at)
         SELECT gen_random_uuid(),$1,$2,'on',to_jsonb(n<>3),'ok','manual',CASE WHEN n=4 THEN NULL ELSE $3::uuid END,
                now() - CASE WHEN n=5 THEN interval '31 minutes' ELSE interval '5 minutes' END
         FROM generate_series(1,5) n`, a.home, id, a.user)
 	s = a.call(t, "GET", path, "", 200)
 	if !strings.Contains(s, `"starts":2`) || !strings.Contains(s, `"stops":1`) ||
+		!strings.Contains(s, `"reportedStarts":1`) || !strings.Contains(s, `"device_temperature"`) ||
 		!strings.Contains(s, `"commandsOn":2`) || !strings.Contains(s, `"commandsOff":1`) {
 		t.Fatalf("重复 true 不应多计：%s", s)
 	}

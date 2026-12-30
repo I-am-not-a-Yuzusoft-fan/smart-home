@@ -1,4 +1,4 @@
-import { createContext, lazy, Suspense, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { createContext, lazy, Suspense, useContext, useEffect, useState, type ReactNode } from 'react'
 import { Bot } from 'lucide-react'
 import { ApiError } from '../../api/client.ts'
 import { Button } from '../../components/ui/button.tsx'
@@ -33,7 +33,7 @@ type Props = Workspace & { children: ReactNode; enabled: boolean }
 
 export function AgentProvider({ user, enabled, children, ...props }: Props) {
   if (!enabled || !user.householdId || user.policy?.restricted) return <>{children}</>
-  return <AgentScope key={[user.id, user.householdId, user.accessRevision].join('/')} user={user} {...props}>
+  return <AgentScope key={[user.id, user.householdId, user.role, user.accessRevision, user.timeZone].join('/')} user={user} {...props}>
     {children}
   </AgentScope>
 }
@@ -42,7 +42,9 @@ function AgentScope({ children, ...workspace }: Workspace & { children: ReactNod
   const [shown, show] = useState(false)
   const [tick, setTick] = useState<Tick>()
   const [available, setAvailable] = useState(true)
-  const client = useMemo(() => agentClient(workspace.user), [workspace.user])
+  // Returning from a phone's file picker rechecks the session. A refreshed
+  // user object for the same scope must not replace the local drawing draft.
+  const [client] = useState(() => agentClient(workspace.user))
   useEffect(() => {
     let live = true
     let pending = false
