@@ -22,8 +22,21 @@ func (s *Server) BindDeployment(ctx context.Context) error {
 	if db == nil {
 		return errors.New("部署需要 PostgreSQL")
 	}
-	if _, err := db.Exec(ctx, `INSERT INTO deployment_guard(singleton,group_id,active_channel) VALUES(true,$1,'stable') ON CONFLICT DO NOTHING`, s.options.Group); err != nil {
+	var initialized bool
+	if err := db.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM deployment_guard WHERE singleton)").Scan(&initialized); err != nil {
 		return err
+	}
+	if !initialized {
+		if _, err := db.Exec(ctx, `INSERT INTO deployment_guard(singleton,group_id,active_channel) VALUES(true,$1,'stable') ON CONFLICT DO NOTHING`, s.options.Group); err != nil {
+			return err
+		}
+	}
+	var count int
+	if err := db.QueryRow(ctx, "SELECT count(*) FROM household WHERE id<>'00000000-0000-4000-8000-000000000001'").Scan(&count); err != nil {
+		return err
+	}
+	if count > 3 {
+		return errors.New("数据库家庭数超过本组上线范围，请先拆分部署")
 	}
 	_, err := s.deploymentStatus(ctx)
 	return err

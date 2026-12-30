@@ -43,8 +43,7 @@ func (h *Handler) permit(ctx context.Context, tx pgx.Tx, c Command, d commandIte
 	hh := store.HouseholdFrom(ctx)
 	if c.RunID != uuid.Nil {
 		err := tx.QueryRow(ctx, `SELECT started_at,source='manual' FROM run WHERE id=$1 AND household_id=$2
-   AND triggered_by=$3 AND status='running' AND (deadline_at IS NULL OR deadline_at>clock_timestamp())
-   FOR SHARE`, c.RunID, hh, c.CreatedBy).Scan(&t.intentAt, &t.manualLaunch)
+   AND triggered_by=$3 AND status='running' AND (deadline_at IS NULL OR deadline_at>clock_timestamp())`, c.RunID, hh, c.CreatedBy).Scan(&t.intentAt, &t.manualLaunch)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return conflict("场景已经取消或超时")
 		}

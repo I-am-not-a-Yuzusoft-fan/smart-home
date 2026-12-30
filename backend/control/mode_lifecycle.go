@@ -24,7 +24,7 @@ func (r *ModeRunner) SetAuthorizer(authorize Authorizer) { r.authorize = authori
 
 // Check all possible actions up front. Actual commands are checked again at the
 // device boundary, including the retained session after a delay.
-func (r *ModeRunner) checkTargets(ctx context.Context, actor uuid.UUID, d ModeDefinition) error {
+func (r *ModeRunner) checkTargets(ctx context.Context, actor uuid.UUID, d ModeDefinition, versions map[string]string) error {
 	if actor == uuid.Nil || store.Restricted(ctx) {
 		return ErrForbidden
 	}
@@ -36,13 +36,33 @@ func (r *ModeRunner) checkTargets(ctx context.Context, actor uuid.UUID, d ModeDe
 	if !member {
 		return ErrForbidden
 	}
+	kinds := make(map[uuid.UUID]string)
+	capture := func(id uuid.UUID) (string, error) {
+		if kind, seen := kinds[id]; seen {
+			return kind, nil
+		}
+		var kind, stamp string
+		err := r.pool.QueryRow(ctx, `SELECT i.type_key,`+targetDigest+`
+ FROM item i JOIN item_type t ON t.key=i.type_key WHERE i.id=$1 AND i.household_id=$2`, id, hh).Scan(&kind, &stamp)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return "", err
+		}
+		// A deleted target can be skipped. Keep an empty stamp so a later
+		// replacement with the same ID cannot be substituted for it.
+		versions[id.String()] = stamp
+		kinds[id] = kind
+		return kind, nil
+	}
 	guardAllowed := func(g *ModeGuard) error {
-		if r.authorize == nil || g == nil {
+		if g == nil {
 			return nil
 		}
 		for _, list := range [][]ModeCondition{g.All, g.Any} {
 			for _, c := range list {
-				if r.authorize(ctx, actor, c.ItemID, c.Capability, nil) != nil {
+				if _, err := capture(c.ItemID); err != nil {
+					return err
+				}
+				if r.authorize != nil && r.authorize(ctx, actor, c.ItemID, c.Capability, nil) != nil {
 					return ErrForbidden
 				}
 			}
@@ -63,9 +83,8 @@ func (r *ModeRunner) checkTargets(ctx context.Context, actor uuid.UUID, d ModeDe
 				if n.ItemID == nil {
 					return ErrModeValidation
 				}
-				var kind string
-				err := r.pool.QueryRow(ctx, "SELECT type_key FROM item WHERE id=$1 AND household_id=$2", *n.ItemID, hh).Scan(&kind)
-				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				kind, err := capture(*n.ItemID)
+				if err != nil {
 					return err
 				}
 				if highRiskType(kind) || n.Capability == "locked" {
@@ -139,10 +158,11 @@ func (r *ModeRunner) StartWithRequest(ctx context.Context, modeID, actor uuid.UU
 	if err = json.Unmarshal(mode.Definition, &d); err != nil {
 		return RunDetail{}, ErrModeValidation
 	}
-	if err = r.checkTargets(ctx, actor, d); err != nil {
+	versions := make(map[string]string)
+	if err = r.checkTargets(ctx, actor, d, versions); err != nil {
 		return RunDetail{}, err
 	}
-	ok, reason, _ := r.evaluateGuard(ctx, d.Guard, actor)
+	ok, reason, _ := r.evaluateGuard(ctx, d.Guard, actor, versions)
 	hh := store.HouseholdFrom(ctx)
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -218,10 +238,10 @@ func (r *ModeRunner) StartWithRequest(ctx context.Context, modeID, actor uuid.UU
 	}
 	var row storegen.Run
 	err = tx.QueryRow(ctx, `INSERT INTO run(id,household_id,mode_id,status,definition_snapshot,triggered_by,source,request_id,started_at,deadline_at,finished_at)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,clock_timestamp(),clock_timestamp()+$9*interval '1 millisecond',
+ VALUES($1,$2,$3,$4,$5::jsonb || jsonb_build_object('_controlTargets',$10::jsonb),$6,$7,$8,clock_timestamp(),clock_timestamp()+$9*interval '1 millisecond',
  CASE WHEN $4='cancelled' THEN clock_timestamp() ELSE NULL END)
  RETURNING id,mode_id,status,definition_snapshot,triggered_by,source,started_at,finished_at`,
-		runID, hh, modeID, status, mode.Definition, actor, source, req, max(int64(1), r.maxRunDuration.Milliseconds())).Scan(
+		runID, hh, modeID, status, mode.Definition, actor, source, req, max(int64(1), r.maxRunDuration.Milliseconds()), versions).Scan(
 		&row.ID, &row.ModeID, &row.Status, &row.DefinitionSnapshot, &row.TriggeredBy, &row.Source, &row.StartedAt, &row.FinishedAt)
 	if isUniqueViolation(err) {
 		return RunDetail{}, ErrRunConflict

@@ -372,7 +372,10 @@ func (r *ModeRunner) Advance(ctx context.Context, runID uuid.UUID) error {
 		return err
 	}
 	done()
-	var def ModeDefinition
+	var def struct {
+		ModeDefinition
+		Targets map[string]string `json:"_controlTargets"`
+	}
 	if err = json.Unmarshal(detail.Run.DefinitionSnapshot, &def); err != nil {
 		return err
 	}
@@ -414,7 +417,7 @@ func (r *ModeRunner) Advance(ctx context.Context, runID uuid.UUID) error {
 					timer.Stop()
 				}
 			case "choose":
-				matched, reason, known := r.evaluateGuard(ctx, n.When, actor)
+				matched, reason, known := r.evaluateGuard(ctx, n.When, actor, def.Targets)
 				if known {
 					if matched {
 						branch = n.Then
@@ -432,27 +435,28 @@ func (r *ModeRunner) Advance(ctx context.Context, runID uuid.UUID) error {
 			case "action":
 				// Re-evaluate the selected branch as well as the top-level guard.
 				// Never switch to an unpreviewed branch on missing or stale data.
-				valid, reason, _ := r.evaluateGuard(ctx, def.Guard, actor)
-				for _, b := range frame.branches {
-					if !valid {
-						break
+				recheck := func(ctx context.Context) error {
+					if valid, reason, _ := r.evaluateGuard(ctx, def.Guard, actor, def.Targets); !valid {
+						return conflict(reason)
 					}
-					matched, _, known := r.evaluateGuard(ctx, b.guard, actor)
-					if !known || matched != b.matched {
-						valid = false
-						reason = "分支条件已变化或读数失效，已停止"
+					for _, b := range frame.branches {
+						matched, _, known := r.evaluateGuard(ctx, b.guard, actor, def.Targets)
+						if !known || matched != b.matched {
+							return conflict("分支条件已变化或读数失效，已停止")
+						}
 					}
+					return nil
 				}
-				switch {
-				case !valid:
-					step.Status, step.Error, abort = StepStatusSkipped, reason, true
+				switch err := recheck(ctx); {
+				case err != nil:
+					step.Status, step.Error, abort = StepStatusSkipped, err.Error(), true
 				case n.ItemID == nil:
 					step.Status, step.Error, abort = StepStatusFailed, "缺少目标设备", true
 				case n.ValueFrom == "comfort":
-					step.Status, step.Error, step.Note, abort = r.executeComfortAction(ctx, runID, n, actor, defaultContinue)
+					step.Status, step.Error, step.Note, abort = r.executeComfortAction(ctx, runID, n, actor, defaultContinue, recheck)
 				default:
 					req := uuid.NewSHA1(uuid.NameSpaceOID, []byte(runID.String()+":"+n.NodeID))
-					_, err := r.commands.Handle(ctx, Command{RunID: runID, RequestID: req, ItemID: *n.ItemID, CapabilityKey: n.Capability, Value: n.Value, Source: "automation", CreatedBy: actor})
+					_, err := r.commands.Handle(ctx, Command{RunID: runID, RequestID: req, ItemID: *n.ItemID, CapabilityKey: n.Capability, Value: n.Value, Source: "automation", CreatedBy: actor, BeforeDispatch: recheck})
 					if err != nil {
 						var ce *CommandError
 						step.Status, step.Error, abort = StepStatusFailed, "设备操作失败", !shouldContinue(n, defaultContinue)
@@ -515,12 +519,12 @@ func shouldContinue(node ModeNode, defaultContinue bool) bool {
 	return defaultContinue
 }
 
-func (r *ModeRunner) evaluateGuard(ctx context.Context, g *ModeGuard, actor uuid.UUID) (bool, string, bool) {
+func (r *ModeRunner) evaluateGuard(ctx context.Context, g *ModeGuard, actor uuid.UUID, versions map[string]string) (bool, string, bool) {
 	if g == nil {
 		return true, "", true
 	}
 	for _, c := range g.All {
-		ok, reason, known := r.evaluateCondition(ctx, c, actor)
+		ok, reason, known := r.evaluateCondition(ctx, c, actor, versions)
 		if !ok {
 			return false, reason, known
 		}
@@ -531,7 +535,7 @@ func (r *ModeRunner) evaluateGuard(ctx context.Context, g *ModeGuard, actor uuid
 	known := true
 	var reasons []string
 	for _, c := range g.Any {
-		ok, reason, valid := r.evaluateCondition(ctx, c, actor)
+		ok, reason, valid := r.evaluateCondition(ctx, c, actor, versions)
 		if ok {
 			return true, "", true
 		}
@@ -541,21 +545,25 @@ func (r *ModeRunner) evaluateGuard(ctx context.Context, g *ModeGuard, actor uuid
 	return false, strings.Join(reasons, "；"), known
 }
 
-func (r *ModeRunner) evaluateCondition(ctx context.Context, cond ModeCondition, actor uuid.UUID) (bool, string, bool) {
+func (r *ModeRunner) evaluateCondition(ctx context.Context, cond ModeCondition, actor uuid.UUID, versions map[string]string) (bool, string, bool) {
 	if !itemstore.CanViewItem(ctx, cond.ItemID) || r.authorize != nil && r.authorize(ctx, actor, cond.ItemID, cond.Capability, nil) != nil {
 		return false, "无权读取守卫条件", false
 	}
-	var label string
+	var label, stamp string
 	var encoded []byte
 	var stale bool
 	err := r.pool.QueryRow(ctx, `SELECT i.name,s.value,left(i.type_key,7)='sensor_' AND (
      s.source<>'device' OR s.updated_at NOT BETWEEN now()-interval '60 seconds' AND now()+interval '2 seconds'
-     OR coalesce(d.simulated_until<=now(),false))
+     OR coalesce(d.simulated_until<=now(),false)),`+targetDigest+`
   FROM capability_state s JOIN item i ON s.item_id=i.id
+  JOIN item_type t ON t.key=i.type_key
   LEFT JOIN control_device d ON d.item_id=i.id
-  WHERE i.household_id=$1 AND i.id=$2 AND s.capability_key=$3`, itemstore.HouseholdFrom(ctx), cond.ItemID, cond.Capability).Scan(&label, &encoded, &stale)
+  WHERE i.household_id=$1 AND i.id=$2 AND s.capability_key=$3`, itemstore.HouseholdFrom(ctx), cond.ItemID, cond.Capability).Scan(&label, &encoded, &stale, &stamp)
 	if err != nil {
 		return false, "守卫条件读数缺失或不可用", false
+	}
+	if versions[cond.ItemID.String()] != stamp {
+		return false, "守卫条件所用设备已变更", false
 	}
 	if stale {
 		return false, "守卫条件读数已过期", false
@@ -640,6 +648,7 @@ func (r *ModeRunner) executeComfortAction(
 	node ModeNode,
 	triggeredBy uuid.UUID,
 	defaultContinue bool,
+	recheck func(context.Context) error,
 ) (status, errMsg, note string, abort bool) {
 	var room pgtype.Text
 	var zone string
@@ -717,7 +726,7 @@ func (r *ModeRunner) executeComfortAction(
 		if currentOn {
 			reqID := uuid.NewSHA1(uuid.NameSpaceOID, []byte(runID.String()+":"+node.NodeID+":on"))
 			if _, cmdErr := r.commands.Handle(ctx, Command{
-				RequestID: reqID, RunID: runID, ItemID: *node.ItemID, CapabilityKey: "on", Value: false, Source: "automation", CreatedBy: triggeredBy,
+				RequestID: reqID, RunID: runID, ItemID: *node.ItemID, CapabilityKey: "on", Value: false, Source: "automation", CreatedBy: triggeredBy, BeforeDispatch: recheck,
 			}); cmdErr != nil {
 				return StepStatusFailed, cmdErr.Error(), dec.Reason, !shouldContinue(node, defaultContinue)
 			}
@@ -743,7 +752,7 @@ func (r *ModeRunner) executeComfortAction(
 		for _, c := range cmds {
 			reqID := uuid.NewSHA1(uuid.NameSpaceOID, []byte(runID.String()+":"+node.NodeID+":"+c.suffix))
 			if _, cmdErr := r.commands.Handle(ctx, Command{
-				RequestID: reqID, RunID: runID, ItemID: *node.ItemID, CapabilityKey: c.key, Value: c.val, Source: "automation", CreatedBy: triggeredBy,
+				RequestID: reqID, RunID: runID, ItemID: *node.ItemID, CapabilityKey: c.key, Value: c.val, Source: "automation", CreatedBy: triggeredBy, BeforeDispatch: recheck,
 			}); cmdErr != nil {
 				return StepStatusFailed, cmdErr.Error(), dec.Reason, !shouldContinue(node, defaultContinue)
 			}
