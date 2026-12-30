@@ -23,6 +23,7 @@ var errDuplicate = errors.New("receipt already exists")
 type dispatchTicket struct {
 	owner         uuid.UUID
 	receiptID     int64
+	adjustment    bool
 	itemUpdatedAt time.Time
 	intentAt      time.Time
 	manualLaunch  bool
@@ -70,7 +71,7 @@ func classifyDispatch(c Command, v any, err error) dispatchOutcome {
 // before any physical I/O. If the process dies after commit, a client can see
 // an uncertain result but cannot accidentally repeat the same operation.
 func (h *Handler) reserve(ctx context.Context, c Command, d commandItem, target []byte) (dispatchTicket, error) {
-	ticket := dispatchTicket{owner: uuid.New(), itemUpdatedAt: d.updatedAt}
+	ticket := dispatchTicket{owner: uuid.New(), itemUpdatedAt: d.updatedAt, adjustment: canWaitForAdjustment(c, d)}
 	hh := store.HouseholdFrom(ctx)
 	tx, err := h.pool.Begin(ctx)
 	if err != nil {
@@ -106,7 +107,7 @@ func (h *Handler) reserve(ctx context.Context, c Command, d commandItem, target 
 		if _, e := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT before_lease"); e != nil {
 			return ticket, e
 		}
-		if err == errDeviceBusy && canWaitForAdjustment(c, d) {
+		if err == errDeviceBusy && ticket.adjustment {
 			// Keep the original intent and unique request ID visible to every
 			// replica. Release this transaction before waiting for a turn.
 			if e := tx.Commit(ctx); e != nil {

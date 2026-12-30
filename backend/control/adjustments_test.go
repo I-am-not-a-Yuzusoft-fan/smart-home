@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/control"
@@ -63,8 +64,7 @@ func (q *adjustmentTest) start(ctx context.Context, h *control.Handler, c contro
 	return done
 }
 
-// Observe the unique receipt through the waiting worker's only connection.
-// Waiting must neither tie it up nor close the intent as a busy rejection.
+// Detect an immediate busy rejection by observing the committed receipt.
 func (q *adjustmentTest) waitPending(t *testing.T, c control.Command) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(q.home.ctx, time.Second)
@@ -87,9 +87,40 @@ func (q *adjustmentTest) waitPending(t *testing.T, c control.Command) {
 	}
 }
 
+// Hold the test clients immediately after Postgres commits each pending
+// receipt, before their 200 ms budgets start. Waiting for the first device
+// and opening separate worker connections must not consume those budgets.
+type receiptBarrier chan struct{}
+
+func (b receiptBarrier) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	return ctx
+}
+
+func (b receiptBarrier) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, result pgx.TraceQueryEndData) {
+	if result.CommandTag.String() == "COMMIT" {
+		select {
+		case <-b:
+		case <-ctx.Done():
+		}
+	}
+}
+
 func TestAdjustmentWaitsAcrossWorkersInOrder(t *testing.T) {
 	q := newAdjustmentTest(t)
 	a := q.home
+	barrier := make(receiptBarrier)
+	resume := sync.OnceFunc(func() { close(barrier) })
+	defer func() { q.release(); resume(); q.wg.Wait() }()
+	newWorker := func() *control.Handler {
+		cfg := q.pool.Config()
+		cfg.ConnConfig.Tracer = barrier
+		pool, err := pgxpool.NewWithConfig(a.ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(pool.Close)
+		return control.NewCommandHandler(pool, q.driver, 3*time.Second)
+	}
 	first := q.start(a.ctx, q.first, dim(a, 15))
 	select {
 	case <-q.driver.entered:
@@ -97,13 +128,17 @@ func TestAdjustmentWaitsAcrossWorkersInOrder(t *testing.T) {
 		t.Fatal("first dispatch missing")
 	}
 	b, c := dim(a, 25), dim(a, 35)
-	second := q.start(a.ctx, q.second, b)
+	second := q.start(a.ctx, newWorker(), b)
 	q.waitPending(t, b)
-	third := q.start(a.ctx, q.first, c)
+	third := q.start(a.ctx, newWorker(), c)
 	q.waitPending(t, c)
 	replay := q.start(a.ctx, q.first, b)
 	q.release()
-	for _, done := range []<-chan error{first, second, third, replay} {
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	resume()
+	for _, done := range []<-chan error{second, third, replay} {
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
@@ -180,8 +215,10 @@ func TestAdjustmentQueueIsBoundedAndRejectionsStayFinal(t *testing.T) {
 }
 
 func TestAdjustmentKeepsOriginalIntentAndHonorsNewProtection(t *testing.T) {
-	for _, reason := range []string{"较新的操作", "保护期"} {
-		t.Run(reason, func(t *testing.T) {
+	for _, tc := range []struct{ change, reason string }{
+		{"newer", "较新的操作"}, {"same-time", "较新的操作"}, {"hold", "保护期"},
+	} {
+		t.Run(tc.change, func(t *testing.T) {
 			q := newAdjustmentTest(t)
 			a := q.home
 			parkDevice(t, q)
@@ -193,16 +230,17 @@ func TestAdjustmentKeepsOriginalIntentAndHonorsNewProtection(t *testing.T) {
 			if _, err := q.pool.Exec(a.ctx, `WITH released AS (
 				UPDATE control_device SET lease_owner=NULL,lease_until=NULL WHERE item_id=$1 RETURNING item_id)
 				INSERT INTO control_guard(item_id,capability_key,intent_at,hold_owner,hold_until)
-				SELECT item_id,'brightness',CASE WHEN NOT $2 THEN clock_timestamp() END,
-						CASE WHEN $2 THEN $3::uuid END,
-						CASE WHEN $2 THEN clock_timestamp()+interval '1 minute' END FROM released`,
-				a.lamp, reason == "保护期", a.member); err != nil {
+				SELECT item_id,'brightness',CASE $2::text WHEN 'newer' THEN clock_timestamp()
+						 WHEN 'same-time' THEN (SELECT created_at FROM command_log WHERE request_id=$4) END,
+						CASE WHEN $2='hold' THEN $3::uuid END,
+						CASE WHEN $2='hold' THEN clock_timestamp()+interval '1 minute' END FROM released`,
+				a.lamp, tc.change, a.member, c.RequestID); err != nil {
 				t.Fatal(err)
 			}
 			err := <-done
 			wantCode(t, err, "CONFLICT")
-			if !strings.Contains(err.Error(), reason) || q.driver.count.Load() != 0 {
-				t.Fatalf("wait overtook %s: %v", reason, err)
+			if !strings.Contains(err.Error(), tc.reason) || q.driver.count.Load() != 0 {
+				t.Fatalf("wait overtook %s: %v", tc.reason, err)
 			}
 		})
 	}

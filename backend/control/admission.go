@@ -86,7 +86,7 @@ func (h *Handler) permit(ctx context.Context, tx pgx.Tx, c Command, d commandIte
  ON CONFLICT(item_id) DO UPDATE SET lease_owner=excluded.lease_owner,
   lease_until=excluded.lease_until,last_attempt_at=excluded.last_attempt_at
  WHERE control_device.lease_owner IS NULL OR control_device.lease_until<clock_timestamp()
- RETURNING last_off_at`, c.ItemID, hh, t.intentAt, t.receiptID, t.owner, leaseMS, d.updatedAt, canWaitForAdjustment(c, d)).Scan(&offAt)
+ RETURNING last_off_at`, c.ItemID, hh, t.intentAt, t.receiptID, t.owner, leaseMS, d.updatedAt, t.adjustment).Scan(&offAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return errDeviceBusy
 	}
@@ -139,7 +139,10 @@ func (h *Handler) checkGuard(ctx context.Context, tx pgx.Tx, c Command, t *dispa
 	if until.Valid && until.Time.After(now) && (c.Source == "automation" || holder != pgUUID(c.CreatedBy)) {
 		return conflict("设备正在使用，保护期至 " + until.Time.Format(time.RFC3339))
 	}
-	if last.Valid && last.Time.After(t.intentAt) {
+	// An uncommitted request may have been invisible to the queue scan.
+	// The guard stores no sequence number: a tie with a finished adjustment
+	// is ambiguous. Scene steps intentionally share their run's timestamp.
+	if last.Valid && (last.Time.After(t.intentAt) || t.adjustment && last.Time.Equal(t.intentAt)) {
 		return conflict("设备已有较新的操作，旧请求已跳过")
 	}
 	if c.Source != "automation" {
