@@ -13,16 +13,21 @@ import (
 
 // A single upsert allocates one slot across replicas. Windows start on the
 // first request and never slide on a refusal. The database owns the clock.
-func reserveBudget(ctx context.Context, db *pgxpool.Pool, bucket string, subject uuid.UUID, ceiling int, window time.Duration) (int, error) {
+func (s *Server) reserveBudget(ctx context.Context, db *pgxpool.Pool, bucket string, subject uuid.UUID, ceiling int, window time.Duration) (int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	release, err := s.budgetSlots.acquire(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
 	var wait int
-	err := db.QueryRow(ctx, `INSERT INTO request_window AS w (bucket,subject,renew_at,used)
+	err = db.QueryRow(ctx, `INSERT INTO request_window AS w (bucket,subject,renew_at,used)
         VALUES ($1,$2,statement_timestamp()+$3::int*interval '1 second',1)
         ON CONFLICT(bucket,subject) DO UPDATE SET
         used=CASE WHEN w.renew_at<=statement_timestamp() THEN 1 ELSE least(w.used+1,$4::int+1) END,
         renew_at=CASE WHEN w.renew_at<=statement_timestamp() THEN excluded.renew_at ELSE w.renew_at END
-        RETURNING CASE WHEN used<=$4 THEN 0 ELSE greatest(1,ceil(extract(epoch FROM (renew_at-statement_timestamp())))::int) END`,
+        RETURNING CASE WHEN used<=$4 THEN 0 ELSE greatest(1,ceil(extract(epoch FROM (renew_at-clock_timestamp())))::int) END`,
 		bucket, subject, int(window/time.Second), ceiling).Scan(&wait)
 	return wait, err
 }
@@ -31,7 +36,7 @@ func (s *Server) takeBudget(w http.ResponseWriter, r *http.Request, bucket strin
 	if s.options.Group == "" {
 		return true
 	} // standalone demo, per-process safety net only
-	wait, err := reserveBudget(r.Context(), s.db(), bucket, subject, n, d)
+	wait, err := s.reserveBudget(r.Context(), s.db(), bucket, subject, n, d)
 	if err != nil {
 		writeError(w, 503, gen.INTERNAL, "暂时不能核验操作额度，请稍后重试")
 		return false

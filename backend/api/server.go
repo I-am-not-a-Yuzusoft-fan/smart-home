@@ -83,6 +83,7 @@ type Server struct {
 	version            string
 	options            DeploymentOptions
 	authLimit          attemptLimiter
+	budgetSlots        requestSlots
 }
 
 // New 构造接口层。secure 为 true 时 Cookie 带 Secure（生产用）。
