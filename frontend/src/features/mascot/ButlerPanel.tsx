@@ -27,16 +27,17 @@ import {
   parseButler,
   probeButler,
   type ButlerHabitReport,
-  type ButlerHabitSuggestion,
   type ButlerParseResult,
   type ButlerProbeResult,
 } from '../../api/client.ts'
+import { useLiveStore } from '../../store/liveState.ts'
+import { blockedReason, previousReading, reviewActions, transcript, type ReviewedActions } from './approval.ts'
 import type { MascotEvent } from './director.ts'
 import type { LoadedSakuraPack } from './sakuraImport.ts'
 
-const chatKey = (scope: string) => `smarthome:butler-chat-v2:${scope}`
-const conversationKey = (scope: string) => `smarthome:butler-conversation-v2:${scope}`
-const externalLLMConsentKey = (scope: string) => `smarthome:butler-external-llm-consent-v2:${scope}`
+const chatKey = (scope: string) => `smarthome:butler-chat-v3:${scope}`
+const conversationKey = (scope: string) => `smarthome:butler-conversation-v3:${scope}`
+const externalLLMConsentKey = (scope: string) => `smarthome:butler-external-llm-consent-v3:${scope}`
 
 function getConversationId(scope: string) {
   try {
@@ -67,6 +68,8 @@ type ChatMessage = {
   source?: 'deepseek' | 'keyword-fallback'
   parseResult?: ButlerParseResult
   utterance?: string
+  preview?: ReviewedActions
+  outcome?: string
   executed?: boolean
   cancelled?: boolean
 }
@@ -77,6 +80,8 @@ type Props = {
   modelName?: string
   open: boolean
   userId?: string
+  restricted?: boolean
+  onInspect?: (id: string) => void
   onClose: () => void
   onMascotEvent: (ev: MascotEvent) => void
   pack: LoadedSakuraPack | null
@@ -90,7 +95,7 @@ function loadMessages(scope: string): ChatMessage[] {
     const raw = sessionStorage.getItem(chatKey(scope))
     if (!raw) return []
     const parsed = JSON.parse(raw) as ChatMessage[]
-    return Array.isArray(parsed) ? parsed.slice(-20) : []
+    return Array.isArray(parsed) ? transcript(parsed) : []
   } catch {
     return []
   }
@@ -102,6 +107,8 @@ export default function ButlerPanel({
   modelName: characterName,
   open,
   userId,
+  restricted,
+  onInspect,
   onClose,
   onMascotEvent,
   pack,
@@ -128,6 +135,22 @@ export default function ButlerPanel({
   const [input, setInput] = useState('')
   const [sending, setSending] = useState(false)
   const [executingId, setExecutingId] = useState<string | null>(null)
+  const [reviewedId, setReviewedId] = useState<string>()
+  const connected = useLiveStore((s) => s.connected)
+  const states = useLiveStore((s) => open ? s.states : undefined)
+  const pending = messages.find((m) => m.preview && !m.executed && !m.cancelled)
+  useEffect(() => {
+    if (!pending) return
+    const discard = (outcome: string) => setMessages((prev) => prev.map((m) => m.id === pending.id
+      ? { ...m, cancelled: true, outcome } : m))
+    if (executingId) return
+    if (!open || !connected) {
+      discard('计划已失效，请重新输入。')
+      return
+    }
+    const timer = window.setTimeout(() => discard('确认已过期，请重新输入。'), Math.max(0, pending.createdAt + 300_000 - Date.now()))
+    return () => window.clearTimeout(timer)
+  }, [open, connected, pending, executingId])
   const [forceFallback, setForceFallback] = useState(false)
   const localOnly = forceFallback || !allowExternalLLM
 
@@ -144,7 +167,7 @@ export default function ButlerPanel({
 
   useEffect(() => {
     try {
-      sessionStorage.setItem(chatKey(storageScope), JSON.stringify(messages.slice(-20)))
+      sessionStorage.setItem(chatKey(storageScope), JSON.stringify(transcript(messages)))
     } catch {
       // ignore quota errors
     }
@@ -190,8 +213,8 @@ export default function ButlerPanel({
       setTab('chat')
       return
     }
-    if (tab === 'habits') void loadHabits()
-  }, [open, tab, loadHabits])
+    if (!restricted && tab === 'habits') void loadHabits()
+  }, [open, tab, restricted, loadHabits])
 
   useEffect(() => {
     if (open && !localOnly && !probe) void runProbe(true)
@@ -210,7 +233,10 @@ export default function ButlerPanel({
 
   const sendUtterance = async (rawText: string, clarifyItemId?: string) => {
     const text = rawText.trim()
-    if (!text || sending) return
+    if (!text || sending || executingId) return
+    setReviewedId(undefined)
+    setMessages((prev) => prev.map((m) => m.parseResult && !m.cancelled && !m.executed
+      ? { ...m, cancelled: true, outcome: '已由新指令替代。' } : m))
     setSending(true)
     if (!clarifyItemId) {
       setInput('')
@@ -225,8 +251,8 @@ export default function ButlerPanel({
       const res = await parseButler({
         utterance: text,
         conversationId,
-        allowExternalLLM,
-        forceFallback,
+        allowExternalLLM: !localOnly,
+        forceFallback: localOnly,
         clarifyItemId,
       })
       setMessages((prev) => [
@@ -238,6 +264,7 @@ export default function ButlerPanel({
           createdAt: Date.now(),
           source: res.source,
           parseResult: res,
+          preview: res.status === 'confirm' ? reviewActions(res, useLiveStore.getState().states) : undefined,
           utterance: text,
         },
       ])
@@ -262,7 +289,15 @@ export default function ButlerPanel({
 
   const handleConfirmExecute = async (msg: ChatMessage) => {
     const res = msg.parseResult
-    if (!res || (res.actions.length === 0 && !res.dangerousOperation)) return
+    if (!res || msg.cancelled || msg.executed || executingId || sending || (res.highRisk && reviewedId !== msg.id)) return
+    const live = useLiveStore.getState()
+    const problem = blockedReason(res, msg.preview, live.states, live.connected, Date.now() - msg.createdAt)
+    if (problem) {
+      toast.error(problem)
+      return
+    }
+    const finish = (outcome: string, executed: boolean) => setMessages((prev) => prev.map((m) =>
+      m.id === msg.id ? { ...m, executed, cancelled: !executed, outcome } : m))
     setExecutingId(msg.id)
     try {
       const exec = await executeButler({
@@ -273,11 +308,11 @@ export default function ButlerPanel({
         })),
         confirmedHighRisk: res.highRisk,
         conversationId,
-        deleteToken: res.dangerousOperation?.token,
+        confirmationToken: res.confirmationToken,
       })
-      setMessages((prev) =>
-        prev.map((m) => (m.id === msg.id ? { ...m, executed: true } : m)),
-      )
+      const failures = (exec.results ?? []).filter((r) => r.status !== 'ok').map((r) => r.error).filter(Boolean)
+      const extra = [...new Set(failures)].filter((failure) => failure && !exec.reply.includes(failure))
+      finish([exec.reply, ...extra].join(' · '), exec.status === 'ok')
       if (exec.status === 'ok') {
         toast.success(exec.reply)
         onMascotEvent({ type: 'COMMAND_OK', summary: exec.reply })
@@ -287,6 +322,7 @@ export default function ButlerPanel({
       }
     } catch (e) {
       const errMsg = e instanceof Error ? e.message : '执行失败'
+      finish(errMsg + '。请核对设备状态，原计划不会重发。', false)
       toast.error(errMsg)
       onMascotEvent({ type: 'COMMAND_REJECTED', reason: errMsg })
     } finally {
@@ -299,22 +335,6 @@ export default function ButlerPanel({
       prev.map((m) => (m.id === msgId ? { ...m, cancelled: true } : m)),
     )
     onMascotEvent({ type: 'BUTLER_REPLY', mood: '中性', bubble: '好的，已取消本次操作。' })
-  }
-
-  const handleExecuteHabit = async (s: ButlerHabitSuggestion) => {
-    try {
-      const res = await executeButler({
-        actions: [{ itemId: s.itemId, capabilityKey: s.capabilityKey, value: s.value }],
-      })
-      if (res.status === 'ok') {
-        toast.success(`已执行建议：${s.title}`)
-        onMascotEvent({ type: 'COMMAND_OK', summary: `已执行：${s.title}` })
-      } else {
-        toast.warning(res.reply)
-      }
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : '执行习惯建议失败')
-    }
   }
 
   const handleDismissHabit = async (key: string) => {
@@ -389,8 +409,8 @@ export default function ButlerPanel({
           <button
             type="button"
             onClick={() => void runProbe(false)}
-            disabled={probing}
-            title="测试 DeepSeek / LLM 连通性（非破坏性探针）"
+            disabled={probing || localOnly}
+            title={localOnly ? '勾选外发授权后才能连接外部模型' : '测试外部模型连通性'}
             className="flex h-7 items-center gap-1 rounded-md border border-border-default bg-bg-app px-2 text-[11px] text-text-secondary hover:bg-bg-subtle"
           >
             {probing ? <Loader2 className="h-3 w-3 animate-spin" /> : <PlugZap className="h-3 w-3" />}
@@ -470,7 +490,7 @@ export default function ButlerPanel({
             <MessageSquare className="h-3 w-3" />
             <span>自然语言控制</span>
           </button>
-          <button
+          {!restricted && <button
             type="button"
             onClick={() => setTab('habits')}
             className={`flex items-center gap-1 rounded-md px-2 py-1 font-medium transition-colors ${
@@ -481,7 +501,7 @@ export default function ButlerPanel({
           >
             <Lightbulb className="h-3 w-3" />
             <span>习惯建议</span>
-          </button>
+          </button>}
         </div>
 
         {tab === 'chat' ? (
@@ -504,7 +524,8 @@ export default function ButlerPanel({
                   setConversationId(next)
                   try { sessionStorage.setItem(conversationKey(storageScope), next) } catch { /* ignore */ }
                 }}
-                title="清空对话"
+                disabled={sending || !!executingId}
+                title="清空对话与本页记录"
                 className="text-text-muted hover:text-text-primary"
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -529,6 +550,7 @@ export default function ButlerPanel({
               type="checkbox"
               className="mt-0.5 shrink-0 accent-accent"
               checked={allowExternalLLM}
+              disabled={sending || !!executingId}
               onChange={(event) => {
                 const allowed = event.target.checked
                 setAllowExternalLLM(allowed)
@@ -541,7 +563,7 @@ export default function ButlerPanel({
               }}
             />
             <span>
-              允许外部模型（默认 DeepSeek V4.1 Flash）解析本句及最近 4 条会话输入。不会附带户型、设备清单、设备状态或操作记录。会话闲置 30 分钟后清除。未勾选时仅使用本地解析。
+              允许向外部模型发送本句及获准设备的必要别名、房间和类型。系统不附加设备编号、历史、图片或实时值。请勿输入隐私信息。取消勾选后仅本地解析。
             </span>
           </label>
         </div>
@@ -558,7 +580,7 @@ export default function ButlerPanel({
                   <span>试试这样对我说：</span>
                 </div>
                 <p className="mb-2 text-[11px] text-text-muted">
-                  所有指令均先解析并经本地白名单校验，需你点击「确认执行」后才下发设备。
+                  只控制你有权使用的设备，执行前需要确认。门锁和插座仅由管理员在设备详情手动操作。
                 </p>
                 <div className="flex flex-wrap gap-1.5">
                   {['把书房台灯亮度调到 70%', '客厅电视音量调到 32%', '把客厅空调调到 26 度', '打开客厅主灯'].map((sample) => (
@@ -577,6 +599,8 @@ export default function ButlerPanel({
 
             {messages.map((msg) => {
               const pr = msg.parseResult
+              const blocked = pr?.status === 'confirm' && !msg.executed && !msg.cancelled
+                ? blockedReason(pr, msg.preview, states ?? {}, connected, Date.now() - msg.createdAt) : ''
               return (
                 <div
                   key={msg.id}
@@ -594,16 +618,16 @@ export default function ButlerPanel({
                         <span>由程序生成</span>
                         {msg.source ? (
                           <span className="rounded bg-bg-subtle px-1 py-0.2">
-                            {msg.source === 'deepseek' ? 'DeepSeek' : '本地降级'}
+                            {msg.source === 'deepseek' ? '外部模型' : '本地解析'}
                           </span>
                         ) : null}
                       </div>
                     ) : null}
 
-                    <div className="whitespace-pre-wrap leading-relaxed">{msg.text}</div>
+                    <div className="whitespace-pre-wrap break-words leading-relaxed">{msg.text}</div>
 
                     {/* 歧义候选点选（FR-8.6） */}
-                    {pr?.status === 'clarify' && pr.clarifyOptions && pr.clarifyOptions.length > 0 ? (
+                    {pr?.status === 'clarify' && !msg.cancelled && pr.clarifyOptions && pr.clarifyOptions.length > 0 ? (
                       <div className="mt-2 flex flex-wrap gap-1.5">
                         {pr.clarifyOptions.map((opt) => (
                           <button
@@ -645,37 +669,20 @@ export default function ButlerPanel({
                           </div>
                         ) : null}
 
-                        {pr.actions.length > 0 ? (
+                        {(pr.actions?.length ?? 0) > 0 ? (
                           <ul className="mb-2 space-y-1">
                             {pr.actions.map((a, idx) => (
                               <li
                                 key={`${a.itemId}-${a.capabilityKey}-${idx}`}
                                 className="flex flex-wrap items-center justify-between gap-2 text-[11px]"
                               >
-                                <span className="truncate font-medium text-text-primary">
+                                <span className="break-words font-medium text-text-primary">
                                   {a.roomName ? `${a.roomName} · ` : ''}
                                   {a.itemName}
                                 </span>
                                 <span className="shrink-0 rounded bg-accent/10 px-1.5 py-0.5 text-accent">
-                                  {a.capabilityName} → {a.displayValue}
+                                  {a.capabilityName} · {previousReading(msg.preview?.[idx]?.previous, a.unit)} → {a.displayValue}
                                 </span>
-                                {typeof a.value === 'number' && a.min != null && a.max != null && !msg.executed && !msg.cancelled && (
-                                  <input type="range" className="w-full accent-accent"
-                                    aria-label={a.itemName + a.capabilityName}
-                                    min={a.min} max={a.max} step={a.step ?? 1} value={a.value}
-                                    disabled={executingId === msg.id}
-                                    onChange={(e) => {
-                                      const value = e.currentTarget.valueAsNumber
-                                      setMessages((prev) => prev.map((m) => {
-                                        if (m.id !== msg.id || !m.parseResult) return m
-                                        const actions = m.parseResult.actions.map((action, i) => i === idx
-                                          ? { ...action, value, displayValue: String(value) + (action.unit ?? '') }
-                                          : action)
-                                        return { ...m, text: '已调整目标值，请确认后执行。', parseResult: { ...m.parseResult, actions } }
-                                      }))
-                                    }}
-                                  />
-                                )}
                               </li>
                             ))}
                           </ul>
@@ -684,17 +691,26 @@ export default function ButlerPanel({
                         {msg.executed ? (
                           <div className="flex items-center gap-1 text-[11px] text-emerald-600">
                             <Check className="h-3.5 w-3.5" />
-                            <span>已执行</span>
+                            <span>{msg.outcome || '已执行'}</span>
                           </div>
                         ) : msg.cancelled ? (
-                          <div className="text-[11px] text-text-muted">已取消</div>
-                        ) : pr.actions.length > 0 || pr.dangerousOperation ? (
+                          <div role="status" className="text-[11px] text-text-muted">{msg.outcome || '已取消'}</div>
+                        ) : blocked ? (
+                          <p role="status" className="text-xs text-status-warning">{blocked}</p>
+                        ) : (
+                          <>
+                          <p className="my-2 text-[11px] text-text-muted">5 分钟内单次有效。如需调整，请重新输入。</p>
+                          {pr.highRisk && <label className="my-2 flex items-start gap-1.5 text-xs">
+                            <input type="checkbox" className="accent-accent" checked={reviewedId === msg.id}
+                              onChange={(e) => setReviewedId(e.target.checked ? msg.id : undefined)} />
+                            我已核对影响范围和当前安全条件
+                          </label>}
                           <div className="flex items-center gap-1.5">
                             <button
                               type="button"
-                              disabled={executingId === msg.id}
+                              disabled={!!executingId || sending || (pr.highRisk && reviewedId !== msg.id)}
                               onClick={() => void handleConfirmExecute(msg)}
-                              className={`flex flex-1 items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-white ${
+                              className={`flex min-h-9 flex-1 items-center justify-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-white disabled:opacity-50 ${
                                 pr.highRisk
                                   ? 'bg-amber-600 hover:bg-amber-700'
                                   : 'bg-accent hover:opacity-90'
@@ -709,13 +725,15 @@ export default function ButlerPanel({
                             </button>
                             <button
                               type="button"
+                              disabled={!!executingId}
                               onClick={() => handleCancelAction(msg.id)}
                               className="rounded-md border border-border-default px-2 py-1 text-[11px] text-text-secondary hover:bg-bg-subtle"
                             >
                               取消
                             </button>
                           </div>
-                        ) : null}
+                          </>
+                        )}
                       </div>
                     ) : null}
                   </div>
@@ -742,7 +760,7 @@ export default function ButlerPanel({
             />
             <button
               type="submit"
-              disabled={sending || !input.trim()}
+              disabled={sending || !!executingId || !input.trim()}
               className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-accent text-white disabled:opacity-45"
               aria-label="发送指令"
             >
@@ -791,10 +809,11 @@ export default function ButlerPanel({
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => void handleExecuteHabit(s)}
+                    disabled={!onInspect}
+                    onClick={() => { onInspect?.(s.itemId); onClose() }}
                     className="flex-1 rounded-md bg-accent px-2 py-1 text-[11px] font-medium text-white hover:opacity-90"
                   >
-                    立即执行
+                    查看设备并核对
                   </button>
                   <button
                     type="button"

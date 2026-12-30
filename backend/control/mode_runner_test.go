@@ -4,12 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/control/controltest"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -71,19 +71,7 @@ func (c *countingCommandHandler) count() int {
 
 func openTestPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		if os.Getenv("CI") != "" {
-			t.Fatal("CI 上必须设置 TEST_DATABASE_URL")
-		}
-		t.Skip("未设置 TEST_DATABASE_URL，跳过需要数据库的测试")
-	}
-	pool, err := pgxpool.New(context.Background(), dsn)
-	if err != nil {
-		t.Fatalf("连接数据库失败: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	return pool
+	return controltest.Open(t)
 }
 
 func TestModeRunnerActionDelayAndIdempotentAdvance(t *testing.T) {
@@ -97,7 +85,7 @@ func TestModeRunnerActionDelayAndIdempotentAdvance(t *testing.T) {
 	leaveModeID := uuid.MustParse("00000000-0000-4000-8000-000000000502")
 	adminID := uuid.MustParse("00000000-0000-4000-8000-000000000001")
 
-	detail, err := runner.Start(context.Background(), leaveModeID, adminID, "manual")
+	detail, err := runner.StartWithRequest(context.Background(), leaveModeID, adminID, "manual", control.StartRequest{RequestID: uuid.New(), ConfirmHousehold: true})
 	if err != nil {
 		t.Fatalf("Start 失败: %v", err)
 	}
@@ -150,7 +138,7 @@ func TestModeRunnerCancelDuringDelay(t *testing.T) {
 	leaveModeID := uuid.MustParse("00000000-0000-4000-8000-000000000502")
 	adminID := uuid.MustParse("00000000-0000-4000-8000-000000000001")
 
-	detail, err := runner.Start(context.Background(), leaveModeID, adminID, "manual")
+	detail, err := runner.StartWithRequest(context.Background(), leaveModeID, adminID, "manual", control.StartRequest{RequestID: uuid.New(), ConfirmHousehold: true})
 	if err != nil {
 		t.Fatalf("Start 失败: %v", err)
 	}

@@ -2,77 +2,105 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// runAutoMigrations 在开启 AUTO_MIGRATE=true 时幂等执行 sqlDir 下的 0*.sql 迁移；
-// 若数据库为全新空库（app_user 无记录）且存在 seed.sql 且未关闭 AUTO_SEED，则一并写入演示数据。
-func runAutoMigrations(ctx context.Context, pool *pgxpool.Pool, sqlDir string, autoSeed bool, log *slog.Logger) error {
-	if _, err := pool.Exec(ctx, `
-		CREATE TABLE IF NOT EXISTS schema_migrations (
-			filename TEXT PRIMARY KEY,
-			applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
-		)
-	`); err != nil {
-		return fmt.Errorf("创建 schema_migrations 失败: %w", err)
-	}
+// Only strip standalone outer transaction delimiters from our checked-in
+// scripts. PL/pgSQL function bodies and DO blocks remain intact.
+var outerTransaction = regexp.MustCompile(`(?im)^[ \t]*(?:BEGIN|COMMIT);[ \t]*$`)
 
+func runAutoMigrations(ctx context.Context, pool *pgxpool.Pool, sqlDir string, autoSeed bool, log *slog.Logger) error {
 	entries, err := os.ReadDir(sqlDir)
 	if err != nil {
-		return fmt.Errorf("读取 SQL 目录 %s 失败: %w", sqlDir, err)
+		return fmt.Errorf("读取迁移目录: %w", err)
 	}
-	var migrations []string
+	var names []string
 	for _, entry := range entries {
 		name := entry.Name()
 		if !entry.IsDir() && strings.HasPrefix(name, "0") && strings.HasSuffix(name, ".sql") {
-			migrations = append(migrations, name)
+			names = append(names, name)
 		}
 	}
-	sort.Strings(migrations)
-
-	for _, name := range migrations {
-		var already bool
-		if err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE filename = $1)`, name).Scan(&already); err != nil {
-			return fmt.Errorf("检查迁移 %s 状态失败: %w", name, err)
-		}
-		if already {
-			continue
-		}
+	if len(names) == 0 {
+		return fmt.Errorf("迁移目录为空")
+	}
+	sort.Strings(names)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	// Serialise concurrent cold starts across both channels. Transaction-scoped
+	// locks cannot leak to the next request that borrows a pooled connection.
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(7594271333421);
+ CREATE TABLE IF NOT EXISTS schema_migrations(filename text PRIMARY KEY,applied_at timestamptz NOT NULL DEFAULT now());
+ ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS checksum text`); err != nil {
+		return err
+	}
+	var applied []string
+	for _, name := range names {
 		raw, err := os.ReadFile(filepath.Join(sqlDir, name))
 		if err != nil {
-			return fmt.Errorf("读取迁移 %s 失败: %w", name, err)
+			return err
 		}
-		if _, err := pool.Exec(ctx, string(raw)); err != nil {
-			return fmt.Errorf("执行迁移 %s 失败: %w", name, err)
+		script := strings.ReplaceAll(string(raw), "\r\n", "\n")
+		sum := fmt.Sprintf("%x", sha256.Sum256([]byte(script)))
+		var checksum string
+		err = tx.QueryRow(ctx, `SELECT COALESCE((SELECT COALESCE(checksum,'legacy') FROM schema_migrations WHERE filename=$1),'')`, name).Scan(&checksum)
+		if err != nil {
+			return err
 		}
-		if _, err := pool.Exec(ctx, `INSERT INTO schema_migrations (filename) VALUES ($1) ON CONFLICT DO NOTHING`, name); err != nil {
-			return fmt.Errorf("记录迁移 %s 失败: %w", name, err)
-		}
-		log.Info("已应用数据库迁移", "file", name)
-	}
-
-	if autoSeed {
-		seedPath := filepath.Join(sqlDir, "seed.sql")
-		if _, err := os.Stat(seedPath); err == nil {
-			var userCount int
-			if err := pool.QueryRow(ctx, `SELECT count(*) FROM app_user`).Scan(&userCount); err == nil && userCount == 0 {
-				raw, err := os.ReadFile(seedPath)
-				if err != nil {
-					return fmt.Errorf("读取 seed.sql 失败: %w", err)
-				}
-				if _, err := pool.Exec(ctx, string(raw)); err != nil {
-					return fmt.Errorf("执行 seed.sql 失败: %w", err)
-				}
-				log.Info("已写入初始演示数据", "file", seedPath)
+		switch checksum {
+		case sum:
+			continue
+		case "legacy":
+			// The #95 ledger recorded names only. Pin the checked out SQL once.
+			if _, err := tx.Exec(ctx, "UPDATE schema_migrations SET checksum=$2 WHERE filename=$1", name, sum); err != nil {
+				return err
 			}
+			continue
+		case "":
+		default:
+			return fmt.Errorf("已发布迁移 %s 的校验值改变，请新增迁移文件", name)
 		}
+		if _, err := tx.Exec(ctx, outerTransaction.ReplaceAllString(script, "")); err != nil {
+			return fmt.Errorf("执行 %s 失败: %w", name, err)
+		}
+		if _, err := tx.Exec(ctx, "INSERT INTO schema_migrations(filename,checksum) VALUES($1,$2)", name, sum); err != nil {
+			return err
+		}
+		applied = append(applied, name)
+	}
+	if autoSeed {
+		var empty bool
+		if err = tx.QueryRow(ctx, "SELECT NOT EXISTS(SELECT 1 FROM app_user)").Scan(&empty); err != nil {
+			return err
+		}
+		if empty {
+			raw, err := os.ReadFile(filepath.Join(sqlDir, "seed.sql"))
+			if err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx, outerTransaction.ReplaceAllString(strings.ReplaceAll(string(raw), "\r\n", "\n"), "")); err != nil {
+				return fmt.Errorf("写入演示数据: %w", err)
+			}
+			applied = append(applied, "seed.sql")
+		}
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return err
+	}
+	if len(applied) > 0 {
+		log.Info("数据库迁移已提交", "files", applied)
 	}
 	return nil
 }

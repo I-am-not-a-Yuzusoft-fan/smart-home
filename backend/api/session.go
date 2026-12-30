@@ -11,16 +11,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	openapi_types "github.com/oapi-codegen/runtime/types"
 )
 
 // ErrInvalidSession 表示会话 Cookie 缺失、签名不符或已过期。
 var ErrInvalidSession = errors.New("会话无效")
 
-// SessionCodec 把「用户 id + 过期时间」签成不透明 Cookie 值。
-//
-// 不用服务端会话表：Cookie 自带过期时间，签名保证不可伪造；
-// 退出登录只需让浏览器丢弃它，代价是无法逐个吊销——MVP 阶段够用。
+// Each login gets a random ID so signing in twice in one second yields independently revocable sessions.
 type SessionCodec struct {
 	secret []byte
 	ttl    time.Duration
@@ -35,20 +34,23 @@ func NewSessionCodec(secret string, ttl time.Duration) *SessionCodec {
 // TTL 返回会话有效期，供 Cookie 的 MaxAge 使用。
 func (c *SessionCodec) TTL() time.Duration { return c.ttl }
 
-// Sign 生成 "<uid>.<exp>.<sig>" 形式的会话值。
+// Sign 生成有独立会话 ID 的签名值。
 func (c *SessionCodec) Sign(uid openapi_types.UUID) string {
-	payload := fmt.Sprintf("%s.%d", uid.String(), c.now().Add(c.ttl).Unix())
+	payload := fmt.Sprintf("%s.%d.%s", uid.String(), c.now().Add(c.ttl).Unix(), uuid.NewString())
 	return payload + "." + c.mac(payload)
 }
 
 // Verify 校验签名与过期时间，返回其中的用户 id。
 func (c *SessionCodec) Verify(value string) (openapi_types.UUID, error) {
 	parts := strings.Split(value, ".")
-	if len(parts) != 3 {
+	if len(parts) != 4 {
 		return openapi_types.UUID{}, ErrInvalidSession
 	}
-	payload := parts[0] + "." + parts[1]
-	if !hmac.Equal([]byte(c.mac(payload)), []byte(parts[2])) {
+	if _, err := uuid.Parse(parts[2]); err != nil {
+		return openapi_types.UUID{}, ErrInvalidSession
+	}
+	payload := strings.Join(parts[:3], ".")
+	if !hmac.Equal([]byte(c.mac(payload)), []byte(parts[3])) {
 		return openapi_types.UUID{}, ErrInvalidSession
 	}
 	exp, err := strconv.ParseInt(parts[1], 10, 64)

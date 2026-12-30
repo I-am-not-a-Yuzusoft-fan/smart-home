@@ -1,0 +1,265 @@
+"""Local Docker laboratory for isolated deployment tests. No cloud clients.
+
+Use only freshly built smart-home-local:* images. No existing databases,
+credentials or host directories are mounted. Results never include secrets.
+"""
+import concurrent.futures
+from dataclasses import dataclass
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import time
+
+
+PG_IMAGE = "postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325"
+
+
+def millis(start):
+    return round(1000 * (time.monotonic() - start), 1)
+
+
+def require(value, message):
+    if not value:
+        raise RuntimeError(message)
+
+
+def docker(*args, data=None, env=None, timeout=120, binary=False):
+    # The CLI receives only environment variable names. Local throwaway
+    # passwords are never interpolated into command lines.
+    result = subprocess.run(["docker", *args], input=data, capture_output=True,
+                            env=env, timeout=timeout, check=False)
+    if result.returncode:
+        raise RuntimeError("Docker step failed (" + args[0] + "): " +
+                           result.stderr.decode("utf8", errors="replace")[:320])
+    if binary:
+        return result.stdout
+    return result.stdout.decode("utf8").strip()
+
+
+def require_local():
+    require(not os.environ.get("DOCKER_HOST"), "Clear DOCKER_HOST before local tests")
+    host = docker("context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+    require(host.startswith(("npipe://", "unix://")), "Only a local Docker engine is supported")
+    require(docker("version", "--format", "{{.Server.Os}}") == "linux", "Linux containers required")
+
+
+@dataclass
+class Instance:
+    id: str
+    port: int
+    channel: str
+    ready_ms: float = 0
+
+    def request(self, path, payload=None, cookie="", method=None, csrf=True, timeout=8):
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        headers = {"Content-Type": "application/json"}
+        if csrf:
+            headers["X-Requested-With"] = "fetch"
+        if cookie:
+            headers["Cookie"] = cookie
+        data = json.dumps(payload).encode() if payload is not None else None
+        try:
+            conn.request(method or ("POST" if data else "GET"), path, body=data, headers=headers)
+            res = conn.getresponse()
+            body = res.read(1048576)
+            content = json.loads(body) if body and "application/json" in res.getheader("Content-Type", "") else {}
+            return res.status, content, res.getheader("Set-Cookie", "")
+        finally:
+            conn.close()
+
+    def wait(self, active=None, timeout=60):
+        until = time.monotonic() + timeout
+        while time.monotonic() < until:
+            try:
+                status, body, _ = self.request("/api/readyz", timeout=3)
+                if status == 200 and body.get("ready") and (active is None or body["active"] == active):
+                    require(body["channel"] == self.channel, "Wrong binary channel")
+                    return body
+            except (OSError, ValueError):
+                pass
+            time.sleep(.15)
+        raise RuntimeError("Readiness timeout for " + self.channel)
+
+
+class Lab:
+    """One deployment group. All resources are private to this fixture."""
+
+    def __init__(self):
+        self.group = "micro-" + secrets.token_hex(6)
+        self.password = secrets.token_hex(24)
+        self.session = secrets.token_hex(32)
+        self.code = secrets.token_hex(16)
+        self.ids = []
+        self.network = None
+        self.db = None
+
+    def __enter__(self):
+        require_local()
+        try:
+            self.network = docker("network", "create", "--label",
+                                  "smart-home.lab=" + self.group, self.group)
+            self.db = self.run(["--network-alias", "pg", "--shm-size", "128m"],
+                               {"POSTGRES_PASSWORD": self.password, "POSTGRES_DB": "micro"},
+                               PG_IMAGE)
+            self.wait_db()
+            return self
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+
+    def __exit__(self, *_):
+        # Only remove IDs returned by successful docker runs in this process.
+        if self.ids:
+            docker("rm", "--force", "--volumes", *list(reversed(self.ids)))
+        if self.network:
+            docker("network", "rm", self.network)
+
+    def run(self, options, variables, image):
+        opts = ["run", "-d", "--network", self.group, "--label", "smart-home.lab=" + self.group]
+        for name in variables:
+            opts.extend(["--env", name])
+        cid = docker(*opts, *options, image, env={**os.environ, **variables})
+        require(re.fullmatch(r"[0-9a-f]{64}", cid), "Unexpected container handle")
+        self.ids.append(cid)
+        return cid
+
+    def sql(self, sql, database="micro"):
+        return docker("exec", "-i", self.db, "psql", "-U", "postgres", "-XAtq",
+                      "-v", "ON_ERROR_STOP=1", "-d", database, data=sql.encode())
+
+    def wait_db(self):
+        until = time.monotonic() + 60
+        while time.monotonic() < until:
+            try:
+                # TCP becomes ready only after the temporary init server exits.
+                docker("exec", self.db, "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "micro")
+                return
+            except RuntimeError:
+                time.sleep(.4)
+        raise RuntimeError("PostgreSQL unavailable")
+
+    def start(self, channel, group=None, failure_rate="0", wait=True, database="micro", image=None):
+        require(channel in ("stable", "latest"), "Unexpected channel")
+        tag = image or "smart-home-local:" + channel
+        require(re.fullmatch("smart-home-local:[a-z0-9.-]+", tag), "Use a locally built lab image")
+        # Fail before docker run if a tag is absent. Never fetch a project image.
+        docker("image", "inspect", "--format", "{{.Id}}", tag)
+        env = {
+          "DATABASE_URL": f"postgres://postgres:{self.password}@pg:5432/{database}?sslmode=disable",
+          "SESSION_SECRET": self.session, "MICRO_GROUP": group or self.group,
+          "HOUSEHOLD_REGISTRATION_CODE": self.code, "RELEASE_CHANNEL": channel,
+          "DEMO_MODE": "false", "AUTO_MIGRATE": "true", "AUTO_SEED": "false",
+          "MIJIA_TRANSPORT": "test", "SIMULATOR_DELAY": "15ms",
+          "SIMULATOR_FAILURE_RATE": failure_rate, "DB_MAX_CONNS": "10",
+          "AGENT_ENABLED": str(channel == "latest").lower(),
+          "K_SERVICE": "local-simulation", "K_REVISION": channel + secrets.token_hex(4),
+        }
+        start = time.monotonic()
+        cid = self.run(["--pull", "never", "--publish", "127.0.0.1::8080",
+                        "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                        "--cpus=1", "--memory=512m"], env, tag)
+        if not wait:
+            return cid
+        try:
+            endpoint = docker("port", cid, "8080/tcp")
+        except RuntimeError:
+            state = docker("inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", cid)
+            raise RuntimeError("No published loopback port. Process state " + state) from None
+        require(endpoint.startswith("127.0.0.1:"), "Application port must be local")
+        instance = Instance(cid, int(endpoint.split(":")[1]), channel)
+        try:
+            instance.wait()
+        except RuntimeError:
+            # Deliberately avoid dumping container logs containing sensitive settings.
+            state = docker("inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", cid)
+            raise RuntimeError("Application readiness failed. Process state " + state) from None
+        instance.ready_ms = millis(start)
+        return instance
+
+    def pair(self, channel, **options):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            pair = list(pool.map(lambda _: self.start(channel, **options), range(2)))
+        if channel == "latest":
+            self.activate("paused")
+            self.activate(channel)
+        for server in pair:
+            server.wait(True)
+        return pair
+
+    def activate(self, target):
+        require(target in ("stable", "latest", "paused"), "Invalid activation")
+        require(self.sql(f"""UPDATE deployment_guard SET active_channel='{target}',modified_at=now()
+                            WHERE group_id='{self.group}'
+                              AND ('{target}'='paused' OR active_channel='paused')
+                            RETURNING active_channel""") == target, "Unexpected active group or channel")
+
+    def sample(self, pair):
+        ids = [app.id for app in pair]
+        raw = docker("stats", "--no-stream", "--format", "{{.MemUsage}}|{{.CPUPerc}}", *ids)
+        def mib(raw):
+            match = re.match(r"([0-9.]+)\s*([a-zA-Z]+)", raw)
+            return round(float(match[1]) * {"B": 2**-20, "KiB": 2**-10, "MiB": 1, "GiB": 1024}[match[2]], 3)
+        rows = [line.split("|") for line in raw.splitlines()]
+        return {"memoryMiB": [mib(x[0]) for x in rows],
+                "cpuPercent": [float(x[1].rstrip("%")) for x in rows],
+                "connections": int(self.sql("SELECT count(*) FROM pg_stat_activity WHERE application_name LIKE 'smart-home-%'"))}
+
+
+def bench(args):
+    binary = str(Path(args.bench).resolve(strict=True))
+    with Lab() as lab:
+        opts = {"failure_rate": "0.3" if args.failures else "0"}
+        if args.image:
+            opts["image"] = args.image
+        pair = lab.pair(args.channel, **opts)
+        image_id = docker("inspect", "--format", "{{.Image}}", pair[0].id)
+        ports = ",".join(str(app.port) for app in pair)
+        command = [binary, "--ports", ports, "--homes", str(args.homes), "--workers", str(args.workers)]
+        if args.failures:
+            command += ["--failures"]
+        if args.duration:
+            command += ["--duration", args.duration, "--rate", str(args.rate)]
+        else:
+            command += ["--requests", str(args.requests)]
+        samples = []
+        start = time.monotonic()
+        with subprocess.Popen(command, env={**os.environ, "HOUSEHOLD_REGISTRATION_CODE": lab.code},
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as runner:
+            while runner.poll() is None:
+                samples.append({"second": round(time.monotonic() - start, 1), **lab.sample(pair)})
+                try:
+                    runner.wait(timeout=6 if args.duration else .1)
+                except subprocess.TimeoutExpired:
+                    pass
+            stdout, _ = runner.communicate()
+        result = json.loads(stdout)
+        require(bool(samples), "No telemetry")
+        result["container"] = {"image": image_id, "dbImage": PG_IMAGE, "cpuPerApp": 1, "mibPerApp": 512,
+                               "startupReadyMs": [app.ready_ms for app in pair],
+                               "maxAppConnections": max(s["connections"] for s in samples),
+                               "maxAppMiB": max(max(s["memoryMiB"]) for s in samples),
+                               "samples": samples}
+        Path(args.output).write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(args.channel, args.homes, result["passed"], result.get("failure", ""), result["load"]["requests"],
+              result["load"]["successfulReadMs"], result["load"]["successfulWriteMs"], flush=True)
+        require(runner.returncode == 0 and result["passed"], "Benchmark did not pass")
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("channel", choices=["stable", "latest"])
+    parser.add_argument("--homes", type=int, choices=(1, 2, 3), default=3)
+    parser.add_argument("--workers", type=int, default=24)
+    parser.add_argument("--requests", type=int, default=1500)
+    parser.add_argument("--duration")
+    parser.add_argument("--rate", type=int, default=8)
+    parser.add_argument("--bench", required=True)
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--image")
+    parser.add_argument("--failures", action="store_true")
+    bench(parser.parse_args())

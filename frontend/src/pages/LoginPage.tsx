@@ -1,7 +1,7 @@
 import { AlertCircle, Home, KeyRound, Loader2, Shield, User, UserPlus } from 'lucide-react'
 import { useState, type FormEvent } from 'react'
 import { toast } from 'sonner'
-import { ApiError, login, register, type SessionUser } from '../api/client.ts'
+import { ApiError, login, register, type PublicConfig, type SessionUser } from '../api/client.ts'
 import { Badge } from '../components/ui/badge.tsx'
 import { Button } from '../components/ui/button.tsx'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card.tsx'
@@ -12,6 +12,7 @@ import { cn } from '../lib/utils.ts'
 type Props = {
   onSignedIn: (user: SessionUser) => void
   notice: string | null
+  config?: PublicConfig
 }
 
 type AuthTab = 'login' | 'register'
@@ -21,12 +22,13 @@ type AuthTab = 'login' | 'register'
  * - 登录：支持输入任意家庭账号，并提供默认演示家庭（zhang / li）一键填入；
  * - 注册：可选管理员（自动建新家庭并生成绑定码）或普通成员（注册后需先绑定家庭码）。
  */
-export default function LoginPage({ onSignedIn, notice }: Props) {
+export default function LoginPage({ onSignedIn, notice, config }: Props) {
   const [tab, setTab] = useState<AuthTab>('login')
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [displayName, setDisplayName] = useState('')
   const [role, setRole] = useState<'admin' | 'member'>('admin')
+  const [groupCode, setGroupCode] = useState('')
   const [householdName, setHouseholdName] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
@@ -34,6 +36,10 @@ export default function LoginPage({ onSignedIn, notice }: Props) {
   async function onSubmit(e: FormEvent) {
     e.preventDefault()
     setError(null)
+    if (tab === 'register' && new TextEncoder().encode(password).length < (config?.demo ? 6 : 10)) {
+      setError(config?.demo ? '登录口令至少 6 字节。' : '请设置至少 10 字节的口令，例如 10 个英文字母或数字。')
+      return
+    }
     setSubmitting(true)
     try {
       if (tab === 'login') {
@@ -46,10 +52,11 @@ export default function LoginPage({ onSignedIn, notice }: Props) {
           password,
           displayName: displayName.trim() || undefined,
           role,
+          groupCode: role === 'admin' && config?.registrationCodeRequired !== false ? groupCode.trim() || undefined : undefined,
           householdName: role === 'admin' ? householdName.trim() || undefined : undefined,
         })
         if (role === 'admin') {
-          toast.success(`管理员账号已创建，家庭绑定码：${me.inviteToken ?? ''}`)
+          toast.success('家庭已创建。在成员管理中邀请其他家人加入。')
         } else {
           toast.success('普通成员账号已创建，请先输入家庭绑定码加入家庭')
         }
@@ -87,14 +94,14 @@ export default function LoginPage({ onSignedIn, notice }: Props) {
             <div className="flex h-10 w-10 items-center justify-center rounded-[var(--radius-md)] bg-accent-soft text-accent">
               <Home className="h-5 w-5" />
             </div>
-            <Badge variant="accent">智能家居可视化中枢</Badge>
+            <Badge variant="accent">{config?.demo ? '演示家庭' : '智能家居中枢'}{config?.channel === 'latest' ? ' · 体验版' : config ? ' · 稳定版' : ''}</Badge>
           </div>
           <div>
             <CardTitle className="text-xl">{tab === 'login' ? '欢迎登录' : '注册新账号'}</CardTitle>
             <CardDescription className="mt-1 text-sm">
               {tab === 'login'
                 ? '使用家庭账号登录，进入所属家庭的平面图与设备控制'
-                : '管理员自动创建独立家庭并生成绑定码；普通成员需先绑定家庭'}
+                : '新建家庭需管理员账号。加入现有家庭请选择普通成员。'}
             </CardDescription>
           </div>
 
@@ -224,6 +231,22 @@ export default function LoginPage({ onSignedIn, notice }: Props) {
               </div>
             )}
 
+            {tab === 'register' && role === 'admin' && config?.registrationCodeRequired !== false && (
+              <div className="space-y-1.5">
+                <Label htmlFor="group-code">部署组注册码</Label>
+                <Input
+                  id="group-code"
+                  type="password"
+                  value={groupCode}
+                  onChange={(event) => setGroupCode(event.target.value)}
+                  placeholder="向部署者索取建家注册码"
+                  autoComplete="off"
+                  required={config?.registrationCodeRequired}
+                />
+                <p className="text-xs text-text-muted">已有家庭绑定码或访客码？请改选普通成员，登录后再加入。</p>
+              </div>
+            )}
+
             <div className="space-y-1.5">
               <Label htmlFor="login-password">口令</Label>
               <div className="relative">
@@ -234,9 +257,8 @@ export default function LoginPage({ onSignedIn, notice }: Props) {
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   autoComplete={tab === 'login' ? 'current-password' : 'new-password'}
-                  placeholder={tab === 'register' ? '至少 6 位登录口令' : '请输入登录口令'}
+                  placeholder={tab === 'register' ? (config?.demo ? '至少 6 字节' : '至少 10 字节') : '请输入登录口令'}
                   required
-                  minLength={tab === 'register' ? 6 : undefined}
                   className="pl-9"
                 />
               </div>
@@ -269,7 +291,7 @@ export default function LoginPage({ onSignedIn, notice }: Props) {
             </Button>
           </form>
 
-          <div className="space-y-2 border-t border-border-default pt-4">
+          {config?.demo && <div className="space-y-2 border-t border-border-default pt-4">
             <p className="text-xs font-medium text-text-muted">默认演示家庭账号（点击一键填入）</p>
             <div className="grid grid-cols-2 gap-2">
               <Button
@@ -298,7 +320,8 @@ export default function LoginPage({ onSignedIn, notice }: Props) {
                 免登录进入只读挂墙大屏 (/wall) →
               </a>
             </div>
-          </div>
+          </div>}
+          {config?.version && <p className="truncate text-center text-[11px] text-text-muted" title={config.version}>服务版本 {config.version}</p>}
         </CardContent>
       </Card>
     </main>

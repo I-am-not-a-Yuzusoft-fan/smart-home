@@ -48,7 +48,7 @@ export const useLiveStore = create<LiveStore>((set, get) => ({
   connected: false,
   lastSeq: null,
   setConnected: (connected) => set({ connected }),
-  reset: () => set({ states: {}, lastChange: undefined, runSteps: {}, runStatuses: {}, latestRunId: null, lastSeq: null }),
+  reset: () => set({ connected: false, states: {}, lastChange: undefined, runSteps: {}, runStatuses: {}, latestRunId: null, lastSeq: null }),
   seedRun: (run) =>
     set((store) => {
       const existing = store.runSteps[run.id] ?? {}
@@ -122,50 +122,105 @@ export function useLiveValue(itemId: string | null | undefined, capabilityKey: s
   return useLiveStore((store) => (itemId ? store.states[keyOf(itemId, capabilityKey)]?.value : undefined))
 }
 
-/**
- * 连上 /ws/state：先收全量快照，之后只收增量。
- * 断线 1.5s 后自动重连；重连时 store 清掉 lastSeq，服务端会先发一份新快照。
- */
-export function connectLiveState(onGap: () => void, onSynced?: () => void) {
-  let socket: WebSocket | null = null
-  let timer: number | null = null
+/** 只有收到完整快照后，工作台才进入可控状态。断线保留只读参考，退出即清空。 */
+export function connectLiveState(
+  onGap: () => void,
+  onSynced?: () => void,
+  onAccessChanged?: () => void,
+) {
+  let active: WebSocket | undefined
+  let timer: number | undefined
   let stopped = false
+  let retries = 0
 
-  const connect = () => {
+  const stop = () => {
     if (stopped) return
-    useLiveStore.setState({ connected: false })
+    stopped = true
+    window.clearTimeout(timer)
+    active?.close()
+    active = undefined
+    useLiveStore.getState().reset()
+  }
+  const revoke = () => {
+    stop()
+    onAccessChanged?.()
+  }
+  const reconnect = () => {
+    if (stopped) return
+    window.clearTimeout(timer)
+    useLiveStore.setState({ connected: false, lastSeq: null })
+    const delay = Math.min(20_000, 1000 * 2 ** retries++) * (0.8 + Math.random() * 0.4)
+    timer = window.setTimeout(connect, delay)
+  }
+  function connect() {
+    if (stopped) return
+    useLiveStore.setState({ connected: false, lastSeq: null })
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    socket = new WebSocket(`${protocol}//${window.location.host}/ws/state`)
-    socket.onopen = () => useLiveStore.setState({ connected: true, lastSeq: null })
+    let socket: WebSocket
+    try {
+      socket = active = new WebSocket(`${protocol}//${window.location.host}/ws/state`)
+    } catch {
+      reconnect()
+      return
+    }
+    const lost = () => {
+      if (stopped || active !== socket) return
+      active = undefined
+      useLiveStore.getState().reset()
+      onGap()
+      socket.close()
+      reconnect()
+    }
+    timer = window.setTimeout(lost, 15_000)
     socket.onmessage = (event) => {
+      if (stopped || active !== socket) return
       let envelope: { seq: number; type: string; payload: unknown }
       try {
-        envelope = JSON.parse(event.data) as { seq: number; type: string; payload: unknown }
+        envelope = JSON.parse(event.data)
       } catch {
+        lost()
+        return
+      }
+      if (envelope?.type === 'access_changed') {
+        revoke()
+        return
+      }
+      if (!envelope || !Number.isSafeInteger(envelope.seq) || !envelope.payload || typeof envelope.payload !== 'object') {
+        lost()
         return
       }
       const { lastSeq } = useLiveStore.getState()
-      if ((envelope.type === 'state' || envelope.type === 'run_step') && lastSeq !== null && envelope.seq > lastSeq + 1) {
-        useLiveStore.getState().reset()
-        onGap()
-        socket?.close()
+      if (envelope.type === 'snapshot') {
+        if (!('states' in envelope.payload) || !Array.isArray(envelope.payload.states) ||
+            !envelope.payload.states.every((st) => st && typeof st.itemId === 'string' && typeof st.capabilityKey === 'string')) {
+          lost()
+          return
+        }
+        window.clearTimeout(timer)
+        retries = 0
+        useLiveStore.getState().applyEnvelope(envelope)
+        useLiveStore.setState({ connected: true })
+        onSynced?.()
+        return
+      }
+      if (envelope.type !== 'state' && envelope.type !== 'run_step') return
+      if (lastSeq === null || envelope.seq > lastSeq + 1) {
+        lost()
         return
       }
       useLiveStore.getState().applyEnvelope(envelope)
-      if (envelope.type === 'snapshot') onSynced?.()
     }
-    socket.onclose = () => {
-      useLiveStore.setState({ connected: false })
-      if (!stopped) timer = window.setTimeout(connect, 1500)
+    socket.onclose = (event) => {
+      if (stopped || active !== socket) return
+      active = undefined
+      if (event.code === 4401 || event.code === 4403 || event.code === 1008) {
+        revoke()
+        return
+      }
+      reconnect()
     }
   }
 
   connect()
-
-  return () => {
-    stopped = true
-    if (timer) window.clearTimeout(timer)
-    socket?.close()
-    useLiveStore.setState({ connected: false })
-  }
+  return stop
 }

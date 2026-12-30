@@ -13,6 +13,14 @@ export type Placement = {
   snapped?: boolean
 }
 
+export function coordinatePlacement(
+  type: ItemType, x: string, y: string, scale: number,
+  plan: Pick<Plan, 'walls' | 'openings'>, items: Item[], types: Map<string, ItemType>,
+): Placement | null {
+  if ([x, y].some((value) => !value.trim() || !Number.isFinite(+value) || +value < 0 || +value > 5000)) return null
+  return placementAt(type, { x: +x, y: +y }, scale, false, plan, items, types)
+}
+
 // 预览与落库使用同一组世界坐标、吸附和碰撞规则。
 export function placementAt(
   type: ItemType, point: Pt, scale: number, force: boolean,

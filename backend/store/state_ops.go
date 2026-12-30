@@ -35,12 +35,13 @@ func ListStateHistoryRange(
 		SELECT id, item_id, capability_key, value, source, recorded_at
 		FROM state_history
 		WHERE item_id = $1
+		  AND EXISTS (SELECT 1 FROM item WHERE id = $1 AND household_id = $6)
 		  AND ($2::text IS NULL OR capability_key = $2)
 		  AND ($3::timestamptz IS NULL OR recorded_at >= $3)
 		  AND ($4::timestamptz IS NULL OR recorded_at <= $4)
 		ORDER BY recorded_at DESC, id DESC
 		LIMIT $5
-	`, pgtype.UUID{Bytes: itemID, Valid: true}, keyArg, fromArg, toArg, limit)
+	`, pgtype.UUID{Bytes: itemID, Valid: true}, keyArg, fromArg, toArg, limit, HouseholdFrom(ctx))
 	if err != nil {
 		return nil, err
 	}

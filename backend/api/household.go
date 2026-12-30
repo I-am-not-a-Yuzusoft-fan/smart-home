@@ -2,10 +2,10 @@ package api
 
 import (
 	"errors"
+	itemstore "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 	"net/http"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 	openapi_types "github.com/oapi-codegen/runtime/types"
@@ -17,13 +17,16 @@ import (
 var reValidUsername = regexp.MustCompile(`^[a-zA-Z0-9_.-]{2,32}$`)
 
 type sessionUserResponse struct {
-	Id            openapi_types.UUID     `json:"id"`
-	Username      string                 `json:"username"`
-	DisplayName   string                 `json:"displayName"`
-	Role          gen.SessionUserRole    `json:"role"`
-	HouseholdId   *string                `json:"householdId,omitempty"`
-	HouseholdName string                 `json:"householdName,omitempty"`
-	InviteToken   string                 `json:"inviteToken,omitempty"`
+	Id             openapi_types.UUID     `json:"id"`
+	Username       string                 `json:"username"`
+	DisplayName    string                 `json:"displayName"`
+	Role           gen.SessionUserRole    `json:"role"`
+	HouseholdId    *string                `json:"householdId,omitempty"`
+	HouseholdName  string                 `json:"householdName,omitempty"`
+	InviteToken    string                 `json:"inviteToken,omitempty"`
+	AccessRevision string                 `json:"accessRevision"`
+	Policy         itemstore.AccessPolicy `json:"policy"`
+	TimeZone       string                 `json:"timeZone"`
 }
 
 func sessionUserPayload(a Account) sessionUserResponse {
@@ -32,7 +35,7 @@ func sessionUserPayload(a Account) sessionUserResponse {
 		Username:      a.Username,
 		DisplayName:   a.DisplayName,
 		Role:          gen.SessionUserRole(a.Role),
-		HouseholdName: a.HouseholdName,
+		HouseholdName: a.HouseholdName, AccessRevision: a.AccessRevision, Policy: a.Policy, TimeZone: a.TimeZone,
 	}
 	if a.HouseholdID != nil && *a.HouseholdID != uuid.Nil {
 		s := a.HouseholdID.String()
@@ -50,6 +53,7 @@ type registerRequest struct {
 	Password      string `json:"password"`
 	Role          string `json:"role"`
 	HouseholdName string `json:"householdName,omitempty"`
+	GroupCode     string `json:"groupCode,omitempty"`
 }
 
 // Register 创建管理员账号（自动新建家庭组并生成绑定码）或普通成员账号（初始未绑定家庭）。
@@ -77,6 +81,9 @@ func (s *Server) Register(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "角色必须是 admin（管理员）或 member（普通成员）")
 		return
 	}
+	if !s.allowRegistration(w, role, req.GroupCode, req.Password, req.HouseholdName) {
+		return
+	}
 	displayName := strings.TrimSpace(req.DisplayName)
 	if displayName == "" {
 		displayName = username
@@ -94,7 +101,7 @@ func (s *Server) Register(w http.ResponseWriter, r *http.Request) {
 
 	acct, err := hs.RegisterUser(r.Context(), username, displayName, string(hash), role, req.HouseholdName)
 	if err != nil {
-		if errors.Is(err, ErrUsernameExists) {
+		if errors.Is(err, ErrUsernameExists) || errors.Is(err, ErrHouseholdLimit) {
 			writeError(w, http.StatusConflict, gen.CONFLICT, "该用户名已被注册")
 			return
 		}
@@ -103,16 +110,9 @@ func (s *Server) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.touchUserActivity(r.Context(), uuid.UUID(acct.ID), true)
-	http.SetCookie(w, &http.Cookie{
-		Name:     SessionCookieName,
-		Value:    s.session.Sign(acct.ID),
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   s.secure,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   int(s.session.TTL() / time.Second),
-	})
+	if !s.issueSession(w, r, acct) {
+		return
+	}
 	writeJSON(w, http.StatusCreated, sessionUserPayload(acct))
 }
 
@@ -132,12 +132,16 @@ func (s *Server) BindHousehold(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, gen.UNAUTHENTICATED, "未登录")
 		return
 	}
-	if acct.Role == "admin" && acct.HouseholdID != nil {
-		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "管理员已拥有独立家庭组，无需重复绑定")
+	if acct.HouseholdID != nil || acct.Role == "admin" {
+		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "已属于一个家庭，请先退出原家庭")
 		return
 	}
 	var req bindHouseholdRequest
 	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	if !s.options.Demo && strings.EqualFold(strings.TrimSpace(req.InviteToken), "HOME-DEMO-2026") {
+		writeError(w, 400, gen.VALIDATIONFAILED, ErrInvalidInviteToken.Error())
 		return
 	}
 	updated, err := hs.BindMemberToHousehold(r.Context(), uuid.UUID(acct.ID), req.InviteToken)
@@ -194,6 +198,12 @@ func (s *Server) ListHouseholdMembers(w http.ResponseWriter, r *http.Request) {
 		s.log.ErrorContext(r.Context(), "查询家庭成员失败", "err", err)
 		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "查询家庭成员失败")
 		return
+	}
+	if acct.Role != "admin" {
+		for i := range members {
+			members[i].Policy = itemstore.AccessPolicy{}
+			members[i].Username = ""
+		}
 	}
 	writeJSON(w, http.StatusOK, members)
 }

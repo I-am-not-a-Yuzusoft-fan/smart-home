@@ -12,7 +12,7 @@ import (
 	itemstore "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 )
 
-// persistentMijiaTokenStore 把米家 32 位 miIO token 加密持久化到数据库（跨冷启动保留、7 天未登录过期、重部署失效），
+// persistentMijiaTokenStore 把米家 32 位 miIO token 加密持久化到数据库（跨冷启动保留、7 天未登录过期、蓝绿版本共享凭据代次），
 // 同时兼容本地文件存储。
 type persistentMijiaTokenStore struct {
 	file   *mijialan.FileTokenStore
@@ -66,7 +66,7 @@ func (s *persistentMijiaTokenStore) SetToken(deviceID, token string) error {
 	return nil
 }
 
-// persistentMijiaCloudSessionStore 把米家云控会话加密持久化到数据库（跨冷启动保留、7 天未登录过期、重部署失效）。
+// persistentMijiaCloudSessionStore 把米家云控会话加密持久化到数据库（跨冷启动保留、7 天未登录过期、蓝绿版本共享凭据代次）。
 type persistentMijiaCloudSessionStore struct {
 	file   *mijialan.FileCloudSessionStore
 	remote *itemstore.RuntimeConfigStore

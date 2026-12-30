@@ -107,7 +107,14 @@ func (p *PGPlan) transformSelection(ctx context.Context, b gen.TransformSelectio
 	out := gen.PlanSelection{WallIds: []uuid.UUID{}, ItemIds: []uuid.UUID{}}
 	err := store.WithLayoutTx(ctx, p.pool, func(tx pgx.Tx) error {
 		q := p.queries.WithTx(tx)
-		version, err := q.GetPlanVersion(ctx)
+		hh := householdPGUUID(ctx)
+		var version int64
+		// Reject the entire selection before mutating anything. Matching UUIDs
+		// are only meaningful together with their household and plan version.
+		err := tx.QueryRow(ctx, `SELECT version FROM plan_meta WHERE household_id=$1
+             AND (SELECT count(*) FROM item WHERE household_id=$1 AND id=ANY($2::uuid[]))=$3
+             AND (SELECT count(*) FROM wall WHERE household_id=$1 AND id=ANY($4::uuid[]))=$5
+             FOR UPDATE`, hh, b.ItemIds, len(b.ItemIds), b.WallIds, len(b.WallIds)).Scan(&version)
 		if err != nil {
 			return err
 		}
@@ -116,7 +123,8 @@ func (p *PGPlan) transformSelection(ctx context.Context, b gen.TransformSelectio
 		}
 		if b.Action == gen.Delete {
 			for _, id := range b.ItemIds {
-				n, err := q.DeleteItem(ctx, pgtype.UUID{Bytes: id, Valid: true})
+				tag, err := tx.Exec(ctx, "DELETE FROM item WHERE id=$1 AND household_id=$2", id, hh)
+				n := tag.RowsAffected()
 				if err != nil {
 					return err
 				}
@@ -125,7 +133,8 @@ func (p *PGPlan) transformSelection(ctx context.Context, b gen.TransformSelectio
 				}
 			}
 			for _, id := range b.WallIds {
-				n, err := q.DeleteWall(ctx, pgtype.UUID{Bytes: id, Valid: true})
+				tag, err := tx.Exec(ctx, "DELETE FROM wall WHERE id=$1 AND household_id=$2", id, hh)
+				n := tag.RowsAffected()
 				if err != nil {
 					return err
 				}
@@ -142,13 +151,16 @@ func (p *PGPlan) transformSelection(ctx context.Context, b gen.TransformSelectio
 				return err
 			}
 		}
-		hh := householdPGUUID(ctx)
 		if len(b.WallIds) > 0 {
 			if err := deleteOrphanCornersTx(ctx, tx, hh); err != nil {
 				return err
 			}
 		}
-		_, err = bumpPlanVersionTx(ctx, tx, hh)
+		if len(b.WallIds) > 0 {
+			_, err = geometryChanged(ctx, tx, hh)
+		} else {
+			_, err = bumpPlanVersionTx(ctx, tx, hh)
+		}
 		return err
 	})
 	return out, err
@@ -160,13 +172,24 @@ func transformWalls(ctx context.Context, tx pgx.Tx, q *storegen.Queries, b gen.T
 		return ids, nil
 	}
 	hh := householdPGUUID(ctx)
-	rows, err := q.ListWalls(ctx)
+	rows, err := tx.Query(ctx, `SELECT w.id,w.thickness,w.arc_extent,ca.x,ca.y,cb.x,cb.y
+      FROM wall w JOIN corner ca ON ca.id=w.a AND ca.household_id=w.household_id
+      JOIN corner cb ON cb.id=w.b AND cb.household_id=w.household_id
+      WHERE w.household_id=$1 AND w.id=ANY($2::uuid[])`, hh, b.WallIds)
 	if err != nil {
 		return nil, err
 	}
-	originals := make(map[uuid.UUID]storegen.ListWallsRow, len(rows))
-	for _, w := range rows {
-		originals[apiUUID(w.ID)] = w
+	defer rows.Close()
+	originals := make(map[uuid.UUID]storegen.ListWallsRow, len(b.WallIds))
+	for rows.Next() {
+		var wall storegen.ListWallsRow
+		if err = rows.Scan(&wall.ID, &wall.Thickness, &wall.ArcExtent, &wall.Ax, &wall.Ay, &wall.Bx, &wall.By); err != nil {
+			return nil, err
+		}
+		originals[apiUUID(wall.ID)] = wall
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
 	}
 	if b.Action != gen.Copy {
 		// 正方形整组转 90° 时各墙会交换位置。临时端点只存在于事务内，
@@ -176,7 +199,7 @@ func transformWalls(ctx context.Context, tx pgx.Tx, q *storegen.Queries, b gen.T
 				return nil, ErrPlanConflict
 			}
 			if _, err := tx.Exec(ctx, `WITH tmp AS (INSERT INTO corner(household_id,x,y) VALUES ($3,-1,$1) RETURNING id)
-    UPDATE wall SET a=tmp.id FROM tmp WHERE wall.id=$2`, float64(i), id, hh); err != nil {
+    UPDATE wall SET a=tmp.id FROM tmp WHERE wall.id=$2 AND wall.household_id=$3`, float64(i), id, hh); err != nil {
 				return nil, err
 			}
 		}
@@ -203,7 +226,7 @@ func transformWalls(ctx context.Context, tx pgx.Tx, q *storegen.Queries, b gen.T
 		target := id
 		if b.Action == gen.Copy {
 			if err := tx.QueryRow(ctx, `INSERT INTO wall(household_id,a,b,thickness,height,arc_extent)
-    SELECT household_id,$1,$2,thickness,height,arc_extent FROM wall WHERE id=$3 RETURNING id`, a, z, id).Scan(&target); err != nil {
+    SELECT household_id,$1,$2,thickness,height,arc_extent FROM wall WHERE id=$3 AND household_id=$4 RETURNING id`, a, z, id, hh).Scan(&target); err != nil {
 				return nil, err
 			}
 			if _, err := tx.Exec(ctx, `INSERT INTO opening(wall_id,kind,"offset",width,height,sill)
@@ -349,7 +372,10 @@ func transformItems(ctx context.Context, tx pgx.Tx, q *storegen.Queries, b gen.T
 		return err
 	}
 	for _, id := range ids {
-		item, err := q.GetItem(ctx, pgtype.UUID{Bytes: id, Valid: true})
+		var item storegen.GetItemRow
+		err := tx.QueryRow(ctx, `SELECT i.id,i.type_key,t.kind,i.name,i.x,i.y,i.rotation,i.status,i.attrs,i.wall_id,i.wall_offset
+           FROM item i JOIN item_type t ON t.key=i.type_key WHERE i.id=$1 AND i.household_id=$2 FOR UPDATE OF i`, id, householdPGUUID(ctx)).
+			Scan(&item.ID, &item.TypeKey, &item.Kind, &item.Name, &item.X, &item.Y, &item.Rotation, &item.Status, &item.Attrs, &item.WallID, &item.WallOffset)
 		if err != nil {
 			return err
 		}
@@ -397,7 +423,7 @@ func transformItems(ctx context.Context, tx pgx.Tx, q *storegen.Queries, b gen.T
 			if hash := namedRoomAt(rooms, x, y); hash != "" {
 				in.RoomHash = &hash
 			}
-			created, err := store.InsertItem(ctx, q, in)
+			created, err := store.InsertItemTx(ctx, tx, in)
 			if err != nil {
 				return err
 			}

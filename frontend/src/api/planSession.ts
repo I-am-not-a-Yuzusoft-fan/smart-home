@@ -32,7 +32,10 @@ export async function fetchApi(path: string, init: RequestInit) {
   for (let attempt = 0; ; attempt++) {
     try {
       const response = await fetch(path, { ...init, headers })
-      if (transient.includes(response.status) || (response.status === 500 && !response.headers.get('Content-Type')?.includes('json'))) throw new TypeError('接口暂时不可用')
+      // 后端用 503 + JSON 区分设备离线和等待回执超时。仅网关返回的非 JSON 错误按网络异常处理。
+      if ((transient.includes(response.status) || response.status === 500) && !response.headers.get('Content-Type')?.includes('json')) {
+        throw new TypeError('接口暂时不可用')
+      }
       // 接收到响应头后，下载响应体期间也可能断线。
       const text = await response.text()
       if (tracked && tracked === page) {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ItemType, Wall } from '../../api/client.ts'
-import { placementAt } from './placement.ts'
+import { coordinatePlacement, placementAt } from './placement.ts'
 
 const sofa: ItemType = {
   key: 'sofa', kind: 'furniture', name: '沙发', mount: 'floor',
@@ -11,6 +11,14 @@ const plan = { walls: [wall], openings: [] }
 const types = new Map([[sofa.key, sofa]])
 
 describe('拖拽放置', () => {
+  it('键盘与拖拽共用吸附、碰撞和边界检查，空输入不能当成零', () => {
+    const existing = [{ id: '1', name: '长沙发', typeKey: sofa.key, kind: sofa.kind, x: 140, y: 200, rotation: 0 }]
+    expect(coordinatePlacement(sofa, '310', '200', 1, plan, existing, types)?.blocked).toContain('长沙发')
+    expect(coordinatePlacement(sofa, '320.3', '50', 1, plan, [], types))
+      .toEqual(placementAt(sofa, { x: 320.3, y: 50 }, 1, false, plan, [], types))
+    for (const x of ['', 'NaN', '5001', '-1']) expect(coordinatePlacement(sofa, x, '20', 1, plan, [], types)).toBeNull()
+  })
+
   it('使用默认进深吸附，按住 Alt 保留光标原位', () => {
     const point = { x: 320.3, y: 50 }
     expect(placementAt(sofa, point, 1, false, plan, [], types)).toMatchObject({ x: 320, y: 47, snapped: true })

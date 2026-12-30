@@ -1,6 +1,14 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { fetchApi, startPlanSession } from './planSession.ts'
 
+it('保留设备超时的 JSON 错误类型，避免误把有回执的失败改成普通网络错误', async () => {
+  const fetch = vi.fn(async () => Response.json({ error: { code: 'DEVICE_TIMEOUT' } }, { status: 503 }))
+  vi.stubGlobal('fetch', fetch)
+  const response = await fetchApi('/api/items/abc/commands', { method: 'POST' })
+  expect(JSON.parse(response.text).error.code).toBe('DEVICE_TIMEOUT')
+  expect(fetch).toHaveBeenCalledOnce()
+})
+
 afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()

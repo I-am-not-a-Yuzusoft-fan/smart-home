@@ -5,9 +5,9 @@
 BEGIN;
 
 -- 账号：两种角色各一人（访客走只读大屏 /wall，不占账号）
-INSERT INTO app_user (id, username, display_name, password_hash, role) VALUES
-  ('00000000-0000-4000-8000-000000000001', 'zhang', '张先生', '$2a$12$vCKdg0kYy.teFm0UFH6GIux0GDDz3tGuGNg2P8MI29OXdZq4ErO/O', 'admin'),
-  ('00000000-0000-4000-8000-000000000002', 'li',    '李女士', '$2a$12$vCKdg0kYy.teFm0UFH6GIux0GDDz3tGuGNg2P8MI29OXdZq4ErO/O', 'member');
+INSERT INTO app_user (id, username, display_name, password_hash, role, household_id) VALUES
+  ('00000000-0000-4000-8000-000000000001', 'zhang', '张先生', '$2a$12$vCKdg0kYy.teFm0UFH6GIux0GDDz3tGuGNg2P8MI29OXdZq4ErO/O', 'admin','00000000-0000-4000-8000-000000000001'),
+  ('00000000-0000-4000-8000-000000000002', 'li',    '李女士', '$2a$12$vCKdg0kYy.teFm0UFH6GIux0GDDz3tGuGNg2P8MI29OXdZq4ErO/O', 'member','00000000-0000-4000-8000-000000000001');
 
 -- 类型模板（覆盖 6 大类：照明 / 暖通空调 / 遮阳门窗 / 影音厨电 / 环境传感 / 客厅卧室家具，共 24 个模板）
 -- capabilities 的 options 一律是 {value,label} 对象：value 入库，label 给人看。
@@ -276,9 +276,9 @@ INSERT INTO mode (id, name, definition, run_mode, created_by) VALUES
      },
      "defaults": {"continueOnError": false},
      "steps": [
-       {"nodeId":"n1","type":"action","alias":"微亮开灯","itemId":"00000000-0000-4000-8000-000000000301","capability":"on","value":true},
        {"nodeId":"n2","type":"action","alias":"亮度设为 8%","itemId":"00000000-0000-4000-8000-000000000301","capability":"brightness","value":8},
-       {"nodeId":"n3","type":"action","alias":"暖色温 2700K","itemId":"00000000-0000-4000-8000-000000000301","capability":"color_temp","value":2700}
+       {"nodeId":"n3","type":"action","alias":"暖色温 2700K","itemId":"00000000-0000-4000-8000-000000000301","capability":"color_temp","value":2700},
+       {"nodeId":"n1","type":"action","alias":"微亮开灯","itemId":"00000000-0000-4000-8000-000000000301","capability":"on","value":true}
      ]
    }'::jsonb, 'single', '00000000-0000-4000-8000-000000000001'),
   ('00000000-0000-4000-8000-000000000505', '补眠', '{

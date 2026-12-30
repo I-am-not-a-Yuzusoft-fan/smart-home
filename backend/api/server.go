@@ -17,6 +17,7 @@ import (
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/control"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device/mijialan"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/policy"
+	itemstore "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 )
 
 // SessionCookieName 是会话 Cookie 的名字，与契约里的 securityScheme 一致。
@@ -27,14 +28,17 @@ type Username = string
 
 // Account 是鉴权需要的最小用户投影，避免接口层依赖生成代码的行结构。
 type Account struct {
-	ID            openapi_types.UUID
-	Username      string
-	DisplayName   string
-	PasswordHash  string
-	Role          string
-	HouseholdID   *uuid.UUID
-	HouseholdName string
-	InviteToken   string
+	ID             openapi_types.UUID
+	Username       string
+	DisplayName    string
+	PasswordHash   string
+	Role           string
+	HouseholdID    *uuid.UUID
+	HouseholdName  string
+	InviteToken    string
+	AccessRevision string
+	TimeZone       string
+	Policy         itemstore.AccessPolicy
 }
 
 // AccountStore 读取账号。接口层只依赖这一个方法，方便换成任意实现。
@@ -48,16 +52,16 @@ var ErrAccountNotFound = errors.New("账号不存在")
 
 // Server 实现契约里的全部 handler。
 type Server struct {
-	edits editSessions
+	edits sync.Map // household ID -> *editSessions
 	gen.Unimplemented
 
-	accounts       AccountStore
-	plan           PlanStore
-	itemTypes      ItemTypeStore
-	items          ItemStore
-	commands       CommandHandler
-	modes          *control.ModeRunner
-	simEnv         *control.SimEnvStore
+	accounts           AccountStore
+	plan               PlanStore
+	itemTypes          ItemTypeStore
+	items              ItemStore
+	commands           CommandHandler
+	modes              *control.ModeRunner
+	simEnv             *control.SimEnvStore
 	butler             ButlerStore
 	models             modelSettings
 	llm                *policy.LLMClient
@@ -76,12 +80,15 @@ type Server struct {
 	secure             bool
 	log                *slog.Logger
 	version            string
+	options            DeploymentOptions
+	authLimit          attemptLimiter
 }
 
 // New 构造接口层。secure 为 true 时 Cookie 带 Secure（生产用）。
 func New(accounts AccountStore, plan PlanStore, itemTypes ItemTypeStore, items ItemStore, commands CommandHandler, session *SessionCodec, secure bool, version string, log *slog.Logger) *Server {
 	return &Server{
 		accounts:        accounts,
+		options:         DeploymentOptions{Demo: true, Channel: "stable"},
 		plan:            plan,
 		itemTypes:       itemTypes,
 		items:           items,
@@ -99,6 +106,9 @@ func New(accounts AccountStore, plan PlanStore, itemTypes ItemTypeStore, items I
 
 func (s *Server) SetHub(hub *Hub) {
 	s.ws = hub
+	if hub != nil {
+		hub.validate = s.current
+	}
 }
 
 func (s *Server) SetSensorReporter(reporter *control.SensorReporter) {
@@ -214,21 +224,21 @@ func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, gen.UNAUTHENTICATED, "用户名或口令错误")
 		return
 	}
-	s.touchUserActivity(r.Context(), uuid.UUID(acct.ID), true)
-	http.SetCookie(w, &http.Cookie{
-		Name:     SessionCookieName,
-		Value:    s.session.Sign(acct.ID),
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   s.secure,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   int(s.session.TTL() / time.Second),
-	})
+	if !s.issueSession(w, r, acct) {
+		return
+	}
 	writeJSON(w, http.StatusOK, sessionUserPayload(acct))
 }
 
 // Logout 让浏览器丢弃会话 Cookie；重复调用无副作用。
-func (s *Server) Logout(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) Logout(w http.ResponseWriter, r *http.Request) {
+	if !s.revokeSession(w, r, false) {
+		return
+	}
+	s.clearSession(w)
+}
+
+func (s *Server) clearSession(w http.ResponseWriter) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     SessionCookieName,
 		Value:    "",

@@ -1,61 +1,40 @@
 import { describe, expect, it, vi } from 'vitest'
+import { ApiError } from '../../api/client.ts'
 import { dispatchWithFreshRequestId, retryFailedCommand } from './retry.ts'
 
-describe('command quick-retry helper', () => {
-  it('records failed command metadata when dispatch fails or times out', async () => {
-    const send = vi.fn().mockRejectedValueOnce(new Error('设备响应超时'))
-
-    const result = await dispatchWithFreshRequestId(
-      'lamp-1',
-      'on',
-      '开关',
-      true,
-      send,
-      () => 'req-1',
-    )
-
-    expect(result.ok).toBe(false)
-    if (!result.ok) {
-      expect(result.failed).toEqual({
-        itemId: 'lamp-1',
-        capabilityKey: 'on',
-        capabilityName: '开关',
-        value: true,
-        failedRequestId: 'req-1',
-        message: '设备响应超时',
-      })
-    }
-    expect(send).toHaveBeenCalledWith('lamp-1', {
-      capabilityKey: 'on',
-      value: true,
-      requestId: 'req-1',
-    })
-  })
-
-  it('issues a brand-new requestId on retry to bypass backend idempotency replay', async () => {
-    const send = vi
-      .fn()
-      .mockRejectedValueOnce(new Error('模拟设备离线'))
-      .mockResolvedValueOnce({ status: 'ok' })
-
-    const ids = ['req-old', 'req-old', 'req-fresh']
-    let idx = 0
-    const nextId = () => ids[idx++] ?? 'req-fallback'
-
-    const first = await dispatchWithFreshRequestId('ac-1', 'target_temp', '目标温度', 25, send, nextId)
+describe('回执丢失后重试', () => {
+  it('重传前核对当前读数，复用原请求号，防止二次执行', async () => {
+    const send = vi.fn().mockRejectedValueOnce(new Error('设备响应超时')).mockResolvedValueOnce({ status: 'ok' })
+    const first = await dispatchWithFreshRequestId('lamp', 'on', '开关', true, send, () => 'req-old', 't1')
     expect(first.ok).toBe(false)
     if (first.ok) return
-
-    const retried = await retryFailedCommand(first.failed, send, nextId)
-    expect(retried.ok).toBe(true)
-    if (retried.ok) {
-      expect(retried.requestId).toBe('req-fresh')
-      expect(retried.requestId).not.toBe(first.failed.failedRequestId)
-    }
-    expect(send).toHaveBeenNthCalledWith(2, 'ac-1', {
-      capabilityKey: 'target_temp',
-      value: 25,
-      requestId: 'req-fresh',
-    })
+    expect(first.failed.unknown).toBe(true)
+    const read = vi.fn().mockResolvedValue([{ capabilityKey: 'on', updatedAt: 't1', value: false }])
+    const result = await retryFailedCommand(first.failed, send, read)
+    expect(read).toHaveBeenCalledWith('lamp')
+    expect(send).toHaveBeenLastCalledWith('lamp', { capabilityKey: 'on', value: true, requestId: 'req-old', expectedUpdatedAt: 't1' })
+    expect(result).toMatchObject({ ok: true, requestId: 'req-old' })
+  })
+  it('家庭其他成员更新后不再次下发旧意图', async () => {
+    const send = vi.fn().mockRejectedValueOnce(new ApiError(504, 'DEVICE_TIMEOUT', '设备超时'))
+    const first = await dispatchWithFreshRequestId('lamp', 'on', '开关', true, send, () => 'req-old', 't1')
+    if (first.ok) throw Error('应为待核实')
+    const read = vi.fn().mockResolvedValue([{ capabilityKey: 'on', value: false, updatedAt: 't2' }])
+    const result = await retryFailedCommand(first.failed, send, read)
+    expect(result).toMatchObject({ ok: false, failed: { message: expect.stringContaining('已变化') } })
+    expect(send).toHaveBeenCalledOnce()
+  })
+  it('已确认目标生效、明确拒绝、无有效快照及回读失败均不会补发', async () => {
+    const send = vi.fn().mockRejectedValue(new ApiError(403, 'FORBIDDEN', '拒绝'))
+    const first = await dispatchWithFreshRequestId('lamp', 'on', '开关', true, send, () => 'req-old', 't1')
+    if (first.ok) throw Error('应被拒绝')
+    const read = vi.fn().mockResolvedValue([{ capabilityKey: 'on', value: true, updatedAt: 't2' }])
+    expect(first.failed.unknown).toBe(false)
+    expect(await retryFailedCommand(first.failed, send, read)).toMatchObject({ ok: false })
+    const unknown = { ...first.failed, unknown: true }
+    expect(await retryFailedCommand(unknown, send, read)).toMatchObject({ ok: true })
+    expect(await retryFailedCommand(unknown, send, async () => [])).toMatchObject({ ok: false })
+    expect(await retryFailedCommand(unknown, send, async () => { throw Error('离线') })).toMatchObject({ ok: false })
+    expect(send).toHaveBeenCalledOnce()
   })
 })

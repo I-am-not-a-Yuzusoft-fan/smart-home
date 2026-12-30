@@ -14,7 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 
-	storegen "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store/gen"
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 )
 
 var (
@@ -113,6 +113,27 @@ func compiledModeSchema() (*jsonschema.Schema, error) {
 
 // ValidateModeDefinition 先用 JSON Schema 2020-12 校验结构，再校验 nodeId 唯一性、节点语义与引用物品存在性。
 func ValidateModeDefinition(ctx context.Context, pool *pgxpool.Pool, raw json.RawMessage) error {
+	if len(raw) > 128<<10 {
+		return fmt.Errorf("%w: 场景定义过大", ErrModeValidation)
+	}
+	// Bound recursion before schema evaluation. Strings may contain brackets.
+	d := json.NewDecoder(bytes.NewReader(raw))
+	depth := 0
+	for {
+		tok, err := d.Token()
+		if err != nil {
+			break
+		}
+		switch tok {
+		case json.Delim('['), json.Delim('{'):
+			depth++
+		case json.Delim(']'), json.Delim('}'):
+			depth--
+		}
+		if depth > 24 {
+			return fmt.Errorf("%w: 场景嵌套过深", ErrModeValidation)
+		}
+	}
 	schema, err := compiledModeSchema()
 	if err != nil {
 		return fmt.Errorf("编译场景 Schema 失败: %w", err)
@@ -130,37 +151,72 @@ func ValidateModeDefinition(ctx context.Context, pool *pgxpool.Pool, raw json.Ra
 		return fmt.Errorf("%w: 解析 definition 失败", ErrModeValidation)
 	}
 
-	q := storegen.New(pool)
-	checkItemExists := func(id uuid.UUID, label string) error {
-		if id == uuid.Nil {
-			return fmt.Errorf("%w: %s 缺少有效设备 ID", ErrModeValidation, label)
-		}
-		if _, err := q.GetItem(ctx, pgUUID(id)); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return fmt.Errorf("%w: %s 引用的设备不存在", ErrModeValidation, label)
-			}
-			return err
-		}
-		return nil
+	type target struct {
+		kind string
+		caps map[string]capabilitySpec
 	}
-
+	checked := make(map[uuid.UUID]target)
+	refCount := 0
+	getTarget := func(id uuid.UUID, key, label string, comfort bool) (target, capabilitySpec, error) {
+		var empty capabilitySpec
+		refCount++
+		if refCount > 256 {
+			return target{}, empty, fmt.Errorf("%w: 场景设备引用总数超过 256 条", ErrModeValidation)
+		}
+		if id == uuid.Nil || !store.CanViewItem(ctx, id) {
+			return target{}, empty, fmt.Errorf("%w: %s 缺少有效设备", ErrModeValidation, label)
+		}
+		t, ok := checked[id]
+		if !ok {
+			var specs []capabilitySpec
+			err := pool.QueryRow(ctx, `SELECT i.type_key,t.capabilities FROM item i JOIN item_type t ON i.type_key=t.key
+     WHERE i.id=$1 AND i.household_id=$2 AND t.kind='device'`, id, store.HouseholdFrom(ctx)).Scan(&t.kind, &specs)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return target{}, empty, fmt.Errorf("%w: %s 引用的设备不存在", ErrModeValidation, label)
+			}
+			if err != nil {
+				return target{}, empty, err
+			}
+			t.caps = make(map[string]capabilitySpec, len(specs))
+			for _, sp := range specs {
+				t.caps[sp.Key] = sp
+			}
+			checked[id] = t
+		}
+		if comfort {
+			if t.kind != "ac" {
+				return target{}, empty, fmt.Errorf("%w: %s 仅支持空调舒适设置", ErrModeValidation, label)
+			}
+			key = "target_temp"
+		}
+		sp, ok := t.caps[key]
+		if !ok {
+			return target{}, empty, fmt.Errorf("%w: %s 引用了不支持的能力", ErrModeValidation, label)
+		}
+		return t, sp, nil
+	}
 	checkGuard := func(g *ModeGuard, label string) error {
 		if g == nil {
 			return nil
 		}
-		for _, c := range g.All {
-			if err := checkItemExists(c.ItemID, label+"(all)"); err != nil {
-				return err
-			}
-		}
-		for _, c := range g.Any {
-			if err := checkItemExists(c.ItemID, label+"(any)"); err != nil {
-				return err
+		for _, conditions := range [][]ModeCondition{g.All, g.Any} {
+			for _, c := range conditions {
+				_, sp, err := getTarget(c.ItemID, c.Capability, label, false)
+				if err != nil {
+					return err
+				}
+				if sp.Type != "number" && c.Op != "==" && c.Op != "!=" {
+					return fmt.Errorf("%w: %s 不支持此比较", ErrModeValidation, label)
+				}
+				if _, _, ok := validateValue(c.Value, &sp); !ok {
+					if _, n := c.Value.(float64); !n || sp.Type != "number" {
+						return fmt.Errorf("%w: %s 比较值类型不匹配", ErrModeValidation, label)
+					}
+				}
 			}
 		}
 		return nil
 	}
-
 	if err := checkGuard(def.Guard, "顶层守卫"); err != nil {
 		return err
 	}
@@ -169,6 +225,9 @@ func ValidateModeDefinition(ctx context.Context, pool *pgxpool.Pool, raw json.Ra
 	var walk func(nodes []ModeNode) error
 	walk = func(nodes []ModeNode) error {
 		for _, n := range nodes {
+			if len(seenNodes) >= 128 {
+				return fmt.Errorf("%w: 场景步骤不得超过 128 项", ErrModeValidation)
+			}
 			if strings.TrimSpace(n.NodeID) == "" || n.NodeID == GuardNodeID {
 				return fmt.Errorf("%w: 非法 nodeId %q", ErrModeValidation, n.NodeID)
 			}
@@ -182,15 +241,17 @@ func ValidateModeDefinition(ctx context.Context, pool *pgxpool.Pool, raw json.Ra
 				if n.ItemID == nil {
 					return fmt.Errorf("%w: 动作节点 %s 缺少 itemId", ErrModeValidation, n.NodeID)
 				}
-				if err := checkItemExists(*n.ItemID, "动作节点 "+n.NodeID); err != nil {
+				comfort := n.ValueFrom == "comfort"
+				t, sp, err := getTarget(*n.ItemID, n.Capability, "动作节点 "+n.NodeID, comfort)
+				if err != nil {
 					return err
 				}
-				if n.ValueFrom != "comfort" {
-					if strings.TrimSpace(n.Capability) == "" {
-						return fmt.Errorf("%w: 动作节点 %s 缺少 capability", ErrModeValidation, n.NodeID)
-					}
-					if n.Value == nil {
-						return fmt.Errorf("%w: 动作节点 %s 缺少 value", ErrModeValidation, n.NodeID)
+				if highRiskType(t.kind) || sp.Key == "locked" || !sp.Writable {
+					return fmt.Errorf("%w: 动作节点 %s 不允许自动操作该功能", ErrModeValidation, n.NodeID)
+				}
+				if !comfort {
+					if msg, _, ok := validateValue(n.Value, &sp); !ok {
+						return fmt.Errorf("%w: 动作节点 %s %s", ErrModeValidation, n.NodeID, msg)
 					}
 				}
 			case "delay":

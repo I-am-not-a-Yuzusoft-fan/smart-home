@@ -59,7 +59,10 @@ func (s *Server) ListItems(w http.ResponseWriter, r *http.Request, params gen.Li
 	}
 	out := make([]gen.Item, 0, len(items))
 	for _, item := range items {
-		converted, err := toGenItem(item)
+		if !itemstore.CanViewItem(r.Context(), item.ID) {
+			continue
+		}
+		converted, err := itemForViewer(r.Context(), item)
 		if err != nil {
 			s.log.ErrorContext(r.Context(), "物品数据无法投影", "err", err)
 			writeError(w, http.StatusInternalServerError, gen.INTERNAL, "读取物品失败")
@@ -138,6 +141,12 @@ func (s *Server) CreateItem(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, msg)
 		return
+	}
+	if !s.options.Demo && body.Attrs != nil {
+		if _, has := (*body.Attrs)["binding"]; has {
+			writeError(w, 403, gen.FORBIDDEN, "请使用受支持的设备授权流程")
+			return
+		}
 	}
 	if !requireAdminForBinding(w, r, body.Attrs) {
 		return
@@ -265,6 +274,12 @@ func (s *Server) UpdateItem(w http.ResponseWriter, r *http.Request, id openapi_t
 		update.Status = status
 	}
 	if body.Attrs != nil {
+		if !s.options.Demo && body.Attrs != nil {
+			if _, has := (*body.Attrs)["binding"]; has {
+				writeError(w, 403, gen.FORBIDDEN, "请在授权流程中变更设备绑定")
+				return
+			}
+		}
 		if !requireAdminForBindingUpdate(w, r, existing.Attrs, body.Attrs) {
 			return
 		}
@@ -595,6 +610,37 @@ func initialStates(capabilities []Capability) []itemstore.InitialState {
 		states = append(states, itemstore.InitialState{Key: capability.Key, Value: raw})
 	}
 	return states
+}
+
+// Never hand device identifiers or pairing metadata to a shared viewer.
+func itemForViewer(ctx context.Context, item itemstore.Item) (gen.Item, error) {
+	out, err := toGenItem(item)
+	if err != nil {
+		return out, err
+	}
+	a, ok := AccountFrom(ctx)
+	if !ok || a.Role != "admin" {
+		if out.Attrs != nil {
+			m := *out.Attrs
+			if _, bound := m["binding"]; bound {
+				delete(m, "binding")
+				m["bound"] = true
+			}
+		}
+		if itemstore.Restricted(ctx) {
+			out.X = 0
+			out.Y = 0
+			out.Rotation = 0
+			out.WallId = nil
+			out.WallOffset = nil
+			attrs := map[string]any{}
+			if out.Attrs != nil && (*out.Attrs)["bound"] == true {
+				attrs["bound"] = true
+			}
+			out.Attrs = &attrs
+		}
+	}
+	return out, nil
 }
 
 func toGenItem(item itemstore.Item) (gen.Item, error) {

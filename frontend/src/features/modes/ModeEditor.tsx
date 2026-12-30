@@ -1,3 +1,4 @@
+import { sensitive } from '../access/access.ts'
 import {
   ArrowDown,
   ArrowUp,
@@ -265,7 +266,7 @@ function StepListEditor({ steps, devices, typeMap, depth = 0, onChange }: StepLi
   const writableDevices = useMemo(
     () =>
       devices.filter((d) =>
-        (typeMap.get(d.typeKey)?.capabilities ?? []).some((c) => c.writable),
+        !sensitive(d) && (typeMap.get(d.typeKey)?.capabilities ?? []).some((c) => c.writable),
       ),
     [devices, typeMap],
   )

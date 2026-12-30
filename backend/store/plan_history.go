@@ -16,14 +16,44 @@ import (
 
 var ErrLayoutChanged = errors.New("layout or referenced type changed")
 
-// WithLayoutTx 将批量编辑和历史恢复的事务、加锁顺序放在同一处。
+// BeginLayout serializes writers on the current household only. Every writer
+// takes this row before touching geometry, images or items, including undo.
+func BeginLayout(ctx context.Context, pool *pgxpool.Pool) (pgx.Tx, error) {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	hh := HouseholdFrom(ctx)
+	if _, err = tx.Exec(ctx, "INSERT INTO plan_meta(id,household_id,version) VALUES(1,$1,1) ON CONFLICT(household_id) DO NOTHING", hh); err == nil {
+		_, err = tx.Exec(ctx, "SELECT version FROM plan_meta WHERE household_id=$1 FOR UPDATE", hh)
+	}
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, err
+	}
+	return tx, nil
+}
+
 func WithLayoutTx(ctx context.Context, pool *pgxpool.Pool, run func(pgx.Tx) error) error {
-	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `LOCK TABLE plan_meta,corner,wall,opening,room_name,item,plan_underlay IN SHARE ROW EXCLUSIVE MODE`); err != nil {
-			return err
-		}
-		return run(tx)
+	tx, err := BeginLayout(ctx, pool)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := run(tx); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func ExecLayout(ctx context.Context, pool *pgxpool.Pool, query string, args ...any) (pgconn.CommandTag, error) {
+	var result pgconn.CommandTag
+	err := WithLayoutTx(ctx, pool, func(tx pgx.Tx) error {
+		var err error
+		result, err = tx.Exec(ctx, query, args...)
+		return err
 	})
+	return result, err
 }
 
 // 布局不包含设备绑定或实时数据。只有设备被删除再恢复时才需要这些值。
@@ -34,10 +64,11 @@ type itemRuntime struct {
 }
 
 type LayoutSnapshot struct {
-	layout []byte
-	items  map[string]itemRuntime
-	image  []byte
-	sha    string
+	household pgtype.UUID
+	layout    []byte
+	items     map[string]itemRuntime
+	image     []byte
+	sha       string
 }
 
 func (s *LayoutSnapshot) Same(other *LayoutSnapshot) bool {
@@ -99,6 +130,7 @@ func readLayout(ctx context.Context, q rowReader, previous *LayoutSnapshot) (*La
   WHERE i.household_id = $2),
  COALESCE((SELECT sha256 FROM plan_underlay WHERE household_id = $2),''),
  (SELECT bytes FROM plan_underlay WHERE household_id = $2 AND sha256 <> $1)`, sha, hh).Scan(&s.layout, &s.items, &s.sha, &s.image)
+	s.household = hh
 	if err != nil {
 		return nil, err
 	}
@@ -112,6 +144,9 @@ func readLayout(ctx context.Context, q rowReader, previous *LayoutSnapshot) (*La
 func RestoreLayout(ctx context.Context, pool *pgxpool.Pool, expected, target *LayoutSnapshot) (*LayoutSnapshot, error) {
 	var current *LayoutSnapshot
 	hh := pgtype.UUID{Bytes: HouseholdFrom(ctx), Valid: true}
+	if expected == nil || target == nil || expected.household != hh || target.household != hh {
+		return nil, ErrLayoutChanged
+	}
 	err := WithLayoutTx(ctx, pool, func(tx pgx.Tx) error {
 		var err error
 		current, err = readLayout(ctx, tx, expected)
@@ -160,7 +195,7 @@ func RestoreLayout(ctx context.Context, pool *pgxpool.Pool, expected, target *La
  x=excluded.x,y=excluded.y,rotation=excluded.rotation,status=excluded.status,
  attrs=excluded.attrs || CASE WHEN item.attrs ? 'binding'
    THEN jsonb_build_object('binding',item.attrs->'binding') ELSE '{}'::jsonb END,
- wall_id=excluded.wall_id,wall_offset=excluded.wall_offset,updated_at=excluded.updated_at`, to["items"])
+ wall_id=excluded.wall_id,wall_offset=excluded.wall_offset,updated_at=excluded.updated_at WHERE item.household_id=excluded.household_id`, to["items"])
 		}
 		if changed("underlay") {
 			batch.Queue(`DELETE FROM plan_underlay WHERE household_id=$1`, hh)

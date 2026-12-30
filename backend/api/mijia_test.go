@@ -78,7 +78,7 @@ const mijiaItemTemplate = `{"typeKey":"mijia_desk_lamp","name":"%s","x":%d,"y":%
 	`"attrs":{"binding":{"model":"MJTD01YL","deviceId":"test-lamp-1","ip":"192.168.1.20"}}}`
 
 func testMijiaBinding() device.Binding {
-	return device.Binding{"model": "MJTD01YL", "deviceId": "test-lamp-1", "ip": "192.168.1.20"}
+	return device.Binding{"model": "MJTD01YL", "deviceId": "test-lamp-1", "ip": "192.168.1.20", "householdId": "00000000-0000-4000-8000-000000000001"}
 }
 
 type historyRow struct {

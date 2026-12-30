@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/google/uuid"
 	openapi_types "github.com/oapi-codegen/runtime/types"
@@ -216,12 +217,15 @@ func (s *Server) RunMode(w http.ResponseWriter, r *http.Request, id openapi_type
 		writeError(w, http.StatusUnauthorized, gen.UNAUTHENTICATED, "未登录")
 		return
 	}
-	// 请求体可选（可传 {requestId} 或空体）
+	var body struct {
+		RequestID         *uuid.UUID `json:"requestId"`
+		ConfirmHousehold  bool       `json:"confirmHousehold"`
+		ExpectedUpdatedAt *time.Time `json:"expectedUpdatedAt"`
+	}
 	if r.Body != nil {
-		var body gen.RunModeRequest
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
 		dec.DisallowUnknownFields()
-		if err := dec.Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		if err := dec.Decode(&body); err != nil && !errors.Is(err, io.EOF) || dec.Decode(new(any)) != io.EOF {
 			writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "请求体解析失败")
 			return
 		}
@@ -231,13 +235,25 @@ func (s *Server) RunMode(w http.ResponseWriter, r *http.Request, id openapi_type
 		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "会话用户数据无效")
 		return
 	}
-	detail, err := s.modes.Start(r.Context(), uuid.UUID(id), accountID, "manual")
+	reqID := uuid.New()
+	if body.RequestID != nil {
+		reqID = *body.RequestID
+		if reqID == uuid.Nil {
+			writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "请求号无效")
+			return
+		}
+	}
+	detail, err := s.modes.StartWithRequest(r.Context(), uuid.UUID(id), accountID, "manual", control.StartRequest{RequestID: reqID, ConfirmHousehold: body.ConfirmHousehold, ExpectedUpdatedAt: body.ExpectedUpdatedAt})
 	if err != nil {
+		if errors.Is(err, control.ErrForbidden) {
+			writeError(w, http.StatusForbidden, gen.FORBIDDEN, "当前授权不允许执行场景或相关设备操作")
+			return
+		}
 		if errors.Is(err, control.ErrModeNotFound) {
 			writeError(w, http.StatusNotFound, gen.NOTFOUND, "场景不存在")
 			return
 		}
-		if errors.Is(err, control.ErrModeAlreadyRunning) {
+		if errors.Is(err, control.ErrModeAlreadyRunning) || errors.Is(err, control.ErrRunConflict) || errors.Is(err, control.ErrHouseholdConfirmation) {
 			writeError(w, http.StatusConflict, gen.CONFLICT, err.Error())
 			return
 		}
@@ -274,6 +290,26 @@ func (s *Server) CancelRun(w http.ResponseWriter, r *http.Request, id openapi_ty
 	if s.modes == nil {
 		writeError(w, http.StatusServiceUnavailable, gen.INTERNAL, "场景执行器未就绪")
 		return
+	}
+	account, ok := AccountFrom(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, gen.UNAUTHENTICATED, "未登录")
+		return
+	}
+	if account.Role != "admin" {
+		run, err := s.modes.GetRun(r.Context(), uuid.UUID(id))
+		if err != nil {
+			if errors.Is(err, control.ErrRunNotFound) {
+				writeError(w, http.StatusNotFound, gen.NOTFOUND, "执行记录不存在")
+				return
+			}
+			writeError(w, http.StatusForbidden, gen.FORBIDDEN, "无法核实场景执行人")
+			return
+		}
+		if !run.Run.TriggeredBy.Valid || uuid.UUID(run.Run.TriggeredBy.Bytes) != uuid.UUID(account.ID) {
+			writeError(w, http.StatusForbidden, gen.FORBIDDEN, "只有场景发起人和管理员可以取消执行")
+			return
+		}
 	}
 	detail, err := s.modes.Cancel(r.Context(), uuid.UUID(id))
 	if err != nil {

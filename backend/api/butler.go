@@ -299,6 +299,15 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	conversationID = scopedConversation(r.Context(), acct, conversationID)
+	if needsClarification(utterance) {
+		writeJSON(w, 200, noActions("clarify", "请直接说出房间、设备和一个要执行的动作。排除、否定、延时和当前位置需要先明确范围。"))
+		return
+	}
+	if answer, ok := s.temperatureQuery(r.Context(), utterance, devices, acct); ok {
+		writeJSON(w, 200, answer)
+		return
+	}
 	// 桌面操作不能借用“打开”“删除”等家居动词，也不写入后续指代上下文；结合实时白名单放行自定义设备名。
 	if policy.IsDesktopRequestWithDevices(utterance, devices) {
 		writeJSON(w, http.StatusOK, policy.IntentResolution{
@@ -307,7 +316,7 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	externalConsent := req.AllowExternalLLM && !req.ForceFallback
+	externalConsent := req.AllowExternalLLM && !req.ForceFallback && !acct.Policy.Restricted
 	defer s.butlerSessions.appendTurn(userID, conversationID, utterance, externalConsent)
 
 	var parsed policy.ParsedIntent
@@ -317,12 +326,12 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 	if externalConsent {
 		llm, _, _ := s.modelFor(r)
 		if llm.Configured() {
-			if p, err := llm.ParseUtteranceWithWhitelist(r.Context(), s.butlerSessions.historyForExternalLLM(userID, conversationID), utterance, devices); err == nil {
+			if p, err := privateIntent(r.Context(), llm, utterance, devices); err == nil {
 				parsed = p
 				source = "deepseek"
 				parsedOK = true
 			} else {
-				s.log.InfoContext(r.Context(), "外部 LLM 解析失败，已自动降级至本地关键词解析", "err", err)
+				s.log.InfoContext(r.Context(), "外部 LLM 解析失败，已自动降级至本地关键词解析")
 			}
 		}
 	}
@@ -355,23 +364,42 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 
 	// 若用户从歧义候选列表点选了明确设备，缩小本地匹配集到该单台设备
 	targetDevices := devices
+	if s.db() != nil && parsed.Room != "" && parsed.Room != "__THIS_ROOM__" {
+		targetDevices = nil
+		for _, d := range devices {
+			if d.RoomName == parsed.Room {
+				targetDevices = append(targetDevices, d)
+			}
+		}
+		if len(targetDevices) == 0 {
+			writeJSON(w, 200, noActions("clarify", "未匹配到这个房间中的授权设备，请核对房间名称。"))
+			return
+		}
+	}
 	if cid := strings.TrimSpace(req.ClarifyItemID); cid != "" {
 		filtered := make([]policy.DeviceSnapshot, 0, 1)
-		for _, d := range devices {
+		for _, d := range targetDevices {
 			if d.ID == cid {
+				parsed.ItemIDs = nil
 				filtered = append(filtered, d)
 				parsed.Room = d.RoomName
 				parsed.Device = d.Name
 				break
 			}
 		}
-		if len(filtered) > 0 {
-			targetDevices = filtered
+		if len(filtered) == 0 {
+			writeJSON(w, 200, noActions("clarify", "所选设备已变化，请重新选择。"))
+			return
 		}
+		targetDevices = filtered
 	}
 
 	userCtx := s.butlerSessions.get(userID, conversationID)
 	if parsed.Action == "delete" {
+		if s.db() != nil || !s.options.Demo {
+			writeJSON(w, 200, noActions("rejected", "请管理员在设备或场景页面逐项核对后删除。"))
+			return
+		}
 		if acct.Role != "admin" {
 			writeJSON(w, http.StatusOK, policy.IntentResolution{
 				Status:  "rejected",
@@ -440,6 +468,17 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resolution := policy.ResolveIntent(parsed, source, targetDevices, userCtx)
+	if resolution.Status != "confirm" {
+		resolution.Actions = []policy.PlannedAction{}
+	}
+	if s.db() != nil && len(resolution.Actions) > 0 {
+		token, err := s.stageActions(r.Context(), acct, resolution.Actions, conversationID)
+		if err != nil {
+			writeJSON(w, 200, noActions("rejected", "请核对房间、设备状态及当前权限，单次最多 12 台。门锁和插座请由管理员在设备面板确认。"))
+			return
+		}
+		resolution.ConfirmationToken = token
+	}
 	writeJSON(w, http.StatusOK, resolution)
 }
 
@@ -450,6 +489,7 @@ type butlerExecuteAction struct {
 }
 
 type butlerExecuteRequest struct {
+	ConfirmationToken string                `json:"confirmationToken,omitempty"`
 	Actions           []butlerExecuteAction `json:"actions"`
 	ConfirmedHighRisk bool                  `json:"confirmedHighRisk,omitempty"`
 	ConversationID    string                `json:"conversationId"`
@@ -491,7 +531,12 @@ func (s *Server) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "conversationId 无效")
 		return
 	}
+	conversationID = scopedConversation(r.Context(), acct, conversationID)
 	if strings.TrimSpace(req.DeleteToken) != "" {
+		if s.db() != nil || !s.options.Demo {
+			writeError(w, 403, gen.FORBIDDEN, "请在管理页面核对后删除")
+			return
+		}
 		if !req.ConfirmedHighRisk {
 			writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "删除操作必须经过二次确认")
 			return
@@ -546,6 +591,15 @@ func (s *Server) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var reviewed []previewState
+	if s.db() != nil {
+		var err error
+		reviewed, err = s.consumeActions(r.Context(), acct, req, conversationID)
+		if err != nil {
+			writeError(w, 409, gen.CONFLICT, errPreview.Error())
+			return
+		}
+	}
 	// 预先读取设备名称与房间名，用于执行成功后更新指代上下文
 	devByID := make(map[string]policy.DeviceSnapshot)
 	if snaps, err := s.getButlerWhitelist(r.Context()); err == nil {
@@ -558,7 +612,11 @@ func (s *Server) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 	okCount := 0
 	var lastSuccess policy.SessionContext
 
-	for _, act := range req.Actions {
+	for i, act := range req.Actions {
+		var expected *time.Time
+		if reviewed != nil {
+			expected = &reviewed[i].UpdatedAt
+		}
 		itemUUID, err := uuid.Parse(act.ItemID)
 		if err != nil {
 			results = append(results, butlerExecuteItemResult{
@@ -570,7 +628,8 @@ func (s *Server) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		res, err := s.commands.Handle(r.Context(), control.Command{
-			RequestID:     uuid.New(),
+			RequestID: uuid.New(),
+			Source:    "automation", ExpectedUpdatedAt: expected,
 			ItemID:        itemUUID,
 			CapabilityKey: act.CapabilityKey,
 			Value:         act.Value,
@@ -655,7 +714,13 @@ func (s *Server) ListButlerSuggestions(w http.ResponseWriter, r *http.Request) {
 	}
 	userID := uuid.UUID(acct.ID)
 
-	rows, err := s.butler.ListRecentOkCommands(r.Context(), 30)
+	var rows []itemstore.ButlerCommandRow
+	var err error
+	if db, ok := s.butler.(*itemstore.ButlerStore); ok {
+		rows, err = db.PersonalCommands(r.Context(), 30, userID)
+	} else {
+		rows, err = s.butler.ListRecentOkCommands(r.Context(), 30)
+	}
 	if err != nil {
 		s.log.ErrorContext(r.Context(), "读取习惯日志失败", "err", err)
 		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "读取操作记录失败")
@@ -680,6 +745,10 @@ func (s *Server) ListButlerSuggestions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	zone, err := time.LoadLocation(acct.TimeZone)
+	if err != nil || acct.TimeZone == "" {
+		zone = time.UTC
+	}
 	inputs := make([]policy.HabitLogInput, 0, len(rows))
 	for _, row := range rows {
 		itemIDStr := row.ItemID.String()
@@ -697,7 +766,7 @@ func (s *Server) ListButlerSuggestions(w http.ResponseWriter, r *http.Request) {
 			CapName:       capName,
 			Unit:          unit,
 			Target:        row.Target,
-			CreatedAt:     row.CreatedAt,
+			CreatedAt:     row.CreatedAt.In(zone),
 		})
 	}
 
@@ -774,7 +843,7 @@ func (s *Server) invalidateButlerWhitelist() {
 }
 
 func (s *Server) getButlerWhitelist(ctx context.Context) ([]policy.DeviceSnapshot, error) {
-	if s.butlerWhitelist == nil {
+	if s.db() != nil || itemstore.Restricted(ctx) || s.butlerWhitelist == nil {
 		return s.buildDeviceSnapshots(ctx)
 	}
 	hhID := itemstore.HouseholdFrom(ctx)
