@@ -59,6 +59,15 @@ func main() {
 		}
 	}
 
+	// 加密持久化运行期配置（个人外部 LLM API 配置、米家台灯 token 与云会话）：
+	// 同一部署版本跨冷启动保留；超过 7 天未登录或重新部署（K_REVISION 变化）时自动清除。
+	runtimeSecrets := itemstore.NewRuntimeConfigStore(pool, cfg.sessionSecret, cfg.deployEpoch, cfg.configTTL)
+	if purged, err := runtimeSecrets.PurgeStale(ctx); err != nil {
+		log.Warn("清理过期/旧部署运行期配置失败（若表尚未迁移可忽略）", "err", err)
+	} else if purged > 0 {
+		log.Info("已清理旧部署或超期未登录的运行期配置", "deleted", purged, "deployEpoch", cfg.deployEpoch)
+	}
+
 	// 驱动注册表：模拟器是内置驱动；米家等插件在各自包里注册，控制层不感知。
 	simAdapter := device.NewSimulatorAdapter(cfg.simulatorDelay, cfg.simulatorFailureRate)
 	registry := device.NewRegistry()
@@ -70,11 +79,17 @@ func main() {
 	// - 默认 miio：真实局域网 miIO UDP 54321 加密传输（本地开发默认）；
 	// - cloud：通过小米云 RC4 RPC 远程控制真实米家设备（适合云端部署）；
 	// - test：进程内测试设备。
-	// token 与云会话只存本地未入库文件或内存，不入库、不进前端、不写日志。
+	// token 与云会话加密持久化到运行期配置表（7 天未登录或重部署自动失效），不写日志、不进前端。
 	tokenFile := env("MIJIA_CREDENTIALS_FILE", filepath.Join(".cache", "mijia-credentials.json"))
-	tokenStore := mijialan.NewFileTokenStore(tokenFile)
+	tokenStore := &persistentMijiaTokenStore{
+		file:   mijialan.NewFileTokenStore(tokenFile),
+		remote: runtimeSecrets,
+	}
 	cloudSessionFile := env("MIJIA_CLOUD_SESSION_FILE", filepath.Join(".cache", "mijia-cloud-sessions.json"))
-	cloudSessions := mijialan.NewFileCloudSessionStore(cloudSessionFile)
+	cloudSessions := &persistentMijiaCloudSessionStore{
+		file:   mijialan.NewFileCloudSessionStore(cloudSessionFile),
+		remote: runtimeSecrets,
+	}
 	xiaomiCloud := mijialan.NewXiaomiCloudClient()
 	log.Info("米家凭据文件", "path", tokenFile)
 	mijiaMode := env("MIJIA_TRANSPORT", "miio")
@@ -136,6 +151,7 @@ func main() {
 		version,
 		log,
 	)
+	srv.SetRuntimeSecrets(runtimeSecrets)
 	if cfg.staticDir != "" {
 		srv.SetStaticDir(cfg.staticDir)
 		log.Info("已启用前端静态托管", "dir", cfg.staticDir)
@@ -158,7 +174,7 @@ func main() {
 		log.Info("智能管家未配置外部 LLM 密钥，将使用本地关键词降级解析器")
 	}
 
-	// NFR-16: 每日定时清理超过 30 天的 state_history 与 90 天的 command_log
+	// NFR-16: 每日定时清理超过 30 天的 state_history、90 天的 command_log 与超过 7 天未登录的运行期配置
 	go func() {
 		if hist, cmd, err := commandHandler.CleanupRetention(ctx); err == nil && (hist > 0 || cmd > 0) {
 			log.Info("已执行历史与日志留存清理", "stateHistoryDeleted", hist, "commandLogDeleted", cmd)
@@ -172,6 +188,9 @@ func main() {
 			case <-ticker.C:
 				if hist, cmd, err := commandHandler.CleanupRetention(ctx); err == nil && (hist > 0 || cmd > 0) {
 					log.Info("已执行历史与日志留存清理", "stateHistoryDeleted", hist, "commandLogDeleted", cmd)
+				}
+				if purged, err := runtimeSecrets.PurgeStale(ctx); err == nil && purged > 0 {
+					log.Info("已清理超期未登录的运行期配置", "deleted", purged)
 				}
 			}
 		}
@@ -253,6 +272,8 @@ type config struct {
 	simulatorFailureRate float64
 	commandTimeout       time.Duration
 	devicePollInterval   time.Duration
+	deployEpoch          string
+	configTTL            time.Duration
 	staticDir            string
 	autoMigrate          bool
 	autoSeed             bool
@@ -278,6 +299,8 @@ func loadConfig() config {
 		simulatorFailureRate: envFloat("SIMULATOR_FAILURE_RATE", 0),
 		commandTimeout:       envDuration("COMMAND_TIMEOUT", 3*time.Second),
 		devicePollInterval:   envDuration("DEVICE_POLL_INTERVAL", 5*time.Second),
+		deployEpoch:          env("DEPLOY_EPOCH", env("K_REVISION", "local")),
+		configTTL:            envDuration("RUNTIME_CONFIG_TTL", itemstore.DefaultRuntimeConfigTTL),
 		staticDir:            os.Getenv("STATIC_DIR"),
 		autoMigrate:          os.Getenv("AUTO_MIGRATE") == "true",
 		autoSeed:             os.Getenv("AUTO_SEED") != "false",

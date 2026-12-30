@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/google/uuid"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/api/gen"
 )
@@ -155,6 +156,7 @@ func (s *Server) requireSession(next http.Handler) http.Handler {
 			writeError(w, http.StatusInternalServerError, gen.INTERNAL, "服务内部错误")
 			return
 		}
+		s.touchUserActivity(r.Context(), uuid.UUID(acct.ID), false)
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), accountKey{}, acct)))
 	})
 }

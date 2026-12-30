@@ -6,8 +6,10 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 	"golang.org/x/crypto/bcrypt"
 
@@ -58,6 +60,9 @@ type Server struct {
 	llm                *policy.LLMClient
 	butlerSessions     *butlerSessionStore
 	butlerWhitelist    *butlerWhitelistCache
+	runtimeSecrets     RuntimeSecretStore
+	touchMu            sync.Mutex
+	lastTouch          map[uuid.UUID]time.Time
 	mijiaQR            *mijialan.QRSessionManager
 	mijiaTokens        mijialan.WritableTokenStore
 	mijiaCloudSessions mijialan.CloudSessionStore
@@ -81,6 +86,7 @@ func New(accounts AccountStore, plan PlanStore, itemTypes ItemTypeStore, items I
 		models:          modelSettings{dir: ".cache/butler-models"},
 		butlerSessions:  newButlerSessionStore(),
 		butlerWhitelist: newButlerWhitelistCache(),
+		lastTouch:       make(map[uuid.UUID]time.Time),
 		session:         session,
 		secure:          secure,
 		version:         version,
@@ -107,6 +113,33 @@ func (s *Server) SetSimEnv(env *control.SimEnvStore) {
 func (s *Server) SetButler(store ButlerStore, llm *policy.LLMClient) {
 	s.butler = store
 	s.llm = llm
+}
+
+// SetRuntimeSecrets 注入加密持久化运行期配置存储（支持跨冷启动保留、7 天未登录过期与重部署自动失效）。
+func (s *Server) SetRuntimeSecrets(store RuntimeSecretStore) {
+	s.runtimeSecrets = store
+}
+
+// touchUserActivity 在用户登录或活跃访问时续期 7 天有效期（非强制模式下每用户每 5 分钟至多写一次库）。
+func (s *Server) touchUserActivity(_ context.Context, userID uuid.UUID, force bool) {
+	if s == nil || s.runtimeSecrets == nil {
+		return
+	}
+	now := time.Now()
+	s.touchMu.Lock()
+	if !force {
+		if prev, ok := s.lastTouch[userID]; ok && now.Sub(prev) < 5*time.Minute {
+			s.touchMu.Unlock()
+			return
+		}
+	}
+	s.lastTouch[userID] = now
+	s.touchMu.Unlock()
+	go func() {
+		touchCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = s.runtimeSecrets.TouchUserActivity(touchCtx, userID)
+	}()
 }
 
 // StartButlerSessionCleanup removes expired conversation data even while idle.
@@ -178,6 +211,7 @@ func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, gen.UNAUTHENTICATED, "用户名或口令错误")
 		return
 	}
+	s.touchUserActivity(r.Context(), uuid.UUID(acct.ID), true)
 	http.SetCookie(w, &http.Cookie{
 		Name:     SessionCookieName,
 		Value:    s.session.Sign(acct.ID),
