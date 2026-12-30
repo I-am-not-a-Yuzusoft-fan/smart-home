@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Button } from '../../components/ui/button.tsx'
 import type { Actions } from './AgentPanel.tsx'
-import { itemName, minuteText, onText, timeText, type LightPreview } from './client.ts'
+import { itemName, itemPosition, minuteText, onText, timeText, type LightPreview } from './client.ts'
 
 export default function AgentReminders({ data, client, busy, change, run, accept }: Actions) {
   const [preview, show] = useState<LightPreview>()
@@ -12,6 +12,7 @@ export default function AgentReminders({ data, client, busy, change, run, accept
     return <div className="space-y-3 rounded-lg border border-accent-border p-4">
       <h3 className="font-semibold">是否执行这次模拟灯光操作？</h3>
       <p>{itemName(item)} · {item.typeName}</p>
+      <p className="text-xs text-text-secondary">{itemPosition(item)}</p>
       <p className="text-lg font-semibold text-accent">{onText(item.on)} → {onText(item.memo.target)}</p>
       <p>仅更改这 1 盏模拟灯。此房间其他成员也会看到变化，设备状态或授权变化后需重新确认。</p>
       <p className="text-xs text-text-muted">状态记录于 {timeText(item.updated!, data.zone)}。本次预览 60 秒内有效。</p>
@@ -44,6 +45,7 @@ export default function AgentReminders({ data, client, busy, change, run, accept
         <span className="text-xs text-text-muted">{i.done ? '今天已完成' : i.due ? '现在提醒' : '已安排'}</span>
       </div>
       {i.memo.note && <p className="break-words text-text-secondary">{i.memo.note}</p>}
+      {i.lamp && i.memo.target !== null && <p className="text-xs text-text-secondary">{itemPosition(i)}</p>}
       {i.memo.target !== null && <p className="text-xs">
         {!i.lamp ? '设备已变更，操作建议暂停。' : i.on === null ? '当前状态未知，不能执行。' :
           i.on === i.memo.target ? '已处于建议状态，无需操作。' : '建议' + onText(i.memo.target) + '这盏模拟灯。'}

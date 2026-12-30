@@ -8,6 +8,7 @@ import { errorText, timeText, type AgentClient, type Dashboard, type Tick } from
 import AgentPermissions from './AgentPermissions.tsx'
 import AgentMemory from './AgentMemory.tsx'
 import AgentReminders from './AgentReminders.tsx'
+import { dashboardSync } from './polling.ts'
 
 const AgentTrace = lazy(() => import('./AgentTrace.tsx'))
 const tabs = {
@@ -31,6 +32,7 @@ export default function AgentPanel({ client, tick, onTick, onClose, user, ...wor
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
   const pending = useRef(false)
+  const attempted = useRef<Tick | undefined>(undefined)
   const live = useRef(true)
   const accept = useCallback((next: Dashboard, initial = false, notice?: string) => {
     if (!live.current) return
@@ -70,10 +72,12 @@ export default function AgentPanel({ client, tick, onTick, onClose, user, ...wor
   }, [load])
   useEffect(() => {
     if (!data || !tick || busy) return
-    if (tick.revision > data.revision) {
+    const action = dashboardSync(data, tick, attempted.current)
+    if (action === 'invalidate') {
       setData(undefined)
       setError('该账号的授权或记忆已在其他页面变更，请刷新。')
-    } else if (tick.revision === data.revision && tick.due !== data.items.filter(i => i.due).length) {
+    } else if (action === 'refresh') {
+      attempted.current = tick
       void run(async () => accept(await client.dashboard()))
     }
   }, [tick, busy, client, data, run, accept])
@@ -81,7 +85,8 @@ export default function AgentPanel({ client, tick, onTick, onClose, user, ...wor
     accept(await operation())
     if (live.current) setMessage(notice)
   })
-  const actions = data ? { busy, data, client, change, run, accept } : null
+  // Hide stale private content immediately, even if a pending read is still finishing.
+  const actions = data && (!tick || tick.revision <= data.revision) ? { busy, data, client, change, run, accept } : null
   const admin = user.role === 'admin'
   const active = data?.tools.enabled && data.tools
   return <Dialog open onOpenChange={next => { if (!busy && !next) onClose() }}>

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { matchesInventory, observationGaps } from './inventory.ts'
 import { toggleGrant } from './AgentPermissions.tsx'
-import { minuteText, type AgentItem, type Tools } from './client.ts'
+import { itemPosition, minuteText, type AgentItem, type Tools } from './client.ts'
 
 const lamp: AgentItem = {
   id: 'fixture', name: '阅读灯', kind: 'device', typeKey: 'lamp', typeName: '床头灯',
@@ -13,6 +13,14 @@ const grants: Tools = {
 }
 
 describe('私人记忆', () => {
+  it('同名灯可按图上坐标和短编号核对，不额外展示完整编号或备注', () => {
+    const first = { ...lamp, id: 'abcd1111-1111-1111-1111-111111111111' }
+    const second = { ...lamp, id: 'dcba2222-2222-2222-2222-222222222222', x: 30.125 }
+    expect(itemPosition(first)).toContain('X 1，Y 2 · 编号 abcd1111')
+    expect(itemPosition(second)).toContain('X 30.13，Y 2 · 编号 dcba2222')
+    expect(itemPosition(second)).not.toContain(second.id)
+    expect(itemPosition(second)).not.toContain(lamp.memo.note)
+  })
   it('在授权清单本地匹配物品、备注和开关次数问题', () => {
     expect(matchesInventory(lamp, '请问书房阅读灯过去半小时开了几次？')).toBe(true)
     expect(matchesInventory(lamp, '查看床头灯的状态')).toBe(true)

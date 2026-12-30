@@ -3,7 +3,7 @@ import { Button } from '../../components/ui/button.tsx'
 import type { Actions } from './AgentPanel.tsx'
 import { matchesInventory, observationGaps } from './inventory.ts'
 import {
-  errorText, field, itemName, minuteText, onText, timeText,
+  errorText, field, itemName, itemPosition, minuteText, onText, timeText,
   type AgentItem, type AgentClient, type Insights, type Reading, type Memo,
 } from './client.ts'
 
@@ -63,7 +63,7 @@ function Editor({ data, client, change, busy, item }: Actions & { item: AgentIte
   const save = (next: Memo, message: string) => change(() => client.save(data.revision, item.id, next), message)
   return <fieldset disabled={busy} className="min-w-0 space-y-3">
     <h3 className="break-words font-semibold">{itemName(item)}</h3>
-    <p className="text-xs text-text-secondary">户型坐标（厘米） · X {+item.x.toFixed(2)}，Y {+item.y.toFixed(2)}。仅代表图上位置。</p>
+    <p className="text-xs text-text-secondary">{itemPosition(item)}。仅代表图上位置。</p>
     {item.kind === 'device' && <DeviceState client={client} item={item} zone={data.zone} now={data.now} />}
     {habit && <div className="space-y-2 rounded-lg bg-accent-soft p-3 text-xs">
       <p>你有 {habit.days} 天在 {minuteText(habit.minute)} 起的半小时内手动{habit.text}。是否每天提醒？</p>

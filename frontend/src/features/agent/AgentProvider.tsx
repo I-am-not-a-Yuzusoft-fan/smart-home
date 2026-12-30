@@ -1,8 +1,9 @@
-import { createContext, lazy, Suspense, useContext, useEffect, useEffectEvent, useState, type ReactNode } from 'react'
+import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useEffectEvent, useState, type ReactNode } from 'react'
 import { Bot } from 'lucide-react'
 import { ApiError } from '../../api/client.ts'
 import { Button } from '../../components/ui/button.tsx'
 import { agentClient, type AgentUser, type Tick } from './client.ts'
+import { newestTick } from './polling.ts'
 
 const AgentPanel = lazy(() => import('./AgentPanel.tsx'))
 const AgentContext = createContext<{ open: () => void; due: number } | null>(null)
@@ -41,6 +42,7 @@ export function AgentProvider({ user, enabled, children, ...props }: Props) {
 function AgentScope({ children, ...workspace }: Workspace & { children: ReactNode }) {
   const [shown, show] = useState(false)
   const [tick, setTick] = useState<Tick>()
+  const publishTick = useCallback((next: Tick) => setTick(current => newestTick(current, next)), [])
   const [available, setAvailable] = useState(true)
   // Returning from a phone's file picker rechecks the session. A refreshed
   // user object for the same scope must not replace the local drawing draft.
@@ -58,7 +60,7 @@ function AgentScope({ children, ...workspace }: Workspace & { children: ReactNod
       try {
         const next = await client.tick()
         if (live) {
-          setTick(current => current && current.revision > next.revision ? current : next)
+          publishTick(next)
           setAvailable(true)
         }
       } catch (e) {
@@ -77,11 +79,11 @@ function AgentScope({ children, ...workspace }: Workspace & { children: ReactNod
       window.clearInterval(timer)
       document.removeEventListener('visibilitychange', refresh)
     }
-  }, [client])
+  }, [client, publishTick])
   return <AgentContext.Provider value={available ? { open: () => show(true), due: tick?.due ?? 0 } : null}>
     {children}
     {shown && <Suspense fallback={<div role="status" className="fixed inset-x-0 top-3 z-50 text-center">正在打开 Agent…</div>}>
-      <AgentPanel {...workspace} client={client} tick={tick} onTick={setTick} onClose={() => show(false)} />
+      <AgentPanel {...workspace} client={client} tick={tick} onTick={publishTick} onClose={() => show(false)} />
     </Suspense>}
   </AgentContext.Provider>
 }

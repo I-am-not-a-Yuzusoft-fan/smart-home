@@ -64,6 +64,8 @@ export const minuteText = (minute: number | null) => minute === null ? '' :
   [Math.floor(minute / 60), minute % 60].map(v => String(v).padStart(2, '0')).join(':')
 export const onText = (on: boolean | null) => on === null ? '状态未知' : on ? '开启' : '关闭'
 export const itemName = (i: AgentItem) => (i.room || (i.roomHash ? '未命名房间' : '未分配房间')) + ' · ' + (i.name || i.typeName)
+export const itemPosition = (i: AgentItem) =>
+  '户型坐标（厘米） · X ' + +i.x.toFixed(2) + '，Y ' + +i.y.toFixed(2) + ' · 编号 ' + i.id.slice(0, 8)
 export function timeText(timestamp: string, timeZone: string) {
   return new Date(timestamp).toLocaleString('zh-CN', {
     timeZone, hourCycle: 'h23', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
