@@ -4,7 +4,7 @@ import { useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { sendItemCommand, type Item, type ItemType, type Room, type SessionUser } from '../../api/client.ts'
 import { canWrite, sensitive } from '../../features/access/access.ts'
-import { liveValuesFor, stateSummary } from '../../features/control/live.ts'
+import { liveValuesFor, stampedSummary } from '../../features/control/live.ts'
 import { useNow } from '../../features/control/useNow.ts'
 import { deviceReady } from '../../features/device/binding.ts'
 import { ItemIcon } from '../../lib/icons.tsx'
@@ -23,7 +23,7 @@ type Props = {
   loading?: boolean
   isAdmin: boolean
   selectedItemId: string | null
-  onSelectItem: (id: string) => void
+  onSelectItem: (id: string, keyboard?: boolean) => void
   onSwitchToEdit?: () => void
 }
 
@@ -217,7 +217,9 @@ export default function RoomDeviceList({
                     const typ = typeByKey.get(dev.typeKey)
                     const ready = deviceReady(dev, typ)
                     const vals = ready ? liveValuesFor(liveStates, dev.id, typ, nowMs) : {}
-                    const summary = ready ? stateSummary(typ, vals) : '未接入'
+                    const { label: summary, time } = ready
+                      ? stampedSummary(typ, vals, (key) => liveStates[dev.id + ':' + key]?.ts, nowMs)
+                      : { label: '未接入', time: '' }
                     const powerCap = ready
                       ? typ?.capabilities.find(
                           (c) => c.writable && c.type === 'bool' && (c.key === 'power' || c.key === 'on'),
@@ -236,8 +238,8 @@ export default function RoomDeviceList({
                       )}>
                         <button
                           type="button"
-                          onClick={() => onSelectItem(dev.id)}
-                          aria-label={`${title} ${summary || '状态未知'} 查看详情`}
+                          onClick={(event) => onSelectItem(dev.id, event.detail === 0)}
+                          aria-label={`${title} ${!connected && ready ? '缓存 ' : ''}${summary || '状态未知'}${time ? ' 更新于 ' + time : ''} 查看详情`}
                           aria-pressed={selected}
                           className="flex min-h-11 min-w-24 flex-1 cursor-pointer items-center gap-1.5 rounded-md text-left focus-visible:outline-2 focus-visible:outline-accent"
                         >
@@ -254,6 +256,7 @@ export default function RoomDeviceList({
                             <span className={cn('block break-words text-text-muted', large ? 'text-sm' : 'text-[11px]')}>
                               {!connected && ready ? '缓存 · ' : ''}{summary || typ?.name || dev.typeKey}
                             </span>
+                            {time && <span className={cn('block tabular-nums text-text-muted', large ? 'text-sm' : 'text-[11px]')} title="状态更新时间">{time}</span>}
                           </span>
                         </button>
                         <Button variant="ghost" size="icon" className={cn('min-h-8 min-w-8', saved ? 'text-accent' : 'text-text-muted')}

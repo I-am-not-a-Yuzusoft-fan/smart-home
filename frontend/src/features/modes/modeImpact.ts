@@ -6,7 +6,7 @@ export function isHouseholdDeparture(mode: Pick<Mode, 'name' | 'id'>) {
   return mode.id === '00000000-0000-4000-8000-000000000502' || mode.name.includes('离家')
 }
 
-type Impact = { description: string; conditional: boolean; blocked?: boolean }
+type Impact = { description: string; conditional: boolean; blocked?: boolean; delay?: boolean }
 
 /** 这份清单只展示可能影响。执行前后条件、保护和权限均由服务端判断。 */
 export function impactOf(mode: Mode, items: Item[], types: Map<string, ItemType>) {
@@ -19,7 +19,7 @@ export function impactOf(mode: Mode, items: Item[], types: Map<string, ItemType>
         visit(step.then ?? [], true)
         visit(step.else ?? [], true)
       } else if (step.type === 'delay') {
-        effects.push({ conditional, description: `等待 ${(step.ms ?? 0) / 1000} 秒` })
+        effects.push({ conditional, description: `等待 ${(step.ms ?? 0) / 1000} 秒`, delay: true })
       } else {
         const device = byId.get(step.itemId ?? '')
         const cap = device && types.get(device.typeKey)?.capabilities.find((c) => c.key === step.capability)

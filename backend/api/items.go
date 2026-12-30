@@ -174,6 +174,9 @@ func (s *Server) CreateItem(w http.ResponseWriter, r *http.Request) {
 		WallOffset: wallOffset,
 	})
 	if err != nil {
+		if writeBindingConflict(w, err) {
+			return
+		}
 		s.log.ErrorContext(r.Context(), "创建物品失败", "err", err)
 		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "创建物品失败")
 		return
@@ -360,6 +363,9 @@ func (s *Server) UpdateItem(w http.ResponseWriter, r *http.Request, id openapi_t
 
 	updated, err := s.items.UpdateItem(r.Context(), update)
 	if err != nil {
+		if writeBindingConflict(w, err) {
+			return
+		}
 		if errors.Is(err, itemstore.ErrItemNotFound) {
 			writeError(w, http.StatusNotFound, gen.NOTFOUND, "物品不存在")
 			return
@@ -382,6 +388,9 @@ func (s *Server) UpdateItem(w http.ResponseWriter, r *http.Request, id openapi_t
 func (s *Server) DeleteItem(w http.ResponseWriter, r *http.Request, id openapi_types.UUID) {
 	deleted, err := s.items.DeleteItem(r.Context(), uuid.UUID(id))
 	if err != nil {
+		if writeBindingConflict(w, err) {
+			return
+		}
 		s.log.ErrorContext(r.Context(), "删除物品失败", "err", err)
 		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "删除物品失败")
 		return

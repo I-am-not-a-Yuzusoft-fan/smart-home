@@ -9,6 +9,8 @@ const SHORTCUTS: { keys: string[]; desc: string }[] = [
   { keys: ['['], desc: '折叠 / 展开左侧栏' },
   { keys: [']'], desc: '折叠 / 展开右侧面板' },
   { keys: ['?'], desc: '打开快捷键速查' },
+  { keys: ['Enter'], desc: '素材按钮按坐标放置，物品列表进入详情' },
+  { keys: ['Tab', '↑ / ↓'], desc: '在位置与基础属性中选择并调整坐标、角度' },
   { keys: ['Esc'], desc: '取消当前选中 / 退出画弧 / 关闭抽屉' },
   { keys: ['Space', '拖拽'], desc: '平移户型画布（或中键拖拽）' },
   { keys: ['滚轮'], desc: '以鼠标为中心缩放画布' },
@@ -26,7 +28,7 @@ const SHORTCUTS: { keys: string[]; desc: string }[] = [
   { keys: ['M'], desc: '移动选区，单击确定新中心' },
   { keys: ['Ctrl/Cmd', 'C / V'], desc: '复制 / 粘贴并指定落点' },
   { keys: ['Ctrl/Cmd', 'D'], desc: '直接复制到指定落点' },
-  { keys: ['Delete'], desc: '删除选中的墙或物品' },
+  { keys: ['Delete'], desc: '确认删除选中的墙或物品' },
 ]
 
 export default function ShortcutHelpDialog({ open, onOpenChange }: Props) {

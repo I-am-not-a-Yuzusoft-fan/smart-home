@@ -4,7 +4,7 @@ import { toast } from 'sonner'
 import { listItemStates, sendItemCommand, type SessionUser, type Capability, type DeviceBinding, type Item, type ItemType, type Room } from '../api/client.ts'
 import { canWrite, describeWindow, sensitive } from '../features/access/access.ts'
 import SafetyPanel from '../features/control/SafetyPanel.tsx'
-import { hasReading, readingLabel, isCapabilityStale, liveValuesFor, mergeControlValues } from '../features/control/live.ts'
+import { hasReading, readingLabel, isCapabilityStale, liveValuesFor, mergeControlValues, stampedSummary } from '../features/control/live.ts'
 import {
   dispatchWithFreshRequestId,
   retryFailedCommand,
@@ -145,18 +145,6 @@ export default function ItemInspector({
     return () => { cancelled = true }
   }, [item?.id, item?.name, item?.roomHash, item?.x, item?.y, item?.rotation, item?.wallOffset])
 
-  const latestUpdatedAt = useMemo(() => {
-    if (!item || !type) return null
-    let maxTs = 0
-    for (const c of type.capabilities) {
-      const ts = updatedAtOf(c.key)
-      if (!ts) continue
-      const ms = new Date(ts).getTime()
-      if (Number.isFinite(ms) && ms > maxTs) maxTs = ms
-    }
-    return maxTs > 0 ? new Date(maxTs).toLocaleTimeString('zh-CN') : null
-  }, [item, type, liveStates, stateUpdatedAt])
-
   // 所有 hooks 必须在条件 return 之前：取消选中时 item 变 null，
   // 若把 useMemo 放在 return 后面，React 会因少调用 hook 直接卸载整页（白屏）。
   if (!item) {
@@ -177,6 +165,7 @@ export default function ItemInspector({
   const mijia = isMijiaType(type)
   const homekit = isHomekitType(type)
   const ready = deviceReady(item, type)
+  const summary = stampedSummary(type, liveValues, updatedAtOf, nowMs)
   const binding = mijiaBindingOf(item)
   const homekitBinding = homekitBindingOf(item)
   const grant = user.policy?.grants?.find((g) => g.itemId === item.id)
@@ -349,7 +338,9 @@ export default function ItemInspector({
           <ItemIcon iconName={type?.icons} typeKey={item.typeKey} kind={item.kind} className="h-4.5 w-4.5" />
         </div>
         <div className="min-w-0 flex-1">
-          <h2 className="truncate text-sm font-semibold text-text-primary">{item.name}</h2>
+          <h2 id="active-item-title" tabIndex={-1} className="break-words rounded-sm text-sm font-semibold text-text-primary focus-visible:outline-2 focus-visible:outline-accent">
+            {item.name}
+          </h2>
           <div className="mt-1 flex flex-wrap items-center gap-1">
             <Badge variant="secondary">{type?.name ?? item.typeKey}</Badge>
             {item.roomName ? <Badge variant="outline">{item.roomName}</Badge> : null}
@@ -428,12 +419,10 @@ export default function ItemInspector({
       {/* 设备控制区（运行模式下放在最顶部） */}
       {item.kind === 'device' && type && ready ? (
         <section className="space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-xs font-semibold text-text-secondary">实时控制与状态</h3>
             <div className="flex items-center gap-1.5">
-              {latestUpdatedAt ? (
-                <span className="font-mono text-[10px] text-text-muted">更新于 {latestUpdatedAt}</span>
-              ) : null}
+              <span className="text-xs tabular-nums text-text-secondary">{summary.label}{summary.time && ' · 更新于 ' + summary.time}</span>
               {Object.keys(draftValues).length > 0 ? (
                 <Badge variant="warning">未下发</Badge>
               ) : null}
@@ -515,6 +504,7 @@ export default function ItemInspector({
           <button
             type="button"
             onClick={() => setPropsOpen((v) => !v)}
+            aria-expanded={propsOpen}
             className="flex w-full cursor-pointer items-center justify-between px-3 py-2 text-xs font-medium text-text-secondary hover:text-text-primary"
           >
             <span>位置与基础属性</span>
@@ -532,6 +522,10 @@ export default function ItemInspector({
                   className="h-8 text-xs"
                 />
               </div>
+              {mode === 'edit' && <p className="text-xs text-text-muted">
+                {item.wallId ? '沿墙偏移可用键盘调整。' : '用 Tab 选中坐标或角度，输入数值或按上下方向键调整。位置变化时会重新检查房间、吸附与碰撞。'}
+                保存后可在非输入框内按 Ctrl 或 ⌘ + Z 撤销。
+              </p>}
 
               <div className="space-y-1">
                 <Label htmlFor="insp-room">所属房间</Label>
@@ -591,7 +585,7 @@ export default function ItemInspector({
                     </div>
                   </div>
                   <div className="space-y-1">
-                    <Label htmlFor="insp-rot">旋转角度</Label>
+                    <Label htmlFor="insp-rot">物品旋转角度</Label>
                     <div className="flex items-center gap-1.5">
                       <Input
                         id="insp-rot"
@@ -630,7 +624,7 @@ export default function ItemInspector({
                     <AlertDialogHeader>
                       <AlertDialogTitle>删除「{item.name}」？</AlertDialogTitle>
                       <AlertDialogDescription>
-                        删除后该物品将从户型图中移除；若场景模式引用了此设备，后续运行该步骤会自动跳过。
+                        删除后该物品会从户型图移除。请核对引用此物品的场景和成员授权。
                       </AlertDialogDescription>
                     </AlertDialogHeader>
                     <AlertDialogFooter>

@@ -64,7 +64,7 @@ import { readImage, resolveRoomTextureSpec, useFloorTextureImages } from '../fea
 import MascotLayer from '../features/mascot/MascotLayer.tsx'
 import ModesPanel from '../features/modes/ModesPanel.tsx'
 import { deviceLabels, type DeviceLabel } from '../features/plan/deviceLabels.ts'
-import { placementAt, type Placement } from '../features/plan/placement.ts'
+import { editedPlacement, placementAt, type Placement } from '../features/plan/placement.ts'
 import { ItemArtwork2D, ItemGraphic } from '../features/plan/itemArtwork2d.tsx'
 import { makeOBB2D, obbsIntersect, type OBB2D } from '../features/plan/collision.ts'
 import { useThemeStore } from '../lib/themeStore.ts'
@@ -113,7 +113,7 @@ import { scopeOf } from '../features/access/session.ts'
 import { recheckAccess } from '../api/sessionBoundary.ts'
 import { connectLiveState, useLiveStore } from '../store/liveState.ts'
 import { useNow } from '../features/control/useNow.ts'
-import { liveValuesFor, stateSummary } from '../features/control/live.ts'
+import { liveValuesFor, stampedSummary } from '../features/control/live.ts'
 
 type Props = {
   user: SessionUser
@@ -486,12 +486,6 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated }: Props) {
   const liveStates = useLiveStore((store) => store.states)
   const nowMs = useNow()
   const liveConnected = useLiveStore((store) => store.connected)
-  const summaryOf = (item: Item) => {
-    if (item.kind !== 'device') return ''
-    const type = typeByKey.get(item.typeKey)
-    if (!deviceReady(item, type)) return '未接入'
-    return stateSummary(type, liveValuesFor(liveStates, item.id, type, nowMs))
-  }
   const selectedItem = items.find((item) => item.id === selectedItemId) ?? null
   const selectedItemType = selectedItem ? typeByKey.get(selectedItem.typeKey) : undefined
   const selectedRoom = plan.rooms.find((room) => room.hash === selectedRoomHash) ?? null
@@ -797,7 +791,8 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated }: Props) {
       }
       if (e.key !== 'Delete' && e.key !== 'Backspace') return
       if (selectedItemId) {
-        void removeItem(selectedItemId)
+        e.preventDefault()
+        if (!e.repeat) cad.setConfirmDelete(true)
         return
       }
       if (selectedId) void removeWall(selectedId)
@@ -1740,6 +1735,30 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated }: Props) {
     return rm?.name ? h : undefined
   }
 
+  async function editItemProperties(id: string, patch: Parameters<typeof updateItemFields>[1]) {
+    const item = items.find((candidate) => candidate.id === id)
+    if (!item || user.role !== 'admin' || editBusy) throw new Error('当前不能保存物品，请等待同步后核对。')
+    const placement = editedPlacement(item, patch, viewport.scale, planRef.current, items, typeByKey)
+    if (!placement) return updateItemFields(id, patch)
+    const { x, y, rotation, wallId, wallOffset } = placement
+    await updateItemFields(id, {
+      name: patch.name,
+      roomHash: x !== item.x || y !== item.y ? inferNamedRoom(x, y) ?? '' : patch.roomHash,
+      ...(wallId ? { wallId, wallOffset } : { x, y, rotation }),
+    })
+  }
+
+  function selectFromList(id: string, keyboard?: boolean) {
+    cad.clear()
+    if (window.innerWidth < 1280) setLeftOpen(false)
+    setRightTab('device')
+    setRightOpen(true)
+    setSelectedItemId(id)
+    setSelectedId(null)
+    setSelectedRoomHash(null)
+    if (keyboard) requestAnimationFrame(() => document.getElementById('active-item-title')?.focus())
+  }
+
   function movingPosition(item: Item, type: ItemType, e: Konva.KonvaEventObject<Event>) {
     return placementAt(type, e.target.position(), viewport.scale, Boolean((e.evt as MouseEvent).altKey),
       planRef.current, items, typeByKey, item)
@@ -2055,7 +2074,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated }: Props) {
       <AlertDialog open={cad.confirmDelete} onOpenChange={cad.setConfirmDelete}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>删除选中的 {cad.count} 个对象？</AlertDialogTitle>
+            <AlertDialogTitle>{selectedItem ? '删除「' + selectedItem.name + '」？' : '删除选中的 ' + cad.count + ' 个对象？'}</AlertDialogTitle>
             <AlertDialogDescription>{cad.confirmDelete && selectionDeleteMessage()}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -2127,15 +2146,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated }: Props) {
                 loading={loading}
                 isAdmin={user.role === 'admin'}
                 selectedItemId={selectedItemId}
-                onSelectItem={(id) => {
-                  cad.clear()
-                  if (window.innerWidth < 1280) setLeftOpen(false)
-                  setRightTab('device')
-                  setRightOpen(true)
-                  setSelectedItemId(id)
-                  setSelectedId(null)
-                  setSelectedRoomHash(null)
-                }}
+                onSelectItem={selectFromList}
                 onSwitchToEdit={user.role === 'admin' ? () => setWorkspaceMode('edit') : undefined}
               />
             ) : (
@@ -2155,15 +2166,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated }: Props) {
                 filters={filters}
                 selectedItemId={selectedItemId}
                 onFiltersChange={(patch) => setFilters((current) => ({ ...current, ...patch }))}
-                onSelectItem={(id) => {
-                  cad.clear()
-                  if (window.innerWidth < 1280) setLeftOpen(false)
-                  setRightTab('device')
-                  setRightOpen(true)
-                  setSelectedItemId(id)
-                  setSelectedId(null)
-                  setSelectedRoomHash(null)
-                }}
+                onSelectItem={selectFromList}
               />
             )}
           </aside>
@@ -2629,6 +2632,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated }: Props) {
                   ? liveValuesFor(liveStates, item.id, typ, nowMs)
                   : {}
               const isOn = vals.power === true || vals.on === true
+              const summary = stampedSummary(typ, vals, (key) => liveStates[item.id + ':' + key]?.ts, nowMs)
               const opacity =
                 item.id === selectedItemId || (effectiveMode === 'edit' && item.kind === 'furniture')
                   ? 1
@@ -2649,7 +2653,9 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated }: Props) {
                   theme={canvasTheme}
                   scale={viewport.scale}
                   label={labels.get(item.id)}
-                  summary={summaryOf(item)}
+                  summary={item.kind !== 'device' ? '' : !deviceReady(item, typ) ? '未接入' :
+                    (liveConnected ? '' : '缓存 · ') + summary.label}
+                  updated={item.kind === 'device' ? summary.time : ''}
                   opacity={opacity}
                   onSelect={(shift) => {
                     if (shift && effectiveMode === 'edit') { cad.toggle(item.id, true); return }
@@ -2806,7 +2812,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated }: Props) {
                 </TabsList>
               </div>
               <TabsContent value="modes" className="min-h-0 flex-1 overflow-hidden">
-                <ModesPanel key={modeRevision} scope={scopeOf(user)} userRole={user.role} items={items} itemTypes={types} />
+                <ModesPanel key={modeRevision} scope={scopeOf(user)} user={user} items={items} itemTypes={types} />
               </TabsContent>
               <TabsContent value="device" className="min-h-0 flex-1 overflow-hidden">
                 <ItemInspector
@@ -2817,7 +2823,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated }: Props) {
                   rooms={plan.rooms}
                   mode={effectiveMode}
                   isAdmin={user.role === 'admin'}
-                  onUpdate={updateItemFields}
+                  onUpdate={editItemProperties}
                   onBound={syncBinding}
                   onDelete={removeItem}
                 />
@@ -3668,6 +3674,7 @@ function ItemShape({
   theme,
   scale,
   summary,
+  updated,
   label,
   opacity,
   onSelect,
@@ -3684,6 +3691,7 @@ function ItemShape({
   theme: CanvasTheme
   scale: number
   summary: string
+  updated: string
   label?: DeviceLabel
   opacity: number
   onSelect: (shift?: boolean) => void
@@ -3753,11 +3761,14 @@ function ItemShape({
       {!moving && (selected || hovered || (!draggable && summary && label)) ? (
         <Text
           x={label?.x ?? item.x - labelWidth / 2}
-          y={label ? label.y + 3 / scale : item.y - labelY}
+          y={label ? label.y + 3 / scale : item.y - labelY - (updated ? 14 / scale : 0)}
           width={labelWidth}
           ellipsis
           align="center"
-          text={draggable ? `${item.name} · ${width}×${depth} cm` : summary ? `${item.name} · ${summary}` : item.name}
+          text={draggable ? `${item.name} · ${width}×${depth} cm` :
+            (selected || hovered) && summary ? item.name + '\n' + summary + (updated ? ' · ' + updated : '') :
+            summary ? `${item.name} · ${summary}` : item.name}
+          lineHeight={1.15}
           fontSize={11 / scale}
           fill={theme.label}
           opacity={opacity}

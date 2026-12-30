@@ -74,6 +74,9 @@ func (s *Server) TransformSelection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := repo.transformSelection(r.Context(), b)
+	if writeBindingConflict(w, err) {
+		return
+	}
 	var invalid selectionError
 	var pgErr *pgconn.PgError
 	switch {

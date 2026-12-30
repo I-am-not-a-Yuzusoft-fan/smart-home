@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { ItemType } from '../../api/client.ts'
 import type { LiveState } from '../../store/liveState.ts'
-import { liveValuesFor, mergeControlValues, stateSummary } from './live.ts'
+import { liveValuesFor, mergeControlValues, stampedSummary, stateSummary } from './live.ts'
 
 const sensorType: ItemType = {
   key: 'sensor_th',
@@ -34,6 +34,14 @@ const lightType: ItemType = {
 }
 
 describe('实时状态格式化与过期一致性（F4 三处一致）', () => {
+  it('显示实际摘要对应的时间，亮度变更不刷新开关时间，未知状态不显示伪时间', () => {
+    const time = new Date(2026, 10, 24, 9, 35, 2)
+    const timestamp = (key: string) => key === 'on' ? time.toISOString() : new Date(+time + 30_000).toISOString()
+    const state = { on: false, brightness: 30 }
+    expect(stampedSummary(lightType, state, timestamp, +time)).toEqual({ label: '关', time: '09:35:02' })
+    expect(stampedSummary(lightType, state, timestamp, +time + 86400000).time).toBe('11-24 09:35')
+    expect(stampedSummary(lightType, { brightness: 30 }, timestamp, +time)).toEqual({ label: '状态未知', time: '' })
+  })
   it('门锁与缺失读数用人能看懂的状态，不能把未知当成关', () => {
     const type: ItemType = { ...lightType, capabilities: [{ ...lightType.capabilities[0], key: 'locked', name: '上锁' }] }
     expect(stateSummary(type, { locked: true })).toBe('已上锁')

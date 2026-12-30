@@ -845,7 +845,12 @@ func (p *PGPlan) UpdateUnderlayMeta(ctx context.Context, patch UnderlayMetaPatch
 	var out PlanUnderlay
 	var widthPx, heightPx, rotOut int32
 	var updatedAt pgtype.Timestamptz
-	err := p.pool.QueryRow(ctx, `
+	tx, err := itemstore.BeginLayout(ctx, p.pool)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	err = tx.QueryRow(ctx, `
 		UPDATE plan_underlay
 		SET cm_per_px    = COALESCE($2, cm_per_px),
 		    offset_x_cm  = COALESCE($3, offset_x_cm),
@@ -871,7 +876,7 @@ func (p *PGPlan) UpdateUnderlayMeta(ctx context.Context, patch UnderlayMetaPatch
 	out.HeightPx = int(heightPx)
 	out.RotationDeg = int(rotOut)
 	out.UpdatedAt = updatedAt.Time
-	return &out, nil
+	return &out, tx.Commit(ctx)
 }
 
 // DeleteUnderlay 删掉当前家庭的底图。

@@ -31,6 +31,7 @@ type Command struct {
 	Source            string // 默认 "manual"；策略/场景自动下发传 "automation"
 	CreatedBy         uuid.UUID
 	ExpectedUpdatedAt *time.Time
+	DepartureRoom     string    `json:"-"` // room shown while reviewing an optional departure action
 	SimulatorOnly     bool      // internal only. Never infer this from the HTTP request.
 	RunID             uuid.UUID // internally generated, never bound directly from an HTTP request
 	// Additional server-side permission gate, after receipt commit and before I/O.

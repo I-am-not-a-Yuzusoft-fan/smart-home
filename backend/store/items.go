@@ -146,7 +146,11 @@ func (s *Items) GetItem(ctx context.Context, id uuid.UUID) (Item, error) {
 		attrs                      json.RawMessage
 		wallOffset                 pgtype.Float8
 	)
-	err := s.pool.QueryRow(ctx, `
+	var reader rowReader = s.pool
+	if tx := batchTx(ctx, s.pool); tx != nil {
+		reader = tx
+	}
+	err := reader.QueryRow(ctx, `
 		SELECT i.id, i.type_key, t.kind, i.name, i.room_hash, rn.name AS room_name,
 		       i.x, i.y, i.rotation, i.status, i.attrs, i.wall_id, i.wall_offset
 		FROM item i

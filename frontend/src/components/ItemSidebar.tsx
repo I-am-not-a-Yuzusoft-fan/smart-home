@@ -30,7 +30,7 @@ type Props = {
   onPlace: (type: ItemType) => void
   onDropType: (type: ItemType, pointer: PointerEvent) => void
   onCancelDrag: () => void
-  onSelectItem: (id: string) => void
+  onSelectItem: (id: string, keyboard?: boolean) => void
 }
 
 /**
@@ -217,7 +217,9 @@ export default function ItemSidebar({
               <button
                 key={item.id}
                 type="button"
-                onClick={() => onSelectItem(item.id)}
+                aria-pressed={selected}
+                aria-label={`${item.roomName || '未分配房间'} ${item.name} 选择并编辑`}
+                onClick={(event) => onSelectItem(item.id, event.detail === 0)}
                 className={cn(
                   'flex cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] border px-2.5 py-1.5 text-left transition-colors',
                   selected

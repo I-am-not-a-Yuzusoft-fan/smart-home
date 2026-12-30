@@ -66,3 +66,54 @@ it('删除历史中引用的模板时清除不可恢复的撤销入口', async (
     close()
   }
 })
+
+it('同一户型页串行提交写入，下一步使用上一笔响应的版本号，控制请求不带布局头', async () => {
+  let finish!: (value: Response) => void
+  const firstWrite = new Promise<Response>((resolve) => { finish = resolve })
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(new Response('{}', { headers: { 'X-Plan-Revision': 'r1' } }))
+    .mockReturnValueOnce(firstWrite)
+    .mockResolvedValueOnce(new Response('{}'))
+    .mockResolvedValueOnce(new Response('{}', { headers: { 'X-Plan-Revision': 'r3' } }))
+    .mockResolvedValueOnce(new Response('[]'))
+  vi.stubGlobal('fetch', fetch)
+  const close = startPlanSession(vi.fn(), vi.fn())
+  try {
+    await fetchApi('/api/plan', {})
+    const one = fetchApi('/api/items/abc', { method: 'PATCH' })
+    const two = fetchApi('/api/items/import', { method: 'POST' })
+    await Promise.resolve()
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(fetch.mock.calls[1][1].headers.get('X-Plan-Revision')).toBe('r1')
+    await fetchApi('/api/items/abc/commands', { method: 'POST' })
+    expect(fetch.mock.calls[2][1].headers.get('X-Plan-Revision')).toBeNull()
+    finish(new Response('{}', { headers: { 'X-Plan-Revision': 'r2' } }))
+    await Promise.all([one, two])
+    expect(fetch.mock.calls[3][1].headers.get('X-Plan-Revision')).toBe('r2')
+    await fetchApi('/api/items?kind=device', {})
+    expect(fetch.mock.calls[4][1].headers.get('X-Plan-Revision')).toBe('r3')
+  } finally { close() }
+})
+
+it('冲突后暂停后续写入直到重新读取，换页前排队的请求不得发出', async () => {
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(new Response('{}', { headers: { 'X-Plan-Revision': 'old' } }))
+    .mockResolvedValueOnce(new Response('{}', { status: 409, headers: { 'X-Plan-History': 'stale' } }))
+    .mockResolvedValueOnce(new Response('{}', { headers: { 'X-Plan-Revision': 'fresh' } }))
+    .mockResolvedValueOnce(new Response('{}', { headers: { 'X-Plan-Revision': 'saved' } }))
+  vi.stubGlobal('fetch', fetch)
+  const close = startPlanSession(vi.fn(), vi.fn())
+  try {
+    await fetchApi('/api/plan', {})
+    await fetchApi('/api/plan/underlay', { method: 'PATCH' })
+    await expect(fetchApi('/api/walls', { method: 'POST' })).rejects.toThrow('重新读取')
+    expect(fetch).toHaveBeenCalledTimes(2)
+    await fetchApi('/api/plan', {})
+    await fetchApi('/api/walls', { method: 'POST' })
+    expect(fetch.mock.calls[3][1].headers.get('X-Plan-Revision')).toBe('fresh')
+    const pending = fetchApi('/api/walls', { method: 'POST' })
+    close()
+    await expect(pending).rejects.toThrow('页面')
+    expect(fetch).toHaveBeenCalledTimes(4)
+  } finally { close() }
+})

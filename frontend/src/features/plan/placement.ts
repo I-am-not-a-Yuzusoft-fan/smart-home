@@ -21,6 +21,24 @@ export function coordinatePlacement(
   return placementAt(type, { x: +x, y: +y }, scale, false, plan, items, types)
 }
 
+/** 详情面板修改已有物品时，按拖拽的规则校验新坐标与旋转。仅改名或分配房间不重新吸附。 */
+export function editedPlacement(
+  item: Item, patch: Partial<Pick<Item, 'x' | 'y' | 'rotation'>>, scale: number,
+  plan: Pick<Plan, 'walls' | 'openings'>, items: Item[], types: Map<string, ItemType>,
+) {
+  const x = patch.x ?? item.x
+  const y = patch.y ?? item.y
+  const rotation = patch.rotation ?? item.rotation
+  if (item.wallId || (x === item.x && y === item.y && rotation === item.rotation)) return
+  const type = types.get(item.typeKey)
+  if (!type) throw new Error('物品类型已变化，请重新读取。')
+  if ([x, y].some((v) => !Number.isFinite(v) || v < 0 || v > 5000) ||
+      !Number.isFinite(rotation) || rotation < 0 || rotation > 360) throw new Error('请检查坐标范围和角度。')
+  const placement = placementAt(type, { x, y }, scale, false, plan, items, types, { ...item, rotation })
+  if (placement.blocked) throw new Error(placement.blocked.replace('（Alt 强制放置）', ''))
+  return placement
+}
+
 // 预览与落库使用同一组世界坐标、吸附和碰撞规则。
 export function placementAt(
   type: ItemType, point: Pt, scale: number, force: boolean,

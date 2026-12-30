@@ -157,7 +157,7 @@ class Lab:
                       "-v", "ON_ERROR_STOP=1", "-d", "micro", *options,
                       data=Path(__file__).with_name(file).read_bytes())
 
-    def prepare(self, channel, image=None, parallel=False):
+    def prepare(self, channel, image=None, parallel=1):
         """Initialize with the owner, then serve with a non-owner login."""
         if channel in self.prepared:
             return
@@ -166,16 +166,17 @@ class Lab:
         def migrate(_):
             job = self.start(channel, wait=False, image=image, migration=True)
             require(docker("wait", job, timeout=90) == "0", "Migration job failed")
-        if parallel:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-                list(executor.map(migrate, range(2)))
+        if parallel > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as executor:
+                list(executor.map(migrate, range(parallel)))
         else:
             migrate(0)
         self.admin_script("grant_runtime.sql", runtime_role="local_app")
         require(self.sql("""SELECT NOT has_column_privilege('local_app','deployment_guard','active_channel','update')
               AND NOT has_column_privilege('local_app','deployment_guard','group_id','update')
               AND NOT has_schema_privilege('local_app','public','create')
-              AND NOT has_table_privilege('local_app','schema_migrations','update')""") == "t",
+              AND NOT has_table_privilege('local_app','schema_migrations','update')
+              AND NOT has_table_privilege('local_app','physical_binding_quarantine','select')""") == "t",
                 "Application must not be able to switch channels or issue DDL")
         self.prepared.add(channel)
 
@@ -222,7 +223,7 @@ class Lab:
         return instance
 
     def pair(self, channel, **options):
-        self.prepare(channel, options.get("image"), parallel=True)
+        self.prepare(channel, options.get("image"), parallel=2)
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             pair = list(pool.map(lambda _: self.start(channel, **options), range(2)))
         if channel == "latest":
@@ -268,14 +269,18 @@ def bench(args):
         samples = []
         start = time.monotonic()
         with subprocess.Popen(command, env={**os.environ, "HOUSEHOLD_REGISTRATION_CODE": lab.code},
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as runner:
-            while runner.poll() is None:
-                samples.append({"second": round(time.monotonic() - start, 1), **lab.sample(pair)})
-                try:
-                    runner.wait(timeout=6 if args.duration else .1)
-                except subprocess.TimeoutExpired:
-                    pass
-            stdout, _ = runner.communicate()
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as runner, \
+                concurrent.futures.ThreadPoolExecutor(max_workers=1) as pump:
+            # Read during execution, including on Windows with small pipe buffers.
+            result_stream = pump.submit(runner.communicate)
+            try:
+                while not result_stream.done():
+                    samples.append({"second": round(time.monotonic() - start, 1), **lab.sample(pair)})
+                    concurrent.futures.wait([result_stream], timeout=6 if args.duration else .1)
+                stdout, _ = result_stream.result()
+            finally:
+                if runner.poll() is None:
+                    runner.kill()
         result = json.loads(stdout)
         require(bool(samples), "No telemetry")
         result["container"] = {"image": image_id, "dbImage": PG_IMAGE, "cpuPerApp": 1, "mibPerApp": 512,
