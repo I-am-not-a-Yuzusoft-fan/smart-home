@@ -914,6 +914,45 @@ func (e SaveButlerModelJSONBodyModel) Valid() bool {
 	}
 }
 
+// Defines values for ParseButlerJSONBodyPlacementContextPhase.
+const (
+	Applied   ParseButlerJSONBodyPlacementContextPhase = "applied"
+	Blocked   ParseButlerJSONBodyPlacementContextPhase = "blocked"
+	Requested ParseButlerJSONBodyPlacementContextPhase = "requested"
+)
+
+// Valid indicates whether the value is a known member of the ParseButlerJSONBodyPlacementContextPhase enum.
+func (e ParseButlerJSONBodyPlacementContextPhase) Valid() bool {
+	switch e {
+	case Applied:
+		return true
+	case Blocked:
+		return true
+	case Requested:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ParseButlerJSONBodyPlacementContextSurface.
+const (
+	ParseButlerJSONBodyPlacementContextSurfaceFloor    ParseButlerJSONBodyPlacementContextSurface = "floor"
+	ParseButlerJSONBodyPlacementContextSurfaceTabletop ParseButlerJSONBodyPlacementContextSurface = "tabletop"
+)
+
+// Valid indicates whether the value is a known member of the ParseButlerJSONBodyPlacementContextSurface enum.
+func (e ParseButlerJSONBodyPlacementContextSurface) Valid() bool {
+	switch e {
+	case ParseButlerJSONBodyPlacementContextSurfaceFloor:
+		return true
+	case ParseButlerJSONBodyPlacementContextSurfaceTabletop:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for Healthz200JSONResponseBodyStatus.
 const (
 	Healthz200JSONResponseBodyStatusOk Healthz200JSONResponseBodyStatus = "ok"
@@ -1251,8 +1290,11 @@ type ItemInput struct {
 	Placement *struct {
 		AgainstWall *bool               `json:"againstWall,omitempty"`
 		NearId      *openapi_types.UUID `json:"nearId,omitempty"`
-		OntoId      *openapi_types.UUID `json:"ontoId,omitempty"`
-		Relation    *string             `json:"relation,omitempty"`
+
+		// OnFloor 要求落在地面，不能叠放到桌面
+		OnFloor  *bool               `json:"onFloor,omitempty"`
+		OntoId   *openapi_types.UUID `json:"ontoId,omitempty"`
+		Relation *string             `json:"relation,omitempty"`
 	} `json:"placement,omitempty"`
 
 	// RoomHash 仅允许当前已命名的房间
@@ -1852,12 +1894,28 @@ type ParseButlerJSONBody struct {
 		Assistant string `json:"assistant"`
 		User      string `json:"user"`
 	} `json:"history,omitempty"`
+
+	// PlacementContext 仅用于理解当前对话中家具摆放的上下文，不能授权写入，序号均按本轮画布计算
+	PlacementContext *struct {
+		AgainstWall *bool                                       `json:"againstWall,omitempty"`
+		Anchor      *int                                        `json:"anchor,omitempty"`
+		Phase       ParseButlerJSONBodyPlacementContextPhase    `json:"phase"`
+		Relation    *string                                     `json:"relation,omitempty"`
+		RoomIndex   *int                                        `json:"roomIndex,omitempty"`
+		Surface     *ParseButlerJSONBodyPlacementContextSurface `json:"surface,omitempty"`
+	} `json:"placementContext,omitempty"`
 	ShareDevices *bool `json:"shareDevices,omitempty"`
 
 	// ToolFeedback 已确认未执行的工具结果，本轮只能生成文字解释
 	ToolFeedback *string `json:"toolFeedback,omitempty"`
 	Utterance    string  `json:"utterance"`
 }
+
+// ParseButlerJSONBodyPlacementContextPhase defines parameters for ParseButler.
+type ParseButlerJSONBodyPlacementContextPhase string
+
+// ParseButlerJSONBodyPlacementContextSurface defines parameters for ParseButler.
+type ParseButlerJSONBodyPlacementContextSurface string
 
 // ProbeButlerParams defines parameters for ProbeButler.
 type ProbeButlerParams struct {

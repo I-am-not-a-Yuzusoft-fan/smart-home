@@ -21,6 +21,9 @@ func (j *inferenceJob) instructions() string {
 	turn := j.turn()
 	var b strings.Builder
 	b.WriteString(plannerInstructions)
+	if j.in.EditingRoutineID != nil && turn.Allows("routine") {
+		b.WriteString("\neditingRoutine 是用户刚指定的已发布计划，设备序号来自本轮 inventory。只改变用户要求修改的字段，保留未提及的日期、重复方式、动作、设备和相对间隔。返回完整待确认草案。指代不清时用 reply 只追问缺少的内容，禁止把修订改成即时控制。")
+	}
 	for _, tool := range turn.Tools() {
 		var text string
 		switch tool {
@@ -93,12 +96,13 @@ type modelObservation struct {
 	Readings []agentReading `json:"readings"`
 }
 type inferenceResult struct {
-	Evidence *modelObservation `json:"evidence,omitempty"`
-	Routine  *routineInput     `json:"routine,omitempty"`
-	Move     *moveRequest      `json:"move,omitempty"`
-	Tool     string            `json:"tool"`
-	Text     string            `json:"text,omitempty"`
-	ItemID   string            `json:"itemId,omitempty"`
+	PlannedAt string            `json:"plannedAt,omitempty"`
+	Evidence  *modelObservation `json:"evidence,omitempty"`
+	Routine   *routineInput     `json:"routine,omitempty"`
+	Move      *moveRequest      `json:"move,omitempty"`
+	Tool      string            `json:"tool"`
+	Text      string            `json:"text,omitempty"`
+	ItemID    string            `json:"itemId,omitempty"`
 	deviceSetting
 	Minute *int       `json:"minute,omitempty"`
 	Date   string     `json:"date,omitempty"`
@@ -113,6 +117,12 @@ func (j *inferenceJob) turn() homeharness.Turn {
 func (j *inferenceJob) tools() []string {
 	tools := []string{"reply"}
 	d := j.data
+	if j.in.EditingRoutineID != nil {
+		if j.canEditRoutine() {
+			return append(tools, "routine")
+		}
+		return tools
+	}
 	if j.in.Draft != nil {
 		tools = append(tools, "layout")
 		if len(j.in.Draft.Walls) > 0 || len(j.in.Draft.Items) > 0 || j.in.Draft.Append || j.in.Image != "" {
@@ -151,6 +161,13 @@ func (j *inferenceJob) payload(observation any) ([]byte, error) {
 	in, d := j.in, j.data
 	turn := j.turn()
 	input := map[string]any{"tools": turn.Tools(), "mode": in.Mode, "prompt": in.Prompt, "now": d.Now.Format(time.RFC3339)}
+	if in.EditingRoutineID != nil {
+		r, err := j.editingRoutine()
+		if err != nil {
+			return nil, err
+		}
+		input["editingRoutine"] = r
+	}
 	if in.Canvas != nil {
 		canvas := *in.Canvas
 		// Only layout generation needs the global furniture catalog. Dot
@@ -204,6 +221,9 @@ func (j *inferenceJob) payload(observation any) ([]byte, error) {
 }
 
 func (j *inferenceJob) interpret(raw json.RawMessage) (inferenceResult, any, error) {
+	if homeharness.Withdrawn(j.in.Prompt) {
+		return inferenceResult{Tool: "reply", Text: homeharness.WithdrawReply}, nil, nil
+	}
 	var p modelProposal
 	reject := func() (inferenceResult, any, error) {
 		return inferenceResult{}, nil, agentInvalid("模型提议的参数无效，请换一种说法。")
@@ -221,7 +241,11 @@ func (j *inferenceJob) interpret(raw json.RawMessage) (inferenceResult, any, err
 		}
 		p = modelProposal{Tool: "reply", Text: text.Text}
 	}
-	if !j.turn().Allows(p.Tool) {
+	turn := j.turn()
+	if turn.Waiting() && p.Tool != "reply" {
+		return inferenceResult{Tool: "reply", Text: homeharness.WaitReply}, nil, nil
+	}
+	if !turn.Allows(p.Tool) {
 		return inferenceResult{}, nil, agentDenied()
 	}
 	out := inferenceResult{Tool: p.Tool, Text: strings.TrimSpace(p.Text)}
@@ -248,8 +272,15 @@ func (j *inferenceJob) interpret(raw json.RawMessage) (inferenceResult, any, err
 			return reject()
 		}
 	case "routine":
+		// Only the preview and publication endpoints can attest to the
+		// outcome. Free text supplied with a draft must not claim success.
+		out.Text = ""
 		if reminderRequest(j.in.Prompt) || unsupportedRepeat(j.in.Prompt) {
 			return inferenceResult{Tool: "reply", Text: "没有发布设备任务。提醒请明确说明提醒内容，定时控制支持每天、工作日、周末或明确日期的一次执行。"}, nil, nil
+		}
+		editing := j.in.EditingRoutineID != nil || strings.HasPrefix(j.in.Prompt, "修改定时流程")
+		if immediateRoutineConflict(j.in.Prompt, editing) {
+			return inferenceResult{Tool: "reply", Text: "没有设置定时任务，也没有操作设备。需要现在控制设备，还是安排在某个时间执行？"}, nil, nil
 		}
 		if p.Index != 0 || len(p.Routine.Actions) == 0 || len(p.Routine.Actions) > 12 {
 			return reject()
@@ -263,9 +294,15 @@ func (j *inferenceJob) interpret(raw json.RawMessage) (inferenceResult, any, err
 			if !item.Schedulable {
 				return reject()
 			}
+			if len(p.Routine.Actions) == 1 && !editing && dotTargetConflict(j.in.Prompt, j.data.Items, item) {
+				return inferenceResult{Tool: "reply", Text: "这次拟定的设备与指定的房间或物品不符，尚未发布。请补充要定时控制的设备。"}, nil, nil
+			}
 			draft.Actions = append(draft.Actions, routineAction{Item: item.ID, Minute: a.Minute, On: a.On})
 		}
 		out.Routine = &draft
+		// Use the same clock as payload(), even when a user left the panel
+		// open overnight. Never accept a provider-supplied reference time.
+		out.PlannedAt = j.data.Now.Format(time.RFC3339)
 	case "remember":
 	case "read", "inspect", "note", "switch", "move":
 		if p.Index < 1 || p.Index > len(j.data.Items) {
@@ -291,11 +328,18 @@ func (j *inferenceJob) interpret(raw json.RawMessage) (inferenceResult, any, err
 			return reject()
 		}
 		if p.Tool == "switch" {
-			if nonImmediateControl(j.in.Prompt) {
-				return inferenceResult{Tool: "reply", Text: "模型提议立即操作，与时间或请求不符。设备保持原状。请明确说明是定时执行、提醒还是现在控制。"}, nil, nil
+			if nonImmediateControl(j.in.Prompt, item.Name) {
+				return inferenceResult{Tool: "reply", Text: controlRequestFeedback}, nil, nil
 			}
-			if _, _, err := p.resolve(item); err != nil {
+			spec, value, err := p.resolve(item)
+			if err != nil {
 				return inferenceResult{}, nil, err
+			}
+			if dotTargetConflict(j.in.Prompt, j.data.Items, item) {
+				return inferenceResult{Tool: "reply", Text: controlTargetFeedback}, nil, nil
+			}
+			if controlSettingConflict(j.in.Prompt, item.TypeKey, spec.Key, value, spec.Min, spec.Max) {
+				return inferenceResult{Tool: "reply", Text: controlSettingFeedback}, nil, nil
 			}
 			out.deviceSetting = p.deviceSetting
 		}

@@ -90,8 +90,24 @@ def household_chat(page):
     commands = []
     sent = []
     feedback = []
+    provider_requests = []
+
+    def withdrawn(text, dot=False, revising=False):
+        count = len(provider_requests)
+        box = chat.get_by_label(
+            "补充修改要求" if revising else "Dot 指令" if dot else "输入管家指令"
+        )
+        box.fill(text)
+        click("修改方案" if revising else "发送指令")
+        expect(chat.get_by_text(text, exact=True).last).to_be_visible()
+        expect(chat.get_by_text(re.compile("这条指令未执行")).last).to_be_visible()
+        expect(chat.get_by_label("操作确认")).to_have_count(0)
+        assert len(provider_requests) == count
+        assert not commands and positions() == before
 
     def observe_feedback(r):
+        if r.url.endswith(("/api/butler/parse", "/api/agent/infer")):
+            provider_requests.append(r.url)
         if r.url.endswith("/api/butler/parse") and r.post_data_json.get("toolFeedback"):
             feedback.append(r.post_data_json)
 
@@ -174,6 +190,17 @@ def household_chat(page):
     undo()
     assert positions() == before
     picker.select_option(label="客厅主灯 · 客厅")
+    ask("把台灯挪到茶几上")
+    expect(chat.get_by_text(re.compile("你想把哪盏灯")).last).to_be_visible()
+    assert positions() == before
+    reopen()
+    clarification = edit("就书房那个")
+    goal = clarification["placementContext"]
+    assert goal["surface"] == "tabletop" and goal["phase"] == "requested"
+    assert positions() == {**before, "书房台灯": before["茶几"]}
+    undo()
+    assert positions() == before
+    picker.select_option(label="客厅主灯 · 客厅")
     edit("米家那盏挪到茶几上")
     assert positions() == moved
     edit("茶几往右移20厘米")
@@ -193,7 +220,140 @@ def household_chat(page):
 
     expect(chat.get_by_text("我会保持原位，等你给出新位置。")).to_be_visible()
     assert feedback[-1]["utterance"] == "先别动"
+
+    # A placement follows the object, not the table or the default selection.
+    # Check actual geometry and unchanged neighbours, not model wording.
+    request = "把书桌上的台灯放到左侧的地板上"
+    refine = "书房里书桌左侧的地板"
+    correction = "你没有记忆吗，说了是书房台灯"
+
+    def grounded(data, phase):
+        scene = data["canvas"]
+        assert scene["items"][data["focusItem"] - 1]["name"] == "书房台灯"
+        goal = data["placementContext"]
+        assert goal["phase"] == phase and goal["surface"] == "floor"
+        assert goal["relation"] == "left"
+        assert scene["items"][goal["anchor"] - 1]["name"] == "书桌"
+        assert not any(t["key"].startswith("mijia_") for t in scene["catalog"])
+        assert any(x["name"] == "米家智能台灯" for x in scene["items"])
+
+    picker.select_option(label="客厅主灯 · 客厅")
+    n = len(feedback)
+    d = edit(request)
+    grounded(d, "requested")
+    x, y = positions()["书房台灯"]
+    assert 577 <= x <= 608 and 166 <= y <= 229
+    after_floor = {**before, "书房台灯": (x, y)}
+    assert positions() == after_floor
+    reopen()
+    d = ask(refine)
+    grounded(d, "requested")
+    assert positions() == after_floor
+    d = ask(correction)
+    grounded(d, "applied")
+    assert positions() == after_floor
+    assert not commands and len(feedback) == n
+    expect(chat.get_by_label("选中物品详情")).to_contain_text("在地面上")
+    expect(chat.get_by_text(re.compile("已在「书桌」左侧的地面"))).to_be_visible()
+    page.screenshot(path=".cache/check-floor-memory.png")
+    # A subsequent desk move cannot carry the lamp after a floor landing.
+    edit("书桌向右移10厘米")
+    assert positions() == {
+        **after_floor,
+        "书桌": (before["书桌"][0] + 10, before["书桌"][1]),
+    }
+    undo()
+    undo()
+    assert positions() == before
+
+    # Reproduce an obstacle and prove that the failed task survives a refresh,
+    # scene reindexing and unrelated turns beyond the four-message context.
+    page.route(
+        "**/api/agent/plan/preview",
+        lambda route: route.fulfill(
+            status=422,
+            json={
+                "error": {
+                    "code": "VALIDATION_FAILED",
+                    "message": "桌子左边的地面被占用。",
+                }
+            },
+        ),
+        times=1,
+    )
+    with page.expect_response("**/api/agent/plan/preview") as rejected:
+        d = ask(request)
+    assert rejected.value.status == 422
+    grounded(d, "requested")
+    expect(chat.get_by_text(re.compile("桌子左边的地面被占用"))).to_be_visible()
+    assert len(feedback) == n + 1
+    grounded(feedback[-1], "blocked")
+    assert positions() == before
+    page.reload()
+    open_chat(page, "智能助手")
+    expect(toggle).to_be_checked()
+    for i in range(5):
+        ask("继续讨论原来的摆放要求，先聊聊布局原则" + str(i))
+    d = ask(correction)
+    grounded(d, "blocked")
+    assert positions() == before
+    d = edit(refine)
+    grounded(d, "requested")
+    assert positions() == after_floor
+    assert len(feedback) == n + 1 and not commands
+    click("关闭管家对话框")
+    expect(chat).to_have_count(0)
+    with page.expect_response("**/api/plan/history") as restored:
+        page.keyboard.press("Control+z")
+    assert restored.value.status == 204
+    assert positions() == before
+    open_chat(page, "智能助手")
+    expect(toggle).to_be_checked()
+    d = ask("换到右侧")
+    assert not d.get("placementContext")
+    expect(chat.get_by_text(re.compile("参照位置已变化"))).to_be_visible()
+    assert positions() == before and not commands
+    print(
+        "Furniture support, floor detachment, user corrections, blocked goal, reload and delayed continuation passed"
+    )
+
+    # The user stops mid-sentence. The model names the subject in a
+    # visible question; the pending goal cannot write until a new request.
+    picker.select_option(label="客厅主灯 · 客厅")
+    ask("嗯，帮我把书房里那个净化空气的小家伙挪到，呃……")
+    locate = chat.get_by_role("button", name="定位对话中的空气净化器")
+    expect(locate).to_be_visible()
+    expect(chat.get_by_label("选中物品详情")).to_contain_text("客厅主灯")
+    assert positions() == before and not commands
+    reopen()
+    expect(locate).to_be_visible()
+    expect(chat.get_by_text("要把空气净化器挪到哪里？", exact=True)).to_be_in_viewport(
+        ratio=0.95
+    )
+    page.screenshot(path=".cache/check-discussion.png")
+    d = edit("嗯，就书桌右边吧")
+    assert d["canvas"]["items"][d["focusItem"] - 1]["name"] == "空气净化器"
+    x, y = positions()["空气净化器"]
+    assert 775 <= x <= 810 and 160 <= y <= 225
+    assert positions() == {**before, "空气净化器": (x, y)} and not commands
+    undo()
+    assert positions() == before
+    picker.select_option(label="客厅主灯 · 客厅")
+    ask("麻烦把那个除灰的小家伙挪到……")
+    expect(locate).to_be_visible()
+    assert positions() == before
+    reopen()
+    d = edit("嗯，就阳台吧")
+    assert d["canvas"]["items"][d["focusItem"] - 1]["name"] == "空气净化器"
+    x, y = positions()["空气净化器"]
+    assert 560 <= x <= 920 and 320 <= y <= 430
+    assert positions() == {**before, "空气净化器": (x, y)} and not commands
+    undo()
+    assert positions() == before
+    print("Unfinished speech, visible referent, reopen and room-only replies passed")
+
     edit("把书房台灯移到书桌左侧")
+    expect(chat.get_by_label("选中物品详情")).to_contain_text("在「书桌」桌面上")
     study = positions()
     assert study["书房台灯"][0] < study["书桌"][0]
     reopen()
@@ -277,6 +437,11 @@ def household_chat(page):
     undo()
     ask("删除客厅主灯")
     expect(chat.get_by_label("操作确认")).to_be_visible()
+    withdrawn("还是算了吧", revising=True)
+    withdrawn("打开米家智能台灯，哎，算了")
+    expect(chat.get_by_label("等待设备绑定")).to_have_count(0)
+    ask("删除客厅主灯")
+    expect(chat.get_by_label("操作确认")).to_be_visible()
     reopen()
     expect(chat.get_by_label("操作确认")).to_have_count(0)
     assert positions() == before
@@ -285,8 +450,13 @@ def household_chat(page):
     d = ask("接上前面的话", dot=True)
     assert "超时练习" in str(d.get("history")) and "仅本地" not in str(d)
     expect(chat.get_by_text(re.compile("Dot记得"))).to_be_visible()
+    withdrawn("每天七点帮我开灯，然后……当我没说", dot=True)
     toggle.click()
     expect(chat.get_by_text(re.compile("Dot记得"))).to_have_count(0)
+    withdrawn("帮我打开客厅的灯，算了吧", dot=True)
+    print(
+        "Withdrawal at submit and revision did not contact a provider, bind or operate"
+    )
     toggle.click()
     click("开启全程 AI")
     expect(chat.get_by_text(re.compile("Dot记得"))).to_be_visible()
@@ -323,6 +493,78 @@ def household_chat(page):
     page.set_viewport_size({"width": 1366, "height": 860})
     expect(field).to_be_visible()
     assert positions() == before
+
+    # A legacy household export may mix simulation and real device rows.
+    # Scan hints cannot grant an identity or prevent ordinary furniture import.
+    def import_json(rows):
+        with page.expect_file_chooser() as chooser:
+            click("一键导入户型与家具")
+        chooser.value.set_files(
+            {
+                "name": "items.json",
+                "mimeType": "application/json",
+                "buffer": json.dumps(
+                    {"version": 1, "items": rows}, ensure_ascii=False
+                ).encode("utf-8"),
+            }
+        )
+
+    light = {"name": "新阅读灯", "typeKey": "desk_lamp", "x": 240, "y": 630}
+    scan = {
+        "name": "旧温湿度计",
+        "typeKey": "mijia_sensor_th",
+        "x": 130,
+        "y": 630,
+        "attrs": {"binding": {"token": "fixture-do-not-keep"}},
+    }
+    old = {"name": "旧米家灯", "typeKey": "mijia_desk_lamp", "x": 380, "y": 650}
+    count = len(provider_requests)
+    with page.expect_response(
+        lambda r: r.url.endswith("/api/agent/plan") and r.request.method == "POST"
+    ) as attached:
+        import_json([light, old, scan])
+    assert attached.value.ok, attached.value.status
+    assert "fixture-do-not-keep" not in attached.value.request.post_data
+    expect(card).to_be_visible()
+    assert positions() == {**before, "新阅读灯": (240, 630)}
+    dropdown = card.get_by_label("选择待绑定的导入设备")
+    expect(chat.get_by_text(re.compile("已追加 1 件物品"))).to_be_visible()
+    expect(dropdown).to_be_visible()
+    dropdown.select_option("1")
+    page.set_viewport_size({"width": 320, "height": 568})
+    assert card.evaluate("el=>el.scrollWidth<=el.clientWidth+1")
+    expect(chat.get_by_text(re.compile("已追加 1 件物品"))).to_be_in_viewport(ratio=0.8)
+    page.screenshot(path=".cache/check-import-card.png")
+    click("打开设备绑定")
+    qr = page.get_by_role("button", name="获取二维码", exact=True)
+    expect(qr).to_be_visible()
+    qr.click()
+    devices = page.get_by_label("米家扫码设备")
+    expect(devices).to_be_visible()
+    devices.get_by_text("测试温湿度计", exact=True).click()
+    dialog = page.get_by_role("dialog").last
+    expect(dialog.get_by_text(re.compile(r"预定位置.*次卧.*130.*630"))).to_be_visible()
+    with page.expect_response(
+        lambda r: "/api/mijia/qr-sessions/" in r.url and r.request.method == "DELETE"
+    ) as canceled:
+        dialog.get_by_role("button", name="取消", exact=True).click()
+    assert canceled.value.status == 204
+    page.set_viewport_size({"width": 1366, "height": 860})
+    expect(card).to_have_count(0)
+    assert positions() == {**before, "新阅读灯": (240, 630)} and not commands
+    undo()
+    assert positions() == before
+    import_json([old])
+    expect(card).to_be_visible()
+    expect(card.get_by_text("旧米家灯", exact=True)).to_be_visible()
+    click("跳过待绑定设备")
+    expect(field).to_be_visible()
+    assert len(provider_requests) == count and positions() == before and not commands
+    assert "fixture-do-not-keep" not in storage()
+    print(
+        "Legacy JSON, ordinary import, scan selection, suggested position, skip and undo passed"
+    )
+
     field.fill("接入米家温湿度传感器")
     click("发送指令")
     expect(card).to_be_visible()
@@ -367,7 +609,12 @@ def household_chat(page):
     if not tile.is_visible():
         page.get_by_role("button", name="切换左侧栏", exact=True).click()
     expect(tile).to_be_visible()
+    expect(tile).to_have_count(1)
+    expect(page.locator('[data-material="mijia_desk_lamp"]')).to_have_count(0)
+    expect(page.locator('[data-material^="mijia_sensor"]')).to_have_count(0)
+    expect(page.locator('[data-material="desk_lamp"]')).to_have_count(1)
     tile.scroll_into_view_if_needed()
+    page.screenshot(path=".cache/check-materials.png")
     start = tile.bounding_box()
     stage = page.locator(
         '[data-agent-canvas="editor"] .konvajs-content'
@@ -385,7 +632,7 @@ def household_chat(page):
     expect(devices).to_be_visible()
     devices.get_by_text("测试温湿度计", exact=True).click()
     expect(
-        page.get_by_text(re.compile("这台设备已关联「次卧温湿度计」"))
+        page.get_by_text(re.compile("这台设备已关联「书房 · 次卧温湿度计」"))
     ).to_be_visible()
     expect(
         page.get_by_role("button", name="确认关联并放置", exact=True)
@@ -422,14 +669,14 @@ def household_chat(page):
         field.fill(prompt)
         click("发送指令")
         expect(card).to_be_visible()
-        expect(card).to_contain_text("米家智能台灯")
+        expect(card).to_contain_text("客厅 · 米家智能台灯")
         click("打开设备绑定")
         qr.click()
         expect(devices).to_be_visible()
         devices.get_by_text("模拟小台灯", exact=True).click()
         target = "更新同一设备的授权" if index else "绑定到"
         expect(
-            page.get_by_text(target + "「米家智能台灯」", exact=True)
+            page.get_by_text(target + "「客厅 · 米家智能台灯」", exact=True)
         ).to_be_visible()
         with page.expect_response("**/api/items/*/mijia/bind") as res:
             page.get_by_role("button", name="确认绑定并测试", exact=True).click()
@@ -440,6 +687,99 @@ def household_chat(page):
         assert not commands and after == positions()
     print(
         "Unpaired lamp, confirmed pairing, reauthorization and no automatic actuation passed"
+    )
+
+    # The existing lamp keeps its grant. A fresh drag of the generic material
+    # must resolve to a second, independently identified lamp at the drop point.
+    click("关闭管家对话框")
+    expect(chat).to_have_count(0)
+    if not tile.is_visible():
+        page.get_by_role("button", name="切换左侧栏", exact=True).click()
+    expect(tile).to_be_visible()
+    page.get_by_role("button", name="适配全览", exact=True).click()
+    tile.scroll_into_view_if_needed()
+    previous = page.request.get("/api/items").json()
+    old_lamp = next(i for i in previous if i["name"] == "米家智能台灯")
+    old_device = old_lamp["attrs"]["binding"]["deviceId"]
+    chat_count = len(sent)
+    writes = []
+
+    def observe_placement(request):
+        if request.method == "POST":
+            for suffix in ("/api/items", "/api/mijia/placements", "/mijia/bind"):
+                if request.url.endswith(suffix):
+                    writes.append(suffix)
+
+    page.on("request", observe_placement)
+    start = tile.bounding_box()
+    stage = page.locator(
+        '[data-agent-canvas="editor"] .konvajs-content'
+    ).first.bounding_box()
+    page.mouse.move(start["x"] + start["width"] / 2, start["y"] + start["height"] / 2)
+    page.mouse.down()
+    page.mouse.move(
+        stage["x"] + stage["width"] * 0.33,
+        stage["y"] + stage["height"] * 0.68,
+        steps=12,
+    )
+    page.mouse.up()
+    expect(qr).to_be_visible()
+    qr.click()
+    devices.get_by_text("拖入测试台灯", exact=True).click()
+    expect(dialog.get_by_text(re.compile("预定位置.*次卧"))).to_be_visible()
+    dialog.get_by_role("button", name="调整名称或位置", exact=True).click()
+    draft = page.get_by_role("dialog", name="放置米家智能台灯", exact=True)
+    expect(draft).to_be_visible()
+    point = tuple(
+        float(draft.get_by_label(k).input_value()) for k in ("横向 X", "纵向 Y")
+    )
+    assert 0 < point[0] < 460 and 460 < point[1] < 820
+    lamp_name = "次卧阅读灯"
+    draft.get_by_label("名称", exact=True).fill(lamp_name)
+    draft.get_by_role("button", name="使用这个位置", exact=True).click()
+    expect(dialog.get_by_text(lamp_name, exact=True)).to_be_visible()
+    assert not writes and positions() == after
+    with page.expect_response("**/api/mijia/placements") as placed:
+        dialog.get_by_role("button", name="确认绑定并测试", exact=True).click()
+    assert placed.value.status == 201
+    payload = placed.value.request.post_data_json
+    assert set(payload) <= {"sessionId", "deviceId", "name", "x", "y", "rotation"}
+    assert (payload["x"], payload["y"]) == point
+    result = placed.value.json()
+    lamp = result["item"]
+    assert lamp["typeKey"] == "mijia_desk_lamp" and lamp["name"] == lamp_name
+    assert lamp["id"] != old_lamp["id"] and (lamp["x"], lamp["y"]) == point
+    assert result["binding"]["deviceId"] == payload["deviceId"] != old_device
+    expect(dialog).not_to_be_visible()
+    details = page.get_by_role("tabpanel", name="设备详情", exact=True)
+    expect(details.locator("#active-item-title")).to_have_text(lamp_name)
+    expect(details.get_by_text("米家智能台灯", exact=True)).to_be_visible()
+    expect(details.get_by_text("已绑定", exact=True)).to_be_visible()
+    expect(details.get_by_role("button", name="编辑绑定", exact=True)).to_be_visible()
+    selected = page.get_by_role(
+        "button", name=f"次卧 {lamp_name} 选择并编辑", exact=True
+    )
+    expect(selected).to_have_attribute("aria-pressed", "true")
+    expect(tile).to_be_visible()
+    expect(page.locator('[data-material^="mijia"]')).to_have_count(1)
+    expect(page.locator('[data-material="desk_lamp"]')).to_have_count(1)
+    saved = {i["id"]: i for i in page.request.get("/api/items").json()}
+    assert set(saved) == {i["id"] for i in previous} | {lamp["id"]}
+    assert saved[old_lamp["id"]]["attrs"]["binding"]["deviceId"] == old_device
+    assert saved[lamp["id"]]["attrs"]["binding"]["deviceId"] == payload["deviceId"]
+    assert positions() == {**after, lamp_name: point}
+    assert (
+        writes == ["/api/mijia/placements"] and not commands and len(sent) == chat_count
+    )
+    assert (
+        payload["deviceId"] not in storage() and payload["sessionId"] not in storage()
+    )
+    page.screenshot(
+        path=".cache/check-material-lamp.png",
+        mask=[details.get_by_text(re.compile("设备尾号"))],
+    )
+    print(
+        "Manual drag, one confirmed scan, separate bound lamp and unchanged material palette passed"
     )
 
 

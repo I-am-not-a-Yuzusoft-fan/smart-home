@@ -13,27 +13,30 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/api/gen"
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/homeharness"
 )
 
 // Consent covers this request only, including at most one tool observation
 // or layout repair. The model never receives a session, DB ID or write token.
 type inferenceInput struct {
-	Canvas       *gen.EditorCanvas `json:"canvas,omitempty"`
-	Mode         string            `json:"mode"`
-	Personal     *bool             `json:"personal,omitempty"`
-	Provider     string            `json:"provider"`
-	Model        string            `json:"model"`
-	Prompt       string            `json:"prompt"`
-	Consent      bool              `json:"consent"`
-	Inventory    bool              `json:"inventory"`
-	Memory       bool              `json:"memory"`
-	History      []string          `json:"history"`
-	Draft        *agentPlan        `json:"draft"`
-	Image        string            `json:"image"`
-	ImageConsent bool              `json:"imageConsent"`
+	EditingRoutineID *uuid.UUID        `json:"editingRoutineId,omitempty"`
+	Canvas           *gen.EditorCanvas `json:"canvas,omitempty"`
+	Mode             string            `json:"mode"`
+	Personal         *bool             `json:"personal,omitempty"`
+	Provider         string            `json:"provider"`
+	Model            string            `json:"model"`
+	Prompt           string            `json:"prompt"`
+	Consent          bool              `json:"consent"`
+	Inventory        bool              `json:"inventory"`
+	Memory           bool              `json:"memory"`
+	History          []string          `json:"history"`
+	Draft            *agentPlan        `json:"draft"`
+	Image            string            `json:"image"`
+	ImageConsent     bool              `json:"imageConsent"`
 }
 
 // Sharing the editor grants a layout-only item index for moves, never a state lookup.
@@ -82,6 +85,9 @@ func (s *Server) infer(w http.ResponseWriter, r *http.Request) {
 			(in.Draft != nil || in.Image != "") && (in.Mode != "agent" || !t.Trace || a.account.Role != "admin") ||
 			in.Image != "" && in.Draft == nil {
 			return nil, agentDenied()
+		}
+		if homeharness.Withdrawn(in.Prompt) {
+			return inferenceResult{Tool: "reply", Text: homeharness.WithdrawReply}, nil
 		}
 		j := &inferenceJob{in: in, account: a.account, data: agentDashboard{Tools: t, Now: a.now}}
 		if p := in.Draft; p != nil {
@@ -203,6 +209,10 @@ func (s *Server) runInference(w http.ResponseWriter, r *http.Request, accounts *
 			return
 		}
 		task, err := j.payload(feedback)
+		if problem, ok := err.(*agentError); ok {
+			writeError(w, problem.status, problem.code, problem.message)
+			return
+		}
 		if err != nil || len(task) > 64<<10 {
 			writeError(w, 400, gen.VALIDATIONFAILED, "外发上下文过大，请精简后重试。")
 			return

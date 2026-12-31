@@ -47,10 +47,19 @@ export function repair(input: DraftWall[], tolerance = 6) {
 }
 
 export type Visual = ReturnType<typeof recognize>
+type TraceProposal = {
+  walls: DraftWall[]
+  bounds: ReturnType<typeof edges>
+  ratio: number
+  cutoff: number
+  repairs: number
+  hints: number
+  score: number
+}
 export function recognize(raster: Raster, widthCm: number) {
   if (!Number.isFinite(widthCm) || widthCm < 50 || widthCm > 5000)
     throw Error('请输入 50 至 5000 厘米的实际外墙总宽。')
-  const proposals = []
+  const proposals: TraceProposal[] = []
   for (const cutoff of [100, 70, 130, 160]) {
     try {
       let ratio = widthCm / raster.width
@@ -84,10 +93,18 @@ export function recognize(raster: Raster, widthCm: number) {
       /* other contrast bands may still yield a complete plan */
     }
   }
-  const best = proposals.sort((a, b) => b.score - a.score)[0]
+  // A single high-contrast pass can split a window around a printed
+  // dimension. Rank agreement on wall geometry AND opening positions
+  // before using completeness to break ties. A pass supports itself.
+  const ranked = proposals.map(candidate => ({
+    ...candidate,
+    support: proposals.filter(p =>
+      compareGeometry(p.walls, candidate.walls) && sameOpenings(p.walls, candidate.walls)
+    ).length,
+  }))
+  const best = ranked.sort((a, b) => b.support - a.support || b.score - a.score)[0]
   if (!best) throw Error('未识别到可靠闭环。请检查总宽、裁剪干扰，或用聊天中的「精细描图」手动校准。')
-  const support = proposals.filter(p => compareGeometry(p.walls, best.walls) && sameOpenings(p.walls, best.walls)).length
-  return { ...best, support }
+  return best
 }
 
 // Compare both directions to detect a missing partition as well as a wrong aspect ratio.
@@ -152,7 +169,7 @@ export function correlateWalls(model: DraftWall[], pixels: Pick<Visual, 'walls' 
 type Anchor = { x: number; y: number; rotation: number }
 export function inferredWidth(raster: Raster, anchors: Anchor[]) {
   const ratio = Math.max(0.1, Math.min(2, 1000 / raster.width))
-  const rough = tracePlan(raster, ratio, 100)
+  const rough = tracePlan(raster, ratio, 100, 'measure')
   const box = edges(rough.walls)
   if (!Number.isFinite(box.width) || box.width < 20) throw Error('没有找到可测量的墙体，请选用清晰的正交线稿。')
   const median = (ns: number[]) => ns.sort((a, b) => a - b)[Math.floor(ns.length / 2)]

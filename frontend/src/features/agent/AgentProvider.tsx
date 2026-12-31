@@ -45,7 +45,7 @@ export type Workspace = {
   selectedItems?: string[]
   inspect: (id: string) => void
   openSchedules?: () => void
-  openMijiaBinding?: (request:{itemId?:string;typeKey?:string;onFinish:(item?:Item,online?:boolean)=>void})=>void
+  openMijiaBinding?: (request:{itemId?:string;typeKey?:string;point?:{x:number;y:number};onFinish:(item?:Item,online?:boolean)=>void})=>void
   captureCanvas?: () => HTMLCanvasElement | undefined
   onApplied: (uncertain?: boolean, moved?: boolean, focusId?:string) => Promise<void>
 }

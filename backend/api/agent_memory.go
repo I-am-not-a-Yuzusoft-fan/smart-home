@@ -43,15 +43,16 @@ type agentItem struct {
 }
 
 type agentDashboard struct {
-	Routines      []dotRoutine `json:"routines,omitempty"`
-	Notices       []dotNotice  `json:"notices,omitempty"`
-	Revision      int64        `json:"revision"`
-	Tools         agentTools   `json:"tools"`
-	Zone          string       `json:"zone"`
-	Now           time.Time    `json:"now"`
-	LearningSince *time.Time   `json:"learningSince,omitempty"`
-	Items         []agentItem  `json:"items"`
-	Entries       []dotEntry   `json:"entries,omitempty"`
+	PublishedRoutineID *uuid.UUID   `json:"publishedRoutineId,omitempty"`
+	Routines           []dotRoutine `json:"routines,omitempty"`
+	Notices            []dotNotice  `json:"notices,omitempty"`
+	Revision           int64        `json:"revision"`
+	Tools              agentTools   `json:"tools"`
+	Zone               string       `json:"zone"`
+	Now                time.Time    `json:"now"`
+	LearningSince      *time.Time   `json:"learningSince,omitempty"`
+	Items              []agentItem  `json:"items"`
+	Entries            []dotEntry   `json:"entries,omitempty"`
 }
 
 func (a *agentRequest) dashboard() (any, error) {

@@ -190,6 +190,9 @@ func resolveAgentItems(
 			return nil, nil, agentInvalid(fmt.Sprintf("第 %d 件物品名称须在 1–64 个字符之间。", i+1))
 		}
 		typ, ok := typeCache[typeKey]
+		if requiresMijiaBinding(typeKey) || typ.requiresMijiaBinding() {
+			return nil, nil, agentInvalid(identityRequiresScan)
+		}
 		if !ok {
 			return nil, nil, agentInvalid(fmt.Sprintf("第 %d 件物品类型 %q 不存在。", i+1, typeKey))
 		}
@@ -296,7 +299,7 @@ func buildSmartLayoutSuggestions(
 
 	addFloor := func(roomHash, roomName, typeKey, itemName string, candidates [][3]float64, ring *control.Ring) {
 		typ, ok := typeCache[typeKey]
-		if !ok {
+		if !ok || typ.requiresMijiaBinding() {
 			return
 		}
 		for _, c := range candidates {
@@ -334,7 +337,7 @@ func buildSmartLayoutSuggestions(
 
 	addWallItem := func(roomHash, roomName, typeKey, itemName string, targetX, targetY float64, ring *control.Ring) {
 		typ, ok := typeCache[typeKey]
-		if !ok {
+		if !ok || typ.requiresMijiaBinding() {
 			return
 		}
 		_, _, sx, sy, srot, matchedOpening, snapped := snapWallMountedItem(targetX, targetY, typ, walls, openings, ring)

@@ -1,6 +1,7 @@
 import type { Workspace } from './AgentProvider.tsx'
-import { bindingComplete, mijiaBindingOf } from '../device/binding'
-import { isIdentity } from './bindingIntent'
+import { isMijiaType, mijiaReady } from '../device/binding'
+import { isDirectMaterial } from '../plan/materials'
+import { isMijiaSensor, MIJIA_LAMP } from '../device/mijiaIdentity'
 
 // Only the editable geometry. Never serialize a full Plan, Item, underlay, or device state.
 export function editorContext(
@@ -19,11 +20,11 @@ export function editorContext(
   >,
   includeItems: boolean,
 ) {
-  const catalog = new Map(types.map((t) => [t.key, t]))
+  const typeByKey = new Map(types.map((t) => [t.key, t]))
   const rooms = new Map(plan.rooms.map((r) => [r.hash, r.name]))
   return {
     catalog: includeItems
-      ? types.map((t) => ({
+      ? types.filter(isDirectMaterial).map((t) => ({
           key: t.key,
           name: t.name,
           mount: t.mount,
@@ -63,14 +64,14 @@ export function editorContext(
     })),
     items: includeItems
       ? items.map((i) => {
-          const t = catalog.get(i.typeKey)
+          const t = typeByKey.get(i.typeKey)
           return {
             name: i.name,
             key: i.typeKey,
-            link: isIdentity(i.typeKey)
+            link: isMijiaSensor(i.typeKey)
               ? 'identity'
-              : i.typeKey === 'mijia_desk_lamp'
-                ? bindingComplete(mijiaBindingOf(i))
+              : i.typeKey === MIJIA_LAMP || isMijiaType(t)
+                ? mijiaReady(i)
                   ? 'paired'
                   : 'unpaired'
                 : undefined,

@@ -12,7 +12,32 @@ export const compact = (s: string) =>
     .replace(/^\$layout\s+/, '')
     .replace(/[\s,，。！!、]/g, '')
 const stopTopic = /算了|不要|不用|别动|先别|取消|撤回|撤销|不必|换个话题|不移|不挪|不放|不搬|别移|暂时不/
-export const placeVerb = /(?:转移|移动|挪动|搬动|摆放|放置|移|挪|搬|摆|放|搁)(?:一下|一挪)?(?:过去|到|至|去|在)?/
+
+// Consume longer names first. “小书房” is one label, whereas “小书房和书房”
+// mentions both. Include empty rooms: an empty scoped result is meaningful.
+export function mentionedRoomLabels(
+  phrase: string,
+  labels: (string | null | undefined)[],
+  itemNames: string[] = [],
+): string[] {
+  const text = compact(phrase)
+  const names = new Set(labels.map((name) => compact(name ?? '')).filter(Boolean))
+  // A moved item's full name may contain its old room. Scan left to right
+  // so a longer room at the same offset wins over a shorter suffix, but
+  // “客厅里那盏书房台灯” still designates a lamp currently in 客厅.
+  const words = [...names, ...itemNames.map(compact)]
+    .filter((w) => w && text.includes(w))
+    .sort((a, b) => b.length - a.length)
+  const found = new Set<string>()
+  for (let i = 0; i < text.length && words.length; ) {
+    const word = words.find((w) => text.startsWith(w, i))
+    if (word && names.has(word)) found.add(word)
+    i += word?.length ?? 1
+  }
+  return [...found]
+}
+export const placeVerb =
+  /(?:转移|移动|挪动|搬动|摆放|放置|换到|换至|移|挪|搬|摆|放|搁)(?:一下|一挪)?(?:过去|到|至|去|在)?/
 // “移动净化器到阳台” and “净化器移动到阳台” carry the same roles.
 // A verb inside the name, e.g. 人体移动传感器, is part of the object.
 export function splitPlacement(s: string, items: Target[]) {
@@ -260,14 +285,19 @@ export function moveCommand(prompt: string, items: Target[], selectedId?: string
     /它|这件|这个|选中|刚才那个|当前物品/.test(s) || /^(请|再|继续|然后|那就|就)*[往向朝]?[左右上下前后]/.test(s)
   const selection = !matches.length && referring ? items.filter((i) => i.id === selectedId) : matches
   if (selection.length !== 1) throw Error('请指定一件物品，重名时可以加上房间。')
-  const direction = directionOf(s.replace(compact(selection[0].name), ''))
+  return displacement(s.replace(compact(selection[0].name), ''), selection[0].id)
+}
+
+function displacement(s: string, itemId: string): MoveRequest {
+  if (/[+-]\d/.test(s)) throw Error('请用方向和正数表示位移。')
+  const direction = directionOf(s)
   const n = s.match(distance)
   if (direction?.length !== 1 || n?.length !== 1) throw Error('一次请指定一个方向和距离，例如“把茶几向右移 30 厘米”。')
   const value = Number.parseFloat(n[0])
   if (!Number.isFinite(value) || value < 0.1 || value > 5000) throw Error('请将距离控制在 0.1 至 5000 厘米。')
   const d = direction[0]
   return {
-    itemId: selection[0].id,
+    itemId,
     dx: d === '左' ? -value : d === '右' ? value : 0,
     dy: d === '上' || d === '前' ? -value : d === '下' || d === '后' ? value : 0,
   }
@@ -300,9 +330,16 @@ export function verifyModelMove(
     (!names.length && referred && selectedId !== move.itemId)
   )
     throw Error(names.length > 1 ? '有多件同名物品，请补充房间。' : '我还没有确认要移动的那件物品。')
+  verifyDisplacement(names.length ? s.replace(compact(names[0].name), '') : s, move, !!names.length || referred)
+}
+
+// Role resolution and distance verification are independent. Once a unique
+// subject is proven, an old support is not a second candidate for the move.
+export function verifyDisplacement(motion: string, move: MoveRequest, resolved = true) {
+  const s = compact(normalizeDistances(motion))
   const explicit = s.match(distance)
-  if (explicit && /[左右上下前后]/.test(s) && (names.length || referred)) {
-    const exact = moveCommand(prompt, items, selectedId)
+  if (explicit && /[左右上下前后]/.test(s) && resolved) {
+    const exact = displacement(s, move.itemId)
     if (
       exact.itemId !== move.itemId ||
       exact.ontoId !== move.ontoId ||
@@ -311,7 +348,7 @@ export function verifyModelMove(
     )
       throw Error('建议的位移与指定的方向或距离不一致。')
   }
-  const directions = directionOf(names.length ? s.replace(compact(names[0].name), '') : s)
+  const directions = directionOf(s)
   if (!explicit && (small.test(s) || /[往向朝偏][左右上下前后]/.test(s))) {
     if (small.test(s) && Math.hypot(move.dx, move.dy) > 30) throw Error('小幅微调不应超过 30 厘米。')
     if (directions?.length === 1) {

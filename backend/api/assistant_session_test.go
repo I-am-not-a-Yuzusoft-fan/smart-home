@@ -140,6 +140,29 @@ func TestHouseholdConversationBrowser(t *testing.T) {
 			return 0
 		}
 		switch prompt {
+		case "换到右侧":
+			if strings.Contains(data.Messages[0].Content, "placementContext=") {
+				t.Error("old placement survived a manual undo")
+			}
+			return fmt.Sprintf(`{"edit":{"op":"moveItem","item":%d,"near":%d,"relation":"right"}}`, idx("书房台灯"), idx("书桌"))
+		case "麻烦把那个除灰的小家伙挪到……", "嗯，帮我把书房里那个净化空气的小家伙挪到，呃……":
+			if strings.Contains(data.Messages[0].Content, `"op":"moveItem"`) || !strings.Contains(data.Messages[0].Content, `"subject":`) {
+				t.Error("incomplete utterance must ask only")
+			}
+			return fmt.Sprintf(`{"reply":"要把空气净化器挪到哪里？","subject":%d}`, idx("空气净化器"))
+		case "嗯，就阳台吧":
+			if !strings.Contains(data.Messages[0].Content, fmt.Sprintf("focusItem=%d", idx("空气净化器"))) {
+				t.Error("lost clarified purifier before room-only answer")
+			}
+			return fmt.Sprintf(`{"edit":{"op":"moveItem","item":%d,"roomIndex":1}}`, idx("空气净化器"))
+		case "嗯，就书桌右侧吧", "嗯，就书桌右边吧":
+			if !strings.Contains(data.Messages[0].Content, fmt.Sprintf("focusItem=%d", idx("空气净化器"))) {
+				t.Error("lost discussed item")
+			}
+			if prompt == "嗯，就书桌右边吧" {
+				return fmt.Sprintf(`{"edit":{"op":"moveItem","item":%d,"near":%d,"relation":"right","onFloor":true}}`, idx("空气净化器"), idx("书桌"))
+			}
+			return fmt.Sprintf(`{"edit":{"op":"moveItem","item":%d,"near":%d,"relation":"right"}}`, idx("空气净化器"), idx("书桌"))
 		case "放一个米家智能设备到画布上", "接入米家温湿度传感器":
 			return `{"edit":{"op":"bindDevice"}}`
 		case "打开米家智能台灯", "重新扫码绑定米家智能台灯":
@@ -151,6 +174,24 @@ func TestHouseholdConversationBrowser(t *testing.T) {
 			return `{"reply":"这是次卧温湿度计，目前只完成了身份关联。"}`
 		case "把它放到书桌上":
 			return fmt.Sprintf(`{"edit":{"op":"moveItem","item":%d,"onto":%d}}`, idx("次卧温湿度计"), idx("书桌"))
+		case "把书桌上的台灯放到左侧的地板上", "书房里书桌左侧的地板":
+			if !strings.Contains(data.Messages[0].Content, fmt.Sprintf("focusItem=%d", idx("书房台灯"))) || !strings.Contains(data.Messages[0].Content, `"surface":"floor"`) {
+				t.Error("wrong floor subject")
+			}
+			if prompt == "把书桌上的台灯放到左侧的地板上" && !strings.Contains(data.Messages[0].Content, fmt.Sprintf(`"supportedBy":%d`, idx("书桌"))) {
+				t.Error("missing source support")
+			}
+			return fmt.Sprintf(`{"edit":{"op":"moveItem","item":%d,"near":%d,"relation":"left"}}`, idx("书桌"), idx("书桌"))
+		case "你没有记忆吗，说了是书房台灯":
+			if strings.Contains(data.Messages[0].Content, `"op":"moveItem"`) || !strings.Contains(data.Messages[0].Content, fmt.Sprintf("focusItem=%d", idx("书房台灯"))) {
+				t.Error("correction must carry the correct focus and be read-only")
+			}
+			if strings.Contains(data.Messages[0].Content, `"phase":"applied"`) {
+				return `{"reply":"记得，是书房台灯。现在它在书桌左侧的地板上。"}`
+			}
+			return `{"reply":"你指的是书房台灯，刚才要放在书桌左侧的地板上。"}`
+		case "书桌向右移10厘米":
+			return fmt.Sprintf(`{"edit":{"op":"moveItem","item":%d,"dx":10}}`, idx("书桌"))
 		case "把书房台灯移到书桌左侧":
 			return fmt.Sprintf(`{"edit":{"op":"moveItem","item":%d,"onto":%d}}`, idx("书房台灯"), idx("书桌"))
 		case "再往左一点":
@@ -182,6 +223,12 @@ func TestHouseholdConversationBrowser(t *testing.T) {
 			return fmt.Sprintf(`{"edit":{"op":"moveItem","item":%d,"onto":%d}}`, idx("客厅主灯"), idx("茶几"))
 		case "把米家智能台灯移动到茶几上", "移动到茶几上", "米家智能台灯", "把台灯挪到茶几上", "米家那盏":
 			return fmt.Sprintf(`{"edit":{"op":"moveItem","item":%d,"onto":%d}}`, idx("米家智能台灯"), idx("茶几"))
+		case "就书房那个":
+			if !strings.Contains(data.Messages[0].Content, fmt.Sprintf("focusItem=%d", idx("书房台灯"))) || !strings.Contains(data.Messages[0].Content, `"surface":"tabletop"`) {
+				t.Error("missing clarified subject and intended tabletop")
+			}
+			// A mismatched proposal must not override the user's choice of source room.
+			return fmt.Sprintf(`{"edit":{"op":"moveItem","item":%d,"onto":%d}}`, idx("米家智能台灯"), idx("茶几"))
 		case "米家那盏挪到茶几上":
 			// The proposed indices are stale. The user explicitly named a different item.
 			return fmt.Sprintf(`{"edit":{"op":"moveItem","item":%d,"onto":%d}}`, idx("客厅主灯"), idx("书桌"))
@@ -205,6 +252,7 @@ func TestHouseholdConversationBrowser(t *testing.T) {
 		{DeviceID: "blt.3.fixture" + a.home.String()[:8], Name: "测试温湿度计", Model: "miaomiaoce.sensor_ht.t2", Online: true},
 		{DeviceID: "blt.3.second" + a.home.String()[9:13], Name: "备用温湿度计", Model: "miaomiaoce.sensor_ht.t2", Online: true},
 		{DeviceID: "731" + fmt.Sprintf("%d", a.home.ID()), Name: "模拟小台灯", Model: "yeelink.light.lamp4", IP: "192.168.20.30", Token: placementToken, Online: true},
+		{DeviceID: fmt.Sprintf("732%d", uint64(a.home.ID())+1), Name: "拖入测试台灯", Model: "yeelink.light.lamp4", IP: "192.168.20.31", Token: placementToken, Online: true},
 		{DeviceID: "blt.3.unsupported", Name: "不支持的设备", Model: "unknown.test.empty", Online: false},
 	}}), mijialan.NewFileTokenStore(filepath.Join(t.TempDir(), "test-tokens.json")))
 	server := httptest.NewServer(a.srv)

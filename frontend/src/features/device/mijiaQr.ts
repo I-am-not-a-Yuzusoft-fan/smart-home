@@ -1,6 +1,7 @@
 import type { Item, ItemType, MijiaCloudDevice, MijiaCloudRegion, MijiaDeviceProfile } from '../../api/client.ts'
 import { isTableLamp } from '../plan/tabletop.ts'
 import { isMijiaType, mijiaBindingOf } from './binding.ts'
+import { isMijiaSensor, MIJIA_LAMP } from './mijiaIdentity.ts'
 
 export const MIJIA_UNAVAILABLE = '本次部署未启用米家连接。请由部署管理员检查米家传输模式。'
 
@@ -32,7 +33,7 @@ export function compatibleMijiaType(device?: MijiaCloudDevice, type?: ItemType):
   return !!(
     p?.bindable === true &&
     p.bindingMode === 'control' &&
-    p.typeKey === 'mijia_desk_lamp' &&
+    p.typeKey === MIJIA_LAMP &&
     device?.deviceId?.trim() &&
     device.model?.trim() &&
     type?.kind === 'device' &&
@@ -41,6 +42,19 @@ export function compatibleMijiaType(device?: MijiaCloudDevice, type?: ItemType):
     p.mount !== 'unknown' &&
     p.mount === type.mount &&
     p.tabletop === isTableLamp(type.key)
+  )
+}
+
+/** A legacy simulator's free-form attributes do not reserve a Mi device. */
+export function existingMijiaDevice(items: readonly Item[], device?: MijiaCloudDevice, requestedId?: string) {
+  const id = device?.deviceId?.trim()
+  if (!id) return
+  return items.find(
+    (item) =>
+      item.id !== requestedId &&
+      item.kind === 'device' &&
+      (item.typeKey === MIJIA_LAMP || isMijiaSensor(item.typeKey)) &&
+      mijiaBindingOf(item).deviceId === id,
   )
 }
 

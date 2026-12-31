@@ -1363,6 +1363,18 @@ paths:
                 canvasImage: { type: string, maxLength: 184320, description: 仅本轮只读复核使用的 JPEG 缩略图，Base64 编码且不含 URL 前缀 }
                 canvasImageConsent: { type: boolean, default: false, description: 用户预览并明确同意本次发送画布缩略图 }
                 focusItem: { type: integer, minimum: 1, description: 本轮画布中正在讨论的物品序号，仅作为指代线索 }
+                placementContext:
+                  type: object
+                  description: 仅用于理解当前对话中家具摆放的上下文，不能授权写入，序号均按本轮画布计算
+                  additionalProperties: false
+                  required: [phase]
+                  properties:
+                    phase: { type: string, enum: [requested, blocked, applied] }
+                    anchor: { type: integer, minimum: 1 }
+                    roomIndex: { type: integer, minimum: 1 }
+                    surface: { type: string, enum: [floor, tabletop] }
+                    relation: { type: string, maxLength: 16 }
+                    againstWall: { type: boolean }
                 toolFeedback: { type: string, minLength: 1, maxLength: 400, description: 已确认未执行的工具结果，本轮只能生成文字解释 }
                 expectedPersonal: { type: boolean }
                 history:
@@ -1393,7 +1405,7 @@ paths:
                   type: string
       responses:
         "200":
-          description: 解析与校验结果（confirm / clarify / rejected / unparseable）
+          description: 解析与校验结果（confirm / clarify / rejected / unparseable / answer）。全程 AI 的文字答复可以带 subject，表示本轮画布讨论物品的序号，从 1 开始，不具备操作权限。
         "400":
           $ref: "#/components/responses/InvalidRequest"
         "401":
@@ -2417,6 +2429,7 @@ components:
             ontoId: { type: string, format: uuid }
             relation: { type: string, maxLength: 16 }
             againstWall: { type: boolean }
+            onFloor: { type: boolean, description: 要求落在地面，不能叠放到桌面 }
         typeKey:
           type: string
         name:

@@ -2,11 +2,15 @@ import { ApiError, request, listItemStates, sendItemCommand, type Item } from '.
 import { capturePlanGuard } from '../../api/planSession.ts'
 import { randomId } from '../../lib/randomId.ts'
 import { useLiveStore } from '../../store/liveState.ts'
+import type { Landing } from './workMemory'
 import type { AssistantScope } from './AgentProvider.tsx'
 import { agentClient, checkedReceipt, type Draft, type RoomSpec, type SpatialRelation } from './client.ts'
 import type { Turn } from './movement.ts'
-import { groundCanvasEdit } from './spatialIntent.ts'
+import { groundCanvasEdit, type WorkFocus } from './spatialIntent.ts'
+import { supportGraph } from './sceneReferences.ts'
+import { isDirectMaterial } from '../plan/materials.ts'
 import { prepareFiles } from './prepareFiles.ts'
+import { partitionImport } from './importMaterials.ts'
 import { correlateWalls, edges } from './vision.ts'
 import type { InferenceInput } from './inference.ts'
 
@@ -37,6 +41,7 @@ export type CanvasEdit = {
   near?: number
   relation?: SpatialRelation
   againstWall?: boolean
+  onFloor?: boolean
   items?: number[]
   walls?: number[]
   action?: 'delete' | 'copy' | 'move' | 'rotate'
@@ -149,6 +154,8 @@ async function control(
 // Bind indexes, approval and writes to the same editor page and exact revision
 // that the user shared. No model-supplied URL or ID ever becomes a request.
 export function workingScene(s: AssistantScope) {
+  const types = new Map(s.types.map((t) => [t.key, t]))
+  const supports = supportGraph(s.items, types)
   return {
     rooms: s.plan.rooms,
     selectedId: s.selected?.id,
@@ -158,7 +165,10 @@ export function workingScene(s: AssistantScope) {
       typeKey: i.typeKey,
       rotation: i.rotation,
       room: i.roomName || s.plan.rooms.find((r) => r.hash === i.roomHash)?.name,
-      typeName: s.types.find((t) => t.key === i.typeKey)?.name,
+      typeName: types.get(i.typeKey)?.name,
+      x: i.x,
+      y: i.y,
+      supportedBy: supports.get(i.id) ?? undefined,
     })),
   }
 }
@@ -179,7 +189,7 @@ export function editorSession(
   s: AssistantScope,
   signal: AbortSignal,
   full: boolean,
-  remember?: (id: string, applied: boolean) => void,
+  remember?: (id: string, applied: boolean, edit?: CanvasEdit, to?: Landing) => void,
 ) {
   let committedOrUncertain = false
   const guard = capturePlanGuard()
@@ -201,6 +211,7 @@ export function editorSession(
     keepSelection = false,
     focusId?: string,
     itemReceipt = false,
+    landing?: Landing,
   ) => {
     check()
     try {
@@ -228,7 +239,8 @@ export function editorSession(
       throw Error('保存回执丢失，已重新读取户型。请核对画布，避免重复提交。')
     }
     await s.onApplied(false, keepSelection, focusId)
-    if (focusId) remember?.(focusId, true)
+    if (focusId && landing) remember?.(focusId, true, undefined, landing)
+    else if (focusId) remember?.(focusId, true)
     return notice + '。可说「撤回上一步」。'
   }
   const commitPlan = async (rev: number, draft: Draft, room?: RoomSpec, recommend = false) => {
@@ -257,14 +269,12 @@ export function editorSession(
       result = await client.previewPlan(rev, draft)
     }
     if (!result.token) throw Error('未获得写入凭据。')
+    const count = result.layout.objects?.length ?? 0
     return write(
       () => client.applyPlan(rev, draft, result.token),
-      (draft.append ? '已追加' : '已绘制') +
-        ' · ' +
-        result.rooms +
-        ' 个房间 · ' +
-        (result.layout.objects?.length ?? 0) +
-        ' 件物品',
+      draft.append
+        ? '已追加 ' + count + ' 件物品'
+        : '已绘制 ' + result.rooms + ' 个房间' + (count ? '，放置 ' + count + ' 件物品' : ''),
     )
   }
   const attach = async (input: Attachment, prompt: string) => {
@@ -301,22 +311,32 @@ export function editorSession(
     }
     const task = await prepareFiles(input.files, prompt, s.version, signal)
     if (!full && task.draft.items?.length && !tools.import) throw Error('请在工具权限中启用导入房间与物品。')
-    return (
-      task.summary +
-      ' ' +
-      (await commitPlan(revision, task.draft, undefined, (tools.import || full) && /智能布置|推荐家具/.test(prompt)))
-    )
+    const { draft, scans, existing } = partitionImport(task.draft, s.types, s.items)
+    const saved = draft
+      ? (task.summary ? task.summary + ' ' : '') +
+        (await commitPlan(revision, draft, undefined, (tools.import || full) && /智能布置|推荐家具/.test(prompt)))
+      : '没有需要直接导入的普通物品或墙体，画布未更改。'
+    if (!scans.length && !existing) return saved
+    const notice = [
+      saved,
+      existing ? '清单中的 ' + existing + ' 件米家设备与现有物品同名，已跳过。请在详情中核对绑定。' : '',
+      scans.length ? scans.length + ' 件米家设备待扫码，尚未添加。' : '',
+    ]
+      .filter(Boolean)
+      .join(' ')
+    return { notice, scans }
   }
   const edit = async (
     e: CanvasEdit,
     prompt: string,
     turns: Turn[] = [],
     focus?: string,
+    memory?: WorkFocus,
   ): Promise<string | EditorReview> => {
     if (!full) throw Error('请先开启全程 AI。')
     check()
-    e = groundCanvasEdit(workingScene(s), prompt, e, focus, turns)
-    if (e.item && (e.op === 'moveItem' || e.op === 'updateItem')) remember?.(at(items, e.item).id, false)
+    e = groundCanvasEdit(workingScene(s), prompt, e, focus, turns, memory)
+    if (e.item && (e.op === 'moveItem' || e.op === 'updateItem')) remember?.(at(items, e.item).id, false, e)
     const started = Date.now()
     let consumed = false
     const confirm = () => {
@@ -401,10 +421,11 @@ export function editorSession(
       ontoId: e.onto ? item(e.onto).id : undefined,
       relation: e.relation,
       againstWall: e.againstWall,
+      onFloor: e.onFloor,
     }
     switch (e.op) {
       case 'bindDevice':
-        throw Error('需要由你本人在米家扫码窗口选择设备。')
+        throw Error('当前请求与扫码绑定不匹配。没有发起扫码，也没有控制设备。')
       case 'control':
         return control(s, e, confirm, check)
       case 'draw':
@@ -425,14 +446,31 @@ export function editorSession(
         check()
         const result = await client.previewMove(revision, s.version, move)
         check()
-        if ('unchanged' in result) return result.unchanged
+        if ('unchanged' in result) {
+          remember?.(move.itemId, true, e)
+          if (e.onFloor && e.near && e.relation) {
+            return (
+              '「' +
+              item().name +
+              '」已在「' +
+              item(e.near).name +
+              '」' +
+              relationNames[e.relation] +
+              '的地面上，位置没有变化。'
+            )
+          }
+          return result.unchanged
+        }
         const moved = result.moves.find((m) => m.id === move.itemId)
         if (!moved) throw Error('未核对到要移动的物品，画布保持原样。')
         const toRoom = moved.roomName ? '「' + moved.roomName + '」' : ''
         const near = e.near ? '「' + item(e.near).name + '」' : ''
         const dest = e.onto
           ? '「' + item(e.onto).name + '」上'
-          : near + (e.relation ? relationNames[e.relation] : '') + (e.againstWall ? '靠墙' : '')
+          : near +
+            (e.relation ? relationNames[e.relation] : '') +
+            (e.againstWall ? '靠墙' : '') +
+            (e.onFloor ? '的地面' : '')
         const extra = result.moves.filter((m) => m.id !== move.itemId).map((m) => m.name)
         const shift =
           move.dx || move.dy
@@ -457,7 +495,14 @@ export function editorSession(
           Math.round(moved.y) +
           '）' +
           (extra.length ? '，一同移动了' + extra.join('、') : '')
-        return write(() => client.applyMove(revision, s.version, move, result.token), text, true, move.itemId)
+        return write(
+          () => client.applyMove(revision, s.version, move, result.token),
+          text,
+          true,
+          move.itemId,
+          false,
+          moved,
+        )
       }
       case 'addWall':
       case 'updateWall': {
@@ -495,7 +540,11 @@ export function editorSession(
       case 'addItem':
       case 'updateItem': {
         const add = e.op === 'addItem'
-        if (add && !s.types.some((t) => t.key === typeKey)) throw Error('当前家庭没有该物品类型。')
+        if (add) {
+          const t = s.types.find((t) => t.key === typeKey)
+          if (!t) throw Error('当前家庭没有该物品类型。')
+          if (!isDirectMaterial(t)) throw Error('添加米家设备需要先扫码确认设备身份。')
+        }
         const body = {
           name,
           rotation,

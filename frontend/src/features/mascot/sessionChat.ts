@@ -37,11 +37,16 @@ export function safeLines(value: unknown): SessionLine[] {
 
 function recall(turns: Turn[], prompt: string) {
   const recent = turns.slice(-4)
-  if (turns.length <= 4 || !/记不记得|还记得|之前|前面|提过|说过|刚开始|最早|第一条|上次|回忆/.test(prompt))
+  if (
+    turns.length <= 4 ||
+    !/记不记得|还记得|记忆|你忘|说了|之前|前面|提过|说过|刚开始|最早|第一条|上次|回忆/.test(prompt)
+  )
     return recent
   const older = turns.slice(0, -4)
   const terms = new Set(
-    prompt.replace(/还记得|之前|说过|前面|上次|提过|记不记得/g, ' ').match(/(?=([\u4e00-\u9fa5]{2}))\1|[a-z0-9]{2,}/gi),
+    prompt
+      .replace(/还记得|之前|说过|前面|上次|提过|记不记得|你没有记忆吗|说了是/g, ' ')
+      .match(/(?=([\u4e00-\u9fa5]{2}))\1|[a-z0-9]{2,}/gi),
   )
   let best = /刚开始|最早|第一条/.test(prompt) ? older[0] : undefined
   let score = 0
@@ -61,7 +66,7 @@ function recall(turns: Turn[], prompt: string) {
 
 // Derive API context from the same safe conversation the person sees. Both
 // unsuccessful exchanges and clarification answers are real chat turns.
-export function contextTurns(entries: SessionLine[], prompt = ''): Turn[] {
+function pairedTurns(entries: SessionLine[]): Turn[] {
   const turns: Turn[] = []
   let user = ''
   let answer = ''
@@ -76,7 +81,17 @@ export function contextTurns(entries: SessionLine[], prompt = ''): Turn[] {
     } else if (user) answer += (answer ? '\n' : '') + entry.text
   }
   flush()
-  return recall(turns, prompt)
+  return turns
+}
+
+// Recalled messages may help the model answer a question. Never splice
+// nonconsecutive messages into the editor's sequence of actual commands.
+export function contextTurns(entries: SessionLine[], prompt = ''): Turn[] {
+  return recall(pairedTurns(entries), prompt)
+}
+
+export function recentTurns(entries: SessionLine[]): Turn[] {
+  return pairedTurns(entries).slice(-4)
 }
 
 export function readTab(key: string): unknown {

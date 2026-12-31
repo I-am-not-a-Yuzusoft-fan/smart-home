@@ -276,7 +276,12 @@ func (s *Server) ImportItems(w http.ResponseWriter, r *http.Request) {
 		}
 		name := strings.TrimSpace(rec.Name)
 		typeKey := strings.TrimSpace(rec.TypeKey)
-		if mijiaIdentityType(typeKey) {
+		// A v1 export contains positions, never an authorization. A unique
+		// existing lamp may be moved by overwrite, but cannot be recreated.
+		// Keep the original sensor restriction, including wall associations.
+		existing, dup := byName[name]
+		typ, cached := typeCache[typeKey]
+		if mijiaIdentityType(typeKey) || !dup && (requiresMijiaBinding(typeKey) || typ.requiresMijiaBinding()) {
 			report.Errors = append(report.Errors, importRowError{Row: rowNum, Message: identityRequiresScan})
 			continue
 		}
@@ -301,13 +306,11 @@ func (s *Server) ImportItems(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		typ, cached := typeCache[typeKey]
 		if !cached {
 			report.Errors = append(report.Errors, importRowError{Row: rowNum, Message: fmt.Sprintf("类型 %q 不存在", typeKey)})
 			continue
 		}
 
-		existing, dup := byName[name]
 		if dup && mode == "skip" {
 			report.Skipped++
 			continue

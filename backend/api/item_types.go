@@ -150,7 +150,7 @@ func (s *Server) ListItemTypes(w http.ResponseWriter, r *http.Request) {
 	out := make([]catalogueEntry, 0, len(types))
 	for _, typ := range types {
 		if visible == nil || visible[typ.Key] {
-			out = append(out, catalogueEntry{toGenItemType(typ), store.SharedType(typ.Key) || mijiaIdentityType(typ.Key)})
+			out = append(out, catalogueEntry{toGenItemType(typ), store.SharedType(typ.Key) || typ.requiresMijiaBinding()})
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -167,7 +167,7 @@ func (s *Server) CreateItemType(w http.ResponseWriter, r *http.Request) {
 	}
 
 	in := itemTypeFromInput(body)
-	if mijiaIdentityType(in.Key) {
+	if in.requiresMijiaBinding() {
 		writeError(w, 400, gen.VALIDATIONFAILED, identityRequiresScan)
 		return
 	}
@@ -192,6 +192,28 @@ func (s *Server) CreateItemType(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) editableItemType(w http.ResponseWriter, r *http.Request, key string) (ItemType, bool) {
+	if store.SharedType(key) || requiresMijiaBinding(key) {
+		writeError(w, 409, gen.CONFLICT, "公共模板只读，请创建家庭模板")
+		return ItemType{}, false
+	}
+	existing, err := s.itemTypes.GetItemType(r.Context(), key)
+	if err != nil {
+		if errors.Is(err, ErrItemTypeNotFound) {
+			writeError(w, http.StatusNotFound, gen.NOTFOUND, "类型不存在")
+			return ItemType{}, false
+		}
+		s.log.ErrorContext(r.Context(), "读取类型模板失败", "err", err)
+		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "读取类型模板失败")
+		return ItemType{}, false
+	}
+	if existing.requiresMijiaBinding() {
+		writeError(w, 409, gen.CONFLICT, "扫码设备类型只读")
+		return ItemType{}, false
+	}
+	return existing, true
+}
+
 // UpdateItemType 修改类型。key 不可改；capabilities 结构变化时版本由服务端递增。
 func (s *Server) UpdateItemType(w http.ResponseWriter, r *http.Request, key string) {
 	if !requireAdmin(w, r) {
@@ -201,23 +223,12 @@ func (s *Server) UpdateItemType(w http.ResponseWriter, r *http.Request, key stri
 	if !decodeJSONBody(w, r, &body) {
 		return
 	}
-
-	if store.SharedType(key) || mijiaIdentityType(key) {
-		writeError(w, 409, gen.CONFLICT, "公共模板只读，请创建家庭模板")
+	existing, ok := s.editableItemType(w, r, key)
+	if !ok {
 		return
 	}
 	if body.Driver != nil && *body.Driver != "" && *body.Driver != "simulator" {
 		writeError(w, 400, gen.VALIDATIONFAILED, "自定义模板仅支持模拟驱动")
-		return
-	}
-	existing, err := s.itemTypes.GetItemType(r.Context(), key)
-	if err != nil {
-		if errors.Is(err, ErrItemTypeNotFound) {
-			writeError(w, http.StatusNotFound, gen.NOTFOUND, "类型不存在")
-			return
-		}
-		s.log.ErrorContext(r.Context(), "读取类型模板失败", "err", err)
-		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "读取类型模板失败")
 		return
 	}
 	// 能力数组是整块替换：必须带版本，否则两个并发 PATCH 会丢能力项。
@@ -272,8 +283,7 @@ func (s *Server) DeleteItemType(w http.ResponseWriter, r *http.Request, key stri
 	if !requireAdmin(w, r) {
 		return
 	}
-	if store.SharedType(key) || mijiaIdentityType(key) {
-		writeError(w, 409, gen.CONFLICT, "公共模板只读")
+	if _, ok := s.editableItemType(w, r, key); !ok {
 		return
 	}
 	sessions := s.editsFor(r.Context())

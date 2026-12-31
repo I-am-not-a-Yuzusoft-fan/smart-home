@@ -90,8 +90,22 @@ func (j routineJob) due(now time.Time) (dotRoutine, []int, bool) {
 	if r.Paused || len(r.Actions) == 0 || len(r.Actions) != len(r.Targets) || r.Start > day || r.Access != j.access || r.Zone != j.zone {
 		return r, nil, false
 	}
-	if r.Repeat == "once" && day > r.Date && r.LastDate != r.Date {
-		r.LastDate, r.LastSlot, r.Status, r.Completed = r.Date, -1, "missed", 0
+	if r.Repeat == "once" && day > r.Date {
+		if r.LastDate != r.Date {
+			r.LastDate, r.LastSlot, r.Status, r.Completed = r.Date, -1, "missed", 0
+			return r, nil, true
+		}
+		// An ok minute can leave later steps pending. Keep the confirmed
+		// count and record the first missed minute, as for a same-day miss.
+		// A running claim may still be finishing on another worker.
+		if r.Status != "ok" || r.Completed <= 0 || r.Completed >= len(r.Actions) {
+			return r, nil, false
+		}
+		next := r.Actions[r.Completed]
+		if next.Minute == nil || next.On == nil || *next.Minute <= r.LastSlot {
+			return r, nil, false
+		}
+		r.LastSlot, r.Status = *next.Minute, "missed"
 		return r, nil, true
 	}
 	if !r.includes(now) {

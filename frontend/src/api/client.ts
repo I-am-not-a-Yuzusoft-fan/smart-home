@@ -1061,6 +1061,7 @@ export type ButlerClarifyOption = {
 }
 
 export type ButlerParseResult = {
+  subject?: number
   edit?: import('../features/agent/editorActions.ts').CanvasEdit
   confirmationToken?: string
   status: 'confirm' | 'clarify' | 'rejected' | 'unparseable' | 'answer'
@@ -1152,6 +1153,7 @@ export const parseButler = (input: {
   canvasImage?: string
   canvasImageConsent?: boolean
   focusItem?: number
+  placementContext?: import('../features/agent/workMemory.ts').PlacementContext
   toolFeedback?: string
   canvas?: import('../features/agent/editorContext.ts').EditorContext
   shareDevices?: boolean

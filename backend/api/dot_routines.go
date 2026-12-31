@@ -253,7 +253,15 @@ func (a *agentRequest) routine() (any, error) {
 		a.routines[index] = v
 	}
 	a.tools.Schedule = true
-	return a.save()
+	dashboard, err := a.save()
+	if err != nil {
+		return nil, err
+	}
+	// A published revision always receives a new ID. The owning session
+	// must not guess it from the final array index or a possibly duplicate title.
+	result := dashboard.(agentDashboard)
+	result.PublishedRoutineID = &v.ID
+	return result, nil
 }
 
 func overlaps(a, b dotRoutine) bool {

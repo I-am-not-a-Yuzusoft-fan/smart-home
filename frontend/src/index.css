@@ -61,6 +61,22 @@ body {
   border-color: var(--glass-border);
 }
 
+/* On a narrow phone the model name, vision label and select arrow need
+   their own row. Keep the compact layout when the keyboard limits height. */
+@media (max-width: 374px) and (min-height: 480px) {
+  [data-expanded-chat] > [data-chat-models] > .grid {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  [data-expanded-chat] > [data-chat-models] select[data-model-version] {
+    grid-row: 2;
+    grid-column: 1 / -1;
+  }
+  [data-expanded-chat] > [data-chat-models] button[role=switch] {
+    justify-content: center;
+    min-width: 78px;
+  }
+}
+
 /* Keep the task, its scope and its decision together on a landscape phone. */
 @media (min-width: 510px) and (max-height: 465px) {
   [data-expanded-chat] {

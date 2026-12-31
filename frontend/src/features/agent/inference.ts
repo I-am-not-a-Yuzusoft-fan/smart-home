@@ -33,9 +33,12 @@ export function inferInput(
     memory: mode === 'dot' && !!share.memory,
   }
 }
-export type InferenceInput = ReturnType<typeof inferInput>
-export type Proposal = { steps: number; evidence?: { name: string; room?: string; readings: import('./client.ts').Reading[] } } & (
-  | { tool: 'routine'; routine: import('./client.ts').RoutineDraft; text?:string }
+export type InferenceInput = ReturnType<typeof inferInput> & { editingRoutineId?: string }
+export type Proposal = {
+  steps: number
+  evidence?: { name: string; room?: string; readings: import('./client.ts').Reading[] }
+} & (
+  | { tool: 'routine'; routine: import('./client.ts').RoutineDraft; text?: string; plannedAt?: string }
   | { tool: 'reply'; text: string }
   | { tool: 'check_home' }
   | { tool: 'list_routines' }
@@ -61,7 +64,7 @@ export async function thumbnail(file: File) {
 }
 
 export function canvasThumbnail(src: HTMLCanvasElement) {
-  const r=src
+  const r = src
   const dst = document.createElement('canvas')
   for (const size of [960, 720, 480]) {
     const k = Math.min(1, size / Math.max(r.width, r.height))

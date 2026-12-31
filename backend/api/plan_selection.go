@@ -418,15 +418,16 @@ func transformItems(ctx context.Context, tx pgx.Tx, q *storegen.Queries, b gen.T
 	}
 	for _, id := range ids {
 		var item storegen.GetItemRow
-		err := tx.QueryRow(ctx, `SELECT i.id,i.type_key,t.kind,i.name,i.x,i.y,i.rotation,i.status,i.attrs,i.wall_id,i.wall_offset
+		var itemType ItemType
+		err := tx.QueryRow(ctx, `SELECT i.id,i.type_key,t.kind,i.name,i.x,i.y,i.rotation,i.status,i.attrs-'binding'-'bound',i.wall_id,i.wall_offset,t.driver
            FROM item i JOIN item_type t ON t.key=i.type_key WHERE i.id=$1 AND i.household_id=$2 FOR UPDATE OF i`, id, householdPGUUID(ctx)).
-			Scan(&item.ID, &item.TypeKey, &item.Kind, &item.Name, &item.X, &item.Y, &item.Rotation, &item.Status, &item.Attrs, &item.WallID, &item.WallOffset)
+			Scan(&item.ID, &itemType.Key, &item.Kind, &item.Name, &item.X, &item.Y, &item.Rotation, &item.Status, &item.Attrs, &item.WallID, &item.WallOffset, &itemType.Driver)
 		if err != nil {
 			return err
 		}
 		var mount *uuid.UUID
-		if b.Action == gen.Copy && mijiaIdentityType(item.TypeKey) {
-			return selectionError(identityRequiresScan)
+		if b.Action == gen.Copy && itemType.requiresMijiaBinding() {
+			return selectionError("选区包含米家设备，未复制。请取消选中该设备或它所在的墙，再复制其他物品。新增设备请从「米家智能设备」扫码绑定。")
 		}
 		if item.WallID.Valid {
 			wall, ok := walls[apiUUID(item.WallID)]
@@ -448,7 +449,7 @@ func transformItems(ctx context.Context, tx pgx.Tx, q *storegen.Queries, b gen.T
 			return selectionError(msg)
 		}
 		if b.Action == gen.Copy {
-			typ, err := q.GetItemType(ctx, item.TypeKey)
+			typ, err := q.GetItemType(ctx, itemType.Key)
 			if err != nil {
 				return err
 			}
@@ -457,7 +458,7 @@ func transformItems(ctx context.Context, tx pgx.Tx, q *storegen.Queries, b gen.T
 				return err
 			}
 			name := []rune(item.Name)
-			in := store.ItemCreate{TypeKey: item.TypeKey, Name: string(name[:min(len(name), 61)]) + " 副本", X: x, Y: y, Rotation: angle, States: initialStates(caps), WallID: mount}
+			in := store.ItemCreate{TypeKey: itemType.Key, Name: string(name[:min(len(name), 61)]) + " 副本", X: x, Y: y, Rotation: angle, States: initialStates(caps), WallID: mount}
 			if mount != nil {
 				in.WallOffset = &item.WallOffset.Float64
 			}

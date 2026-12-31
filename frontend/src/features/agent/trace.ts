@@ -18,7 +18,7 @@ type Band = { center: number; thickness: number; spans: Run[] }
 export const MAX_WALLS = 100
 export const MAX_PIXELS = 4_000_000
 
-export function tracePlan({ width, height, data }: Raster, scale: number, cutoff = 100): Trace {
+export function tracePlan({ width, height, data }: Raster, scale: number, cutoff = 100, precision: 'cm' | 'measure' = 'cm'): Trace {
   if (!Number.isInteger(width) || !Number.isInteger(height) || width < 2 || height < 2 ||
     width > 2400 || height > 2400 || width * height > MAX_PIXELS || data.length !== width * height * 4) {
     throw new Error('图像尺寸无效，请裁剪后重试。')
@@ -33,7 +33,9 @@ export function tracePlan({ width, height, data }: Raster, scale: number, cutoff
     gray[i] = 255 - (255 - light) * data[p + 3] / 255
   }
   const px = (cm: number) => Math.max(1, Math.round(cm / scale))
-  const cm = (pixels: number) => Math.round(pixels * scale)
+  // Do not quantise each wall before fitting scale to known fixture
+  // coordinates. The editable draft always uses integer centimetres.
+  const cm = (pixels: number) => precision === 'measure' ? pixels * scale : Math.round(pixels * scale)
 
   // Detect thick bands supported by multiple long runs. Perpendicular walls, text,
   // dimension lines and furniture strokes generally have too little support.
@@ -44,11 +46,24 @@ export function tracePlan({ width, height, data }: Raster, scale: number, cutoff
     const support = Math.max(12, px(30))
     const required = Math.max(25, px(52))
     const trace: Band[] = []
-    const runs = (index: number, min: number): Run[] => {
+    const runs = (index: number, min: number, depth = 1): Run[] => {
       const spans: Run[] = []
       let start = 0
       for (let u = 0, at = horizontal ? index * width : index; u <= inner; u++, at += stride) {
-        if (u < inner && gray[at] < cutoff) continue
+        if (u < inner) {
+          if (depth === 1) {
+            if (gray[at] < cutoff) continue
+          } else {
+            // A centre pixel may be text, a scale tick or a dimension
+            // line. Only solid cross sections belong to the wall.
+            const across = horizontal ? width : 1
+            let solid = 0
+            for (let j = 0; j < depth; j++) if (gray[at + j * across] < cutoff) solid++
+            // A thinner partition can share an axis with an exterior
+            // wall. Use the median across the band, not its thickest run.
+            if (2 * solid > depth) continue
+          }
+        }
         if (u - start >= min) spans.push({ start, end: u })
         start = u + 1
       }
@@ -60,7 +75,7 @@ export function tracePlan({ width, height, data }: Raster, scale: number, cutoff
       const thickness = v - start
       if (thickness >= Math.max(2, px(4)) && thickness <= px(42)) {
         const center = Math.round((start + v) / 2)
-        const spans = runs(center, Math.max(2, px(8)))
+        const spans = runs(start, Math.max(2, px(8)), thickness)
         if (spans.length) trace.push({ center, thickness, spans })
       }
       start = v + 1
@@ -72,6 +87,10 @@ export function tracePlan({ width, height, data }: Raster, scale: number, cutoff
   const hs = bands(true), vs = bands(false)
   const walls: DraftWall[] = []
   const hints: Hint[] = []
+  // Some plan exports use a thin amber line for doors and thicker
+  // blue lines for windows. A single colour cannot establish that legend.
+  const warm = new Map<DraftOpening, number>()
+  const cool = new Map<DraftOpening, number>()
 
   function extract(line: Band, cross: Band[], horizontal: boolean) {
     const { center, thickness, spans } = line
@@ -88,16 +107,24 @@ export function tracePlan({ width, height, data }: Raster, scale: number, cutoff
       const x = horizontal ? u : v, y = horizontal ? v : u
       return x < 0 || x >= width || y < 0 || y >= height ? 255 : gray[y * width + x]
     }
-    function opening(a: number, b: number): { kind: DraftOpening['kind']; weak: boolean } | undefined {
+    function opening(a: number, b: number): { kind: DraftOpening['kind']; weak: boolean; amber?: number; blue?: number } | undefined {
       const n = b - a
-      let strokes = 0
+      let strokes = 0, amber = 0, blue = 0
       for (let v = -Math.ceil(thickness / 2); v <= thickness / 2; v++) {
-        let marked = 0
-        for (let u = a; u < b; u++) if (value(u, center + v) < 184) marked++
+        let marked = 0, orangeInk = 0, blueInk = 0
+        for (let u = a; u < b; u++) {
+          if (value(u, center + v) >= 184) continue
+          marked++
+          const p = 4 * (horizontal ? (center + v) * width + u : u * width + center + v)
+          const r = data[p], g = data[p + 1], z = data[p + 2]
+          if (r - g >= 28 && g - z >= 22 && r - z >= 75) orangeInk++
+          if (z - g >= 24 && g - r >= 24 && z - r >= 75) blueInk++
+        }
         if (marked > n * 0.7) strokes++
-        if (strokes >= 2) return { kind: 'window', weak: false }
+        if (orangeInk > n * 0.7) amber++
+        if (blueInk > n * 0.7) blue++
       }
-      if (strokes) return { kind: 'window', weak: true }
+      if (strokes) return { kind: 'window', weak: strokes < 2, amber, blue }
       for (const edge of [a, b]) for (const sign of [-1, 1]) {
         for (let u = edge - 2; u <= edge + 2; u++) {
           let marked = 0
@@ -127,7 +154,12 @@ export function tracePlan({ width, height, data }: Raster, scale: number, cutoff
           nearest(a.end) === nearest(b.start))) {
         if (gap >= 30) {
           const match = opening(a.end, b.start)
-          if (match) holes.push({ kind: match.kind, offset: cm(a.end) - cm(spans[start].start), width: cm(b.start) - cm(a.end) })
+          if (match) {
+            const hole = { kind: match.kind, offset: cm(a.end) - cm(spans[start].start), width: cm(b.start) - cm(a.end) }
+            holes.push(hole)
+            if (match.amber && match.amber >= 2 && match.amber <= thickness * 0.45 && !match.blue) warm.set(hole, match.amber)
+            if (match.blue && match.blue >= 2 && !match.amber) cool.set(hole, match.blue)
+          }
           if (!match || match.weak) {
             hints.push({ ...segment(cm(a.end), cm(b.start)), cause: match ? 'weakOpening' : 'gap' })
             if (hints.length > 500) throw new Error('间断过多，请遮盖干扰区域或先裁剪图纸。')
@@ -150,6 +182,12 @@ export function tracePlan({ width, height, data }: Raster, scale: number, cutoff
 
   for (const h of hs) extract(h, vs, true)
   for (const v of vs) extract(v, hs, false)
+  const openings = walls.flatMap(w => w.openings)
+  const windowStroke = Math.max(0, ...openings.map(o => cool.get(o) ?? 0))
+  for (const o of openings) {
+    const stroke = warm.get(o)
+    if (stroke && windowStroke >= stroke * 1.4) o.kind = 'door'
+  }
   // A doorway terminating right at a corner can erase the last piece of a
   // separator. Only extend a dangling wall to a matching *end* of another
   // wall. Flag the result for review instead of inferring more partitions.

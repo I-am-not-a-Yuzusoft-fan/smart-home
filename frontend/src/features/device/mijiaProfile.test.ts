@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Item, ItemType, MijiaCloudDevice, MijiaDeviceProfile } from '../../api/client.ts'
-import { bindingTargets, compatibleMijiaType, filterMijiaDevices, profilePlacement, validLanIp } from './mijiaQr.ts'
+import { bindingTargets, compatibleMijiaType, existingMijiaDevice, filterMijiaDevices, profilePlacement, validLanIp } from './mijiaQr.ts'
 
 const catalog: ItemType = {
   key: 'mijia_desk_lamp',
@@ -75,6 +75,16 @@ describe('米家扫码和摆放', () => {
     expect(bindingTargets(rows, found, { ...catalog, driver: 'simulator' })).toEqual([])
     expect(bindingTargets(rows, { ...found, profile: undefined }, catalog)).toEqual([])
     expect(bindingTargets(rows, undefined, catalog)).toEqual([])
+  })
+  it('同一设备只认米家实例，旧模拟器或家具上的同名属性不会占用扫码结果', () => {
+    const bound = { ...item, attrs: { binding: { deviceId: found.deviceId } } }
+    const old = [{ ...bound, typeKey: 'desk_lamp' }, { ...bound, kind: 'furniture' as const }]
+    expect(existingMijiaDevice(old, found)).toBeUndefined()
+    expect(existingMijiaDevice([...old, bound], found)).toBe(bound)
+    expect(existingMijiaDevice([bound], found, bound.id)).toBeUndefined()
+    const sensor = { ...bound, typeKey: 'mijia_sensor_th' }
+    expect(existingMijiaDevice([sensor], found)).toBe(sensor)
+    expect(existingMijiaDevice([item], { ...found, deviceId: '' })).toBeUndefined()
   })
   it('区分桌面、落地、吸顶和墙装，未知型号不猜', () => {
     expect(profilePlacement(table)).toMatch(/地面.*桌/)

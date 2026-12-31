@@ -138,6 +138,11 @@ func (p *placementScene) room(hash string, x, y float64) (control.Ring, bool) {
 // skip holds members of the same moving group. Test the group against the
 // fixed scene, never against stale copies of its own members.
 func (p *placementScene) blocker(m furnitureMove, x, y float64, skip map[uuid.UUID]bool) string {
+	return p.checkFootprint(m, x, y, skip, false)
+}
+
+// A floor request must not inherit the stacking exception from any table.
+func (p *placementScene) checkFootprint(m furnitureMove, x, y float64, skip map[uuid.UUID]bool, onFloor bool) string {
 	b := footprintOf(m.box)
 	b.x, b.y = x, y
 	if x < 0 || y < 0 || x > maxCoordinate || y > maxCoordinate {
@@ -161,7 +166,7 @@ func (p *placementScene) blocker(m furnitureMove, x, y float64, skip map[uuid.UU
 			continue
 		}
 		// A lamp may stand on the desk, but an appliance of the same size cannot.
-		if carries(o, m) || carries(m, o) {
+		if (!onFloor && carries(o, m)) || carries(m, o) {
 			continue
 		}
 		return "会与「" + o.Name + "」重叠"
@@ -187,7 +192,8 @@ func validRelation(r string) bool {
 // Candidate ordering is deterministic across preview and commit. Sample
 // the room as well as exact edge/anchor positions. The bound never grows
 // with the map resolution. A blocked corner must stay a blocked corner.
-func (p *placementScene) findSpace(r control.Ring, m furnitureMove, anchor *furnitureMove, relation string, againstWall bool) (float64, float64, bool) {
+func (p *placementScene) findSpace(r control.Ring, m furnitureMove, anchor *furnitureMove, in moveRequest) (float64, float64, bool) {
+	relation, againstWall := in.Relation, in.AgainstWall
 	if !validRelation(relation) || len(r.Points) < 3 {
 		return 0, 0, false
 	}
@@ -202,7 +208,7 @@ func (p *placementScene) findSpace(r control.Ring, m furnitureMove, anchor *furn
 		return 0, 0, false
 	}
 	// An existing lamp can slide along its desk without jumping to the floor.
-	if anchor != nil && carries(*anchor, m) && !againstWall && (relation == "left" || relation == "right") {
+	if !in.OnFloor && anchor != nil && carries(*anchor, m) && !againstWall && (relation == "left" || relation == "right") {
 		x, y := anchor.FromX, anchor.FromY
 		ax, _, bx, _ := itemAABB(anchor.box)
 		delta := max(0, (bx-ax)/4-hw/2)
@@ -306,7 +312,7 @@ func (p *placementScene) findSpace(r control.Ring, m furnitureMove, anchor *furn
 		return 0
 	})
 	for _, v := range spots {
-		if _, _, dist := nearestRing(v.x, v.y, r); dist > 0 || p.blocker(m, v.x, v.y, nil) != "" {
+		if _, _, dist := nearestRing(v.x, v.y, r); dist > 0 || p.checkFootprint(m, v.x, v.y, nil, in.OnFloor) != "" {
 			continue
 		}
 		if againstWall {

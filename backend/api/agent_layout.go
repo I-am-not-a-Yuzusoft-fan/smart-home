@@ -139,7 +139,7 @@ func (a *agentRequest) prepareLayout(plan agentPlan) (*agentLayout, error) {
 	names := map[string]bool{}
 	var keys []string
 	for _, i := range plan.Items {
-		if mijiaIdentityType(i.Type) {
+		if requiresMijiaBinding(i.Type) {
 			return nil, agentInvalid(identityRequiresScan)
 		}
 		if !validLabel(i.Name, 48) || !validLabel(i.Type, 64) || strings.Contains(i.Type, ":") || names[i.Name] || math.Abs(i.X) > 5500 || math.Abs(i.Y) > 5500 || math.Abs(i.Rotation) > 360 ||
@@ -162,15 +162,18 @@ func (a *agentRequest) prepareLayout(plan agentPlan) (*agentLayout, error) {
 			return nil, agentInvalid("已有同名物品，请在 JSON 中改名或移除重复项。不会覆盖原设备。")
 		}
 	}
-	rows, err := a.tx.Query(a.ctx, `SELECT key,kind,default_width,default_depth,mount,capabilities,capabilities_version FROM item_type WHERE key=ANY($1::text[]) FOR SHARE`, keys)
+	rows, err := a.tx.Query(a.ctx, `SELECT key,kind,default_width,default_depth,mount,capabilities,capabilities_version,driver FROM item_type WHERE key=ANY($1::text[]) FOR SHARE`, keys)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var t ItemType
-		if err = rows.Scan(&t.Key, &t.Kind, &t.DefaultWidth, &t.DefaultDepth, &t.Mount, &t.Capabilities, &t.CapabilitiesVersion); err != nil {
+		if err = rows.Scan(&t.Key, &t.Kind, &t.DefaultWidth, &t.DefaultDepth, &t.Mount, &t.Capabilities, &t.CapabilitiesVersion, &t.Driver); err != nil {
 			return nil, err
+		}
+		if t.requiresMijiaBinding() {
+			return nil, agentInvalid(identityRequiresScan)
 		}
 		l.types[store.PublicTypeKey(a.ctx, t.Key)] = t
 	}

@@ -25,7 +25,7 @@ export type AgentItem = {
   lamp: boolean; memo: Memo; habit?: Habit; due: boolean; done: boolean
 }
 export type Dashboard = {
-  routines?:Routine[]; notices?:DotNotice[]
+  routines?:Routine[]; publishedRoutineId?:string; notices?:DotNotice[]
   entries?: Entry[]
   revision: number; tools: Tools; zone: string; now: string; learningSince?: string; items: AgentItem[]
 }
@@ -66,7 +66,7 @@ export type SuggestedItem = AgentItemDraft & {
   matchedOpening: boolean
 }
 export type SpatialRelation='beside'|'center'|'left'|'right'|'above'|'below'|'topLeft'|'topRight'|'bottomLeft'|'bottomRight'
-export type MoveRequest={itemId:string;dx:number;dy:number;ontoId?:string;nearId?:string;roomHash?:string;relation?:SpatialRelation;againstWall?:boolean}
+export type MoveRequest={itemId:string;dx:number;dy:number;ontoId?:string;nearId?:string;roomHash?:string;relation?:SpatialRelation;againstWall?:boolean;onFloor?:boolean}
 export type FurnitureMove={id:string;name:string;typeKey:string;fromX:number;fromY:number;x:number;y:number;rotation:number;roomName?:string;roomHash?:string}
 export type MovePreview=(Ticket & {moves:FurnitureMove[]}) | {unchanged:string}
 export type RoomSpec = {

@@ -70,6 +70,15 @@ const counterclockwise = /逆时针|左转|(?:向|往|朝)左|\b(?:left|counter[
 const clockwise = /顺时针|右转|(?:向|往|朝)右|\b(?:right|clockwise|cw)\b/
 const absolute = /(?:(?:转|朝向|角度|调|设|设置|调整)\s*(?:到|至|成|为|是)|\bto)\s*$/
 
+// Preserve the noun phrase when deciding whether a turn is a continuation
+// ("再转九十度") or describes a new object ("把过滤空气的那台转九十度").
+export function rotationSubject(text: string) {
+  return text
+    .normalize('NFKC')
+    .replace(angle, '')
+    .replace(/(?:顺|逆)时针|旋转|转动|转(?:到|至|成|为)?|角度|朝向|rotate|turn|(?:counter)?clockwise/gi, '')
+}
+
 export function requestedRotation(text: string, current: number): number | undefined {
   const s = text.normalize('NFKC').toLowerCase()
   if (!Number.isFinite(current) || !rotation.test(s) || unclear.test(s) || unclearEnglish.test(s)) return

@@ -1,28 +1,46 @@
-import { useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { ChevronDown, Paperclip, ScanEye, Undo2, X } from 'lucide-react'
 import type { AssistantScope } from './AgentProvider.tsx'
 import type { ChatRoute } from '../mascot/ChatModels.tsx'
 import { describeItem, type Attachment } from './editorActions.ts'
 import { inferInput, thumbnail } from './inference.ts'
 import { toast } from 'sonner'
+import { supportGraph } from './sceneReferences'
+import type { WorkFocus } from './workMemory'
+import { isTableObject } from '../plan/tabletop'
 
 type Props = {
   scope: AssistantScope
   route: ChatRoute
+  focus?: WorkFocus
   input: string
   disabled: boolean
-  reviewCanvas:()=>void
+  reviewCanvas: () => void
   send: (text: string, attachment?: Attachment) => void
   open: (tool: 'trace' | 'memory') => void
 }
 
-export default function EditorToolbar({ scope: s, route, input, disabled, send, open,reviewCanvas }: Props) {
+export default function EditorToolbar({ scope: s, route, focus, input, disabled, send, open, reviewCanvas }: Props) {
   const [menu, setMenu] = useState(false)
   const chooser = useRef<HTMLInputElement>(null)
   const scanner = useRef<HTMLInputElement>(null)
   const [image, setImage] = useState<{ jpeg: string; original: File }>()
   const selected = s.selected
+  const supports = useMemo(() => supportGraph(s.items, new Map(s.types.map((t) => [t.key, t]))), [s.items, s.types])
+  const base = selected && s.items.find((i) => i.id === supports.get(selected.id))
+  const discussed =
+    route.direct && route.canvas && focus && focus.id !== selected?.id && (!selected || selected.id === focus.selection)
+      ? s.items.find((i) => i.id === focus.id)
+      : undefined
   const type = s.types.find((t) => t.key === selected?.typeKey)
+  const placement =
+    selected && type?.mount === 'floor' && isTableObject(selected.typeKey)
+      ? base
+        ? '在「' + base.name + '」桌面上'
+        : supports.get(selected.id) === null
+          ? '桌面重叠，位置待核对'
+          : '在地面上'
+      : undefined
   const wallIndex = s.plan.walls.findIndex((w) => w.id === s.selectedWall)
   const wall = s.plan.walls[wallIndex]
   const room = s.plan.rooms.find((r) => r.hash === s.selectedRoom)
@@ -81,11 +99,20 @@ export default function EditorToolbar({ scope: s, route, input, disabled, send, 
           工具
           <ChevronDown size={12} />
         </button>
-        {route.direct&&route.canvas&&route.target?.vision&&(
-          <button type="button" title="预览当前二维画布，确认后发送给所选模型复核"
-            disabled={disabled||!s.canEdit} onClick={()=>{setMenu(false);setImage(undefined);reviewCanvas()}}
-            className="inline-flex shrink-0 items-center gap-0.5 rounded-md px-1 py-1 text-accent hover:bg-accent-soft disabled:opacity-50">
-            <ScanEye size={13}/>看画布
+        {route.direct && route.canvas && route.target?.vision && (
+          <button
+            type="button"
+            title="预览当前二维画布，确认后发送给所选模型复核"
+            disabled={disabled || !s.canEdit}
+            onClick={() => {
+              setMenu(false)
+              setImage(undefined)
+              reviewCanvas()
+            }}
+            className="inline-flex shrink-0 items-center gap-0.5 rounded-md px-1 py-1 text-accent hover:bg-accent-soft disabled:opacity-50"
+          >
+            <ScanEye size={13} />
+            看画布
           </button>
         )}
         {s.canUndo && (
@@ -123,11 +150,24 @@ export default function EditorToolbar({ scope: s, route, input, disabled, send, 
               ))}
             </select>
           )}
+          {discussed && (
+            <button
+              type="button"
+              className="flex w-full min-w-0 items-center gap-2 rounded-md bg-accent-soft px-1.5 py-1 text-left text-accent hover:underline disabled:opacity-60"
+              disabled={disabled}
+              aria-label={'定位对话中的' + discussed.name}
+              onClick={() => s.inspect(discussed.id)}
+            >
+              <span className="min-w-0 flex-1 truncate">正在说 · {describeItem(s, discussed)}</span>
+              <span className="shrink-0">在画布定位</span>
+            </button>
+          )}
           {selected ? (
             <p className="max-h-12 overflow-auto leading-relaxed text-text-secondary" aria-label="选中物品详情">
-              {describeItem(s, selected)} · {type?.name} · {type?.defaultWidth} × {type?.defaultDepth} 厘米 · 坐标 (
-              {+selected.x.toFixed(1)}, {+selected.y.toFixed(1)}) · {selected.rotation}° {selected.wallId ? '挂墙' : ''}{' '}
-              {type?.capabilities.map((c) => c.name).join('、')}
+              {describeItem(s, selected)}
+              {placement ? ' · ' + placement : ''} · {type?.name} · {type?.defaultWidth} × {type?.defaultDepth} 厘米 ·
+              坐标 ({+selected.x.toFixed(1)}, {+selected.y.toFixed(1)}) · {selected.rotation}°{' '}
+              {selected.wallId ? '挂墙' : ''} {type?.capabilities.map((c) => c.name).join('、')}
             </p>
           ) : wall ? (
             <p aria-label="选中墙体详情">
@@ -188,7 +228,7 @@ export default function EditorToolbar({ scope: s, route, input, disabled, send, 
             <X size={16} />
           </button>
           <strong>发送给 {route.target.model}</strong>
-          <p>仅发送下方缩略图和文字。{!input.trim() && "原图留在本机核对墙线。"}识别通过后会直接绘制，可撤回。</p>
+          <p>仅发送下方缩略图和文字。{!input.trim() && '原图留在本机核对墙线。'}识别通过后会直接绘制，可撤回。</p>
           <img
             className="max-h-48 w-full object-contain"
             alt="即将发送的缩略图"

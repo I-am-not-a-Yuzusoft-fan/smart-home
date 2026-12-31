@@ -7,13 +7,14 @@ import { editorSession, type Attachment, type EditorReview } from '../agent/edit
 import { BindingCard } from '../agent/BindingCard'
 import { bindingSummary, type ScanRequest } from '../agent/bindingIntent'
 import { capturePlanGuard } from '../../api/planSession'
-import { editorTurn, type Offer } from '../agent/editorTurn.ts'
+import { editorTurn, type Offer, type RequestHints } from '../agent/editorTurn.ts'
 import { decodeFocus, type WorkFocus } from '../agent/spatialIntent.ts'
 import { isAgentUndo } from '../agent/movement.ts'
+import { withdrawnRequest, withdrawalNotice } from '../agent/spokenTurn'
 import { editorContext } from '../agent/editorContext.ts'
-import { useThread, safeLines, contextTurns } from './sessionChat.ts'
+import { useThread, safeLines, contextTurns, recentTurns } from './sessionChat.ts'
 import { randomId } from '../../lib/randomId.ts'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useAssistantScope } from '../agent/AgentProvider.tsx'
 import { lazy, Suspense } from 'react'
 import {
@@ -170,6 +171,7 @@ export default function ButlerPanel({
   const [reviewEdit, setReviewEdit] = useState<EditorReview & { session: number; prompt: string }>()
   const [binding, setBinding] = useState<{
     request: ScanRequest
+    imported?: ScanRequest[]
     current: () => boolean
     session: number
     opening: boolean
@@ -220,10 +222,16 @@ export default function ButlerPanel({
     scope.openMijiaBinding({
       itemId: request.itemId,
       typeKey: request.typeKey,
+      point: request.point,
       onFinish: (item, online) => {
         if (bindingActive.current !== request) return
         bindingActive.current = undefined
-        setBinding(undefined)
+        const rest = item && binding.imported?.filter((entry) => entry !== request)
+        setBinding(
+          rest?.length
+            ? { request: rest[0], imported: rest, current: capturePlanGuard(), session: route.session, opening: false }
+            : undefined,
+        )
         if (item) remember({ id: item.id, selection: item.id })
         append(bindingSummary(item, online))
       },
@@ -293,6 +301,30 @@ export default function ButlerPanel({
 
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
+  // The message pane is remounted after restoring a session or leaving a
+  // preview. The messages themselves need not have changed in either case.
+  const attachLog = useCallback((el: HTMLDivElement | null) => {
+    listRef.current = el
+    if (!el) return
+    el.scrollTop = el.scrollHeight
+    // A card or mobile keyboard can shrink the pane after the receipt
+    // rendered. Keep the last line visible unless reading older messages.
+    if (typeof ResizeObserver === 'undefined') return
+    let atBottom = true
+    const track = () => {
+      atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 8
+    }
+    const resize = new ResizeObserver(() => {
+      if (atBottom) el.scrollTop = el.scrollHeight
+    })
+    el.addEventListener('scroll', track)
+    resize.observe(el)
+    return () => {
+      resize.disconnect()
+      el.removeEventListener('scroll', track)
+      if (listRef.current === el) listRef.current = null
+    }
+  }, [])
   const [importing, setImporting] = useState(false)
   const folderInputRef = useRef<HTMLInputElement>(null)
 
@@ -302,7 +334,7 @@ export default function ButlerPanel({
     setReviewedId(undefined)
   }, [thread])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (open && listRef.current) {
       listRef.current.scrollTop = listRef.current.scrollHeight
     }
@@ -351,6 +383,25 @@ export default function ButlerPanel({
     )
       return
     if (models.review || models.loading) return
+    // A withdrawal ends a proposal, not the chat or an existing routine.
+    // Intercept before sending attachments, selecting tools or contacting a provider.
+    const original = revising ?? text
+    if (withdrawnRequest(original)) {
+      pendingPlacement.current = undefined
+      remember(undefined)
+      setPreviewQuestion(undefined)
+      setReviewedId(undefined)
+      setShot(undefined)
+      setInput('')
+      setMessages((prev) => [
+        ...prev.map((m) =>
+          m.parseResult && !m.cancelled && !m.executed ? { ...m, cancelled: true, outcome: '已收回这次请求。' } : m,
+        ),
+        { id: randomId(), role: 'user', text: original, createdAt: Date.now() },
+        { id: randomId(), role: 'assistant', text: withdrawalNotice, createdAt: Date.now() },
+      ])
+      return
+    }
     const checkHome = !image && !revising && !attachments && !clarifyItemId && !!scope && isHomeCheck(text)
     const direct = route.direct && canUseModel && !checkHome
     if (direct && (!route.target?.configured || clarifyItemId || approvedQuestion)) {
@@ -443,7 +494,19 @@ export default function ButlerPanel({
         remember(undefined)
         const result = await editor.attach(attachments, text)
         if (!task.signal.aborted) {
-          append(result)
+          if (typeof result === 'string') append(result)
+          else {
+            append(result.notice)
+            if (result.scans.length && scope.openMijiaBinding) {
+              setBinding({
+                request: result.scans[0],
+                imported: result.scans,
+                current: capturePlanGuard(),
+                session: route.session,
+                opening: false,
+              })
+            } else if (result.scans.length) append('当前账户无法接入米家，请让本家庭管理员在素材库中扫码。')
+          }
         }
         return
       }
@@ -468,7 +531,7 @@ export default function ButlerPanel({
         setInput(text)
         return
       }
-      const send = async (hints: { focusItem?: number; toolFeedback?: string } = {}) => {
+      const send = async (hints: RequestHints = {}) => {
         if (permissions.allowExternalLLM) {
           waitingModel.current = task
           setSendingMode('external')
@@ -507,7 +570,7 @@ export default function ButlerPanel({
         const result = await editorTurn({
           scope,
           text,
-          history: turns,
+          history: recentTurns(messages),
           session: String(route.session),
           signal: task.signal,
           focus,
@@ -990,7 +1053,12 @@ export default function ButlerPanel({
             {/* 主体内容 */}
             {tab === 'chat' ? (
               <>
-                <div ref={listRef} className="flex-1 space-y-3 overflow-y-auto p-3 text-xs">
+                <div
+                  ref={attachLog}
+                  role="log"
+                  aria-label="智能助手对话记录"
+                  className="flex-1 space-y-3 overflow-y-auto p-3 text-xs"
+                >
                   {messages.length === 0 ? (
                     <div className="rounded-lg border border-dashed border-border-default bg-bg-app/60 p-3 text-text-secondary">
                       <div className="mb-1.5 flex items-center gap-1.5 font-medium text-text-primary">
@@ -1301,13 +1369,17 @@ export default function ButlerPanel({
                 {binding && (
                   <BindingCard
                     request={binding.request}
+                    choices={binding.imported}
+                    select={(request) => {
+                      if (!bindingActive.current) setBinding({ ...binding, request })
+                    }}
                     available={scope?.user.mijiaAvailable}
                     waiting={binding.opening}
                     open={openBinding}
                     cancel={() => {
                       if (bindingActive.current) return
                       setBinding(undefined)
-                      append(bindingSummary())
+                      append(binding.imported ? '已跳过待扫码的设备，其他导入结果保持不变。' : bindingSummary())
                     }}
                   />
                 )}
@@ -1352,6 +1424,7 @@ export default function ButlerPanel({
                       )}
                       scope={scope}
                       route={route}
+                      focus={focus}
                       input={input}
                       disabled={sending || !!executingId || !!pending || models.review}
                       open={setTool}

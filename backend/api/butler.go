@@ -16,6 +16,7 @@ import (
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/api/gen"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/control"
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/homeharness"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/policy"
 	itemstore "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 )
@@ -259,6 +260,7 @@ func (s *Server) ProbeButler(w http.ResponseWriter, r *http.Request, params gen.
 }
 
 type butlerParseRequest struct {
+	PlacementContext   *placementContext `json:"placementContext,omitempty"`
 	FocusItem          int               `json:"focusItem,omitempty"`
 	ToolFeedback       string            `json:"toolFeedback,omitempty"`
 	CanvasImage        string            `json:"canvasImage,omitempty"`
@@ -315,7 +317,7 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, gen.UNAUTHENTICATED, "未登录")
 		return
 	}
-	if req.FullEditor && (req.Canvas == nil || !req.ShareDevices) || (req.FocusItem != 0 || req.ToolFeedback != "") && !req.FullEditor {
+	if req.FullEditor && (req.Canvas == nil || !req.ShareDevices) || (req.FocusItem != 0 || req.ToolFeedback != "" || req.PlacementContext != nil) && !req.FullEditor {
 		writeError(w, 403, gen.FORBIDDEN, "本次请求缺少完整的画布授权。")
 		return
 	}
@@ -327,7 +329,7 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, gen.VALIDATIONFAILED, "画布无效或过大，请取消共享后重试。")
 		return
 	}
-	if req.FocusItem != 0 && (req.Canvas.Items == nil || req.FocusItem > len(*req.Canvas.Items)) {
+	if !req.PlacementContext.valid(req.FocusItem, req.Canvas) || req.FocusItem != 0 && (req.Canvas.Items == nil || req.FocusItem > len(*req.Canvas.Items)) {
 		writeError(w, 400, gen.VALIDATIONFAILED, "当前画布没有对应的焦点物品。")
 		return
 	}
@@ -338,6 +340,11 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(conversationID) > 80 {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "conversationId 无效")
+		return
+	}
+	if homeharness.Withdrawn(utterance) {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, 200, noActions("answer", homeharness.WithdrawReply))
 		return
 	}
 	if req.Direct {

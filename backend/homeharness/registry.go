@@ -61,10 +61,16 @@ type Turn struct {
 	resumeLayout bool
 	spatial      bool
 	explaining   bool
+	waiting      bool
 }
 
 func New(tools []string, prompt string) Turn {
 	t := Turn{tools: slices.Clone(tools), prompt: strings.ToLower(strings.TrimSpace(prompt))}
+	if Withdrawn(t.prompt) || awaitingDetails(t.prompt) {
+		t.waiting = true
+		t.tools = slices.DeleteFunc(t.tools, func(tool string) bool { return tool != "reply" })
+		return t
+	}
 	if !strings.HasPrefix(t.prompt, "$") {
 		return t
 	}
@@ -115,6 +121,14 @@ func (t Turn) Instructions() string {
 	var b strings.Builder
 	if t.focusItem > 0 {
 		b.WriteString(focusGuide(t.focusItem))
+	}
+	if t.Waiting() {
+		if Withdrawn(t.prompt) {
+			b.WriteString("\n用户已收回本次请求。只用 reply 回应，不追问，不撤销已有操作，不调用工具。")
+			return b.String()
+		}
+		b.WriteString("\n用户还没说完或已示意暂停。只用 reply 简短回应，保留已经说清的对象，只问还缺的条件。不要猜缺失的参数、执行、复述旧命令或声称已完成。")
+		return b.String()
 	}
 	spatial := t.spatial
 	count := 0

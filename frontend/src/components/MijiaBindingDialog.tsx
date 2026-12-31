@@ -16,6 +16,7 @@ import { bindingComplete, mijiaBindingOf } from '../features/device/binding.ts'
 import {
   bindingTargets,
   compatibleMijiaType,
+  existingMijiaDevice,
   filterMijiaDevices,
   MIJIA_REGIONS,
   MIJIA_UNAVAILABLE,
@@ -46,7 +47,8 @@ type Props = {
   discovery?: MijiaDiscovery
   onClose: () => void
   onBound: (id: string, binding: DeviceBinding) => void
-  onSave: (binding: DeviceBinding) => Promise<void>
+  /** Only the inspector of an existing item supports manual connection. */
+  onSave?: (binding: DeviceBinding) => Promise<void>
 }
 
 export default function MijiaBindingDialog(props: Props) {
@@ -97,7 +99,7 @@ function MijiaFlow({ item, type, discovery, onClose, onBound, onSave }: Props) {
   const probeSeq = useRef(0)
   const inFlight = useRef(0)
   const complete = bindingComplete(binding)
-  const canSave = complete && probe?.ok === true && !testing && !saving && !!item
+  const canSave = complete && probe?.ok === true && !testing && !saving && !!item && !!onSave
   const itemID = item?.id
   const deviceFilter = filterMijiaDevices(qrSession?.devices ?? [], showAllDevices)
   const selected = choice && deviceFilter.visible.includes(choice) ? choice : undefined
@@ -109,10 +111,7 @@ function MijiaFlow({ item, type, discovery, onClose, onBound, onSave }: Props) {
   const identity = selected?.profile?.bindingMode === 'identity'
   const targets = bindingTargets(discovery?.items ?? [], selected, selectedType, discovery?.itemId)
   const target = discovery ? targets.find((t) => t.id === targetId) : item
-  const existing =
-    discovery &&
-    selected &&
-    discovery.items.find((i) => i.id !== discovery.itemId && mijiaBindingOf(i).deviceId === selected.deviceId)
+  const existing = discovery && existingMijiaDevice(discovery.items, selected, discovery.itemId)
   const [placing, setPlacing] = useState(false)
   const [draft, setDraft] = useState<MijiaDraft>()
   const pending = draft ?? (discovery && selectedType ? draftAtDrop(discovery, selectedType) : undefined)
@@ -228,7 +227,7 @@ function MijiaFlow({ item, type, discovery, onClose, onBound, onSave }: Props) {
   }
 
   async function save() {
-    if (!canSave) return
+    if (!canSave || !onSave) return
     setSaving(true)
     setError(null)
     try {
@@ -257,7 +256,7 @@ function MijiaFlow({ item, type, discovery, onClose, onBound, onSave }: Props) {
                 : '扫码后按型号识别用途与安装方式。台灯可放地面或桌面，壁挂机沿墙安装，吸顶灯装在天花板。扫码不会自动添加或绑定设备。'}
             </DialogDescription>
           </DialogHeader>
-          {!!item && (
+          {!!item && !!onSave && (
             <div className="flex gap-1.5 rounded-[var(--radius-sm)] bg-bg-subtle p-1">
               <button
                 type="button"
@@ -452,14 +451,17 @@ function MijiaFlow({ item, type, discovery, onClose, onBound, onSave }: Props) {
                           )}
                           {discovery ? (
                             existing ? (
-                              <p>这台设备已关联「{existing.name}」。如需调整，请在物品详情中核对。</p>
+                              <p>
+                                这台设备已关联「{[existing.roomName, existing.name].filter(Boolean).join(' · ')}
+                                」。如需调整，请在物品详情中核对。
+                              </p>
                             ) : (
                               <>
                                 {discovery.itemId ? (
                                   <p>
                                     {target
                                       ? (mijiaBindingOf(target).deviceId ? '更新同一设备的授权「' : '绑定到「') +
-                                        target.name +
+                                        [target.roomName, target.name].filter(Boolean).join(' · ') +
                                         '」'
                                       : '原物品已绑定或不在当前画布中，请返回核对。'}
                                   </p>

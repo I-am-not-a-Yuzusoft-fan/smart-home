@@ -257,6 +257,107 @@ def run(page):
     undo()
     undo()
     assert not plan()["walls"] and not positions()
+    if os.environ.get("RUN_OPS_EXPORT") == "1":
+        # Use only the demonstration pair from the pinned operations tree.
+        # No network, user files, keys or real scan endpoints are involved.
+        from subprocess import check_output
+
+        source = (
+            "92d6af38de73232468e89dd40c11f65c9efec41e:ops/cloud-deploy/demo-export/"
+        )
+
+        def check_export(png):
+            files = [
+                dict(
+                    name=name,
+                    mimeType=mime,
+                    buffer=check_output(["git", "show", source + name]),
+                )
+                for name, mime in [
+                    (png, "image/png"),
+                    ("demo-items.json", "application/json"),
+                ]
+            ]
+            original = json.loads(files[1]["buffer"])["items"]
+            assert len(original) == 25
+            requests = []
+
+            def outbound(request):
+                if request.url.endswith(
+                    ("/api/butler/parse", "/api/agent/infer", "/commands")
+                ):
+                    requests.append(request.url)
+
+            page.on("request", outbound)
+            with page.expect_file_chooser() as chooser:
+                click("一键导入户型与家具")
+            chooser.value.set_files(files)
+            card = chat.get_by_label("等待设备绑定")
+            expect(card).to_be_visible(timeout=30000)
+            expect(card).to_contain_text("米家智能台灯")
+            inventory = page.request.get("/api/items").json()
+            restored = plan()
+            assert not requests
+            assert (
+                len(restored["walls"]),
+                len(restored["rooms"]),
+                len(restored["openings"]),
+            ) == (10, 6, 12), (
+                len(restored["walls"]),
+                len(restored["rooms"]),
+                len(restored["openings"]),
+            )
+            assert (
+                sorted(o["kind"] for o in restored["openings"])
+                == ["door"] * 6 + ["window"] * 6
+            )
+            expected = {
+                i["name"]: i["typeKey"]
+                for i in original
+                if i["typeKey"] != "mijia_desk_lamp"
+            }
+            assert (
+                len(inventory) == 24
+                and {i["name"]: i["typeKey"] for i in inventory} == expected
+            )
+            xs = [w[k] for w in restored["walls"] for k in ("ax", "bx")]
+            ys = [w[k] for w in restored["walls"] for k in ("ay", "by")]
+            span = (max(xs) - min(xs), max(ys) - min(ys))
+            labels = sorted(r.get("name", "") for r in restored["rooms"])
+            anchored = sum(bool(row.get("wallId")) for row in inventory)
+            print(
+                "Operations import", png, span, labels, "anchored", anchored, flush=True
+            )
+            page.screenshot(path=".cache/legacy-imported.png")
+            click("收起对话")
+            expect(card).not_to_be_visible()
+            page.screenshot(path=f".cache/legacy-{png}")
+            click("展开对话")
+            expect(card).to_be_visible()
+            assert span == (980, 540), span
+            assert set(labels) == {"书房", "主卧", "客厅", "阳台", "厨房", "卫生间"}, (
+                labels
+            )
+            assert anchored >= 5
+            expected_rooms = {
+                i["name"]: i["roomName"] for i in original if i.get("roomName")
+            }
+            assert all(
+                i.get("roomName") == expected_rooms[i["name"]]
+                for i in inventory
+                if i["name"] in expected_rooms
+            )
+            click("跳过待绑定设备")
+            expect(field).to_be_visible()
+            undo()
+            assert not plan()["walls"] and not positions() and not requests
+            page.remove_listener("request", outbound)
+            print(
+                "Operations demo restored 10 walls, 6 rooms, 12 openings and 24 items; one manual scan deferred, undo passed"
+            )
+
+        for png in ("demo-floorplan-clean.png", "demo-floorplan.png"):
+            check_export(png)
     def pick_sample():
         click("更多工具")
         with page.expect_file_chooser() as chooser:
@@ -341,12 +442,107 @@ def run(page):
     click("确认发布")
     expect(chat.get_by_text(re.compile("已发布 · 回家流程"))).to_be_visible()
     assert stored()[0]["actions"][0]["minute"]==1080
-    scenes=page.get_by_label("我的 Dot 定时任务",exact=True)
+    scenes = page.get_by_label("我的 Dot 定时任务", exact=True)
     expect(scenes).to_contain_text("回家流程")
     expect(scenes).to_contain_text("18:00")
+    publication = stored()
+    assert len(publication) == 1
+    # Return to the same thread after an unrelated mode switch. A bogus
+    # model ACK or a wrong action does not become a replacement ticket.
+    click("智能助手")
+    click("Dot")
+    dot_send("把刚才的改到晚上九点")
+    expect(chat.get_by_text(re.compile("改变了你没有指定"))).to_be_visible()
+    expect(card).to_have_count(0)
+    expect(chat.get_by_text(re.compile("模型虚构"))).to_have_count(0)
+    assert stored() == publication
+    dot_send("把刚才的改到，呃……")
+    expect(chat.get_by_text(re.compile("回家流程要改到几点"))).to_be_visible()
+    expect(card).to_have_count(0)
+    assert stored() == publication
+    click("智能助手")
+    click("Dot")
+    with page.expect_request("**/api/agent/infer") as editing:
+        dot_send("嗯，那就晚上八点吧")
+    assert editing.value.post_data_json["prompt"] == "嗯，那就晚上八点吧"
+    assert editing.value.post_data_json["editingRoutineId"] == publication[0]["id"]
+    expect(card).to_contain_text("替换原任务")
+    expect(card).to_contain_text("20:00")
+    expect(card).to_contain_text("工作日")
+    expect(card).to_contain_text("回家流程")
+    assert stored() == publication
+    with page.expect_response("**/api/agent/dot/routines") as revised:
+        click("确认发布")
+    assert revised.value.ok
+    expect(scenes).to_contain_text("20:00")
+    row = stored()
+    assert len(row) == 1 and row[0]["id"] != publication[0]["id"]
+    assert revised.value.json()["publishedRoutineId"] == row[0]["id"]
+    assert row[0]["actions"] == [{**publication[0]["actions"][0], "minute": 1200}]
+    assert row[0]["repeat"] == "weekdays"
+
+    # A natural-language lifecycle command targets a receipt (or one exact
+    # title). It still needs a human decision and an actual server response.
+    # Exercise a change of mind during a destructive review on a phone.
+    dot_send("删除刚才的任务")
+    expect(card).to_contain_text("删除这条任务")
+    expect(card).to_contain_text("20:00")
+    assert stored() == row
+    page.set_viewport_size({"width": 320, "height": 568})
+    reachable(card.get_by_role("button", name="确认删除", exact=True), 320, 568)
+
+    def model_fits(select):
+        return select.evaluate("""el => {
+            const style = getComputedStyle(el)
+            const c = document.createElement('canvas').getContext('2d')
+            c.font = [style.fontWeight, style.fontSize, style.fontFamily].join(' ')
+            const label = el.selectedOptions[0].text
+            return c.measureText(label).width + parseFloat(style.paddingLeft) + 20 <= el.clientWidth
+        }""")
+
+    assert model_fits(models), "Selected model label cropped on small phone"
+    assert model_fits(providers), "Provider label cropped on small phone"
+    card.get_by_label("补充修改要求").fill("改为暂停")
+    expect(card.get_by_role("button", name="确认删除")).to_be_disabled()
+    click("修改方案")
+    expect(card).to_contain_text("暂停这条任务")
+    assert stored() == row
+    reachable(card.get_by_role("button", name="确认暂停", exact=True), 320, 568)
+    page.screenshot(path=".cache/dot-manage-mobile.png")
+    page.set_viewport_size({"width": 1366, "height": 860})
+    with page.expect_response("**/api/agent/dot/routines") as stopped:
+        click("确认暂停")
+    assert stopped.value.ok
+    assert stopped.value.request.post_data_json["op"] == "pause"
+    assert stopped.value.request.post_data_json["id"] == row[0]["id"]
+    expect(scenes).to_contain_text("已暂停")
+    assert stored()[0]["paused"]
+    dot_send("恢复刚才的任务")
+    expect(card).to_contain_text("重新启用")
+    click("拒绝")
+    assert stored()[0]["paused"]
+    dot_send("恢复刚才的任务")
+    expect(card).to_contain_text("重新启用")
+    with page.expect_response("**/api/agent/dot/routines") as restarted:
+        click("确认发布")
+    assert restarted.value.ok
+    expect(scenes).to_contain_text("已发布")
+    after_resume = stored()
+    assert len(after_resume) == 1 and not after_resume[0]["paused"]
+    assert after_resume[0]["actions"] == row[0]["actions"]
+    assert after_resume[0]["id"] != row[0]["id"]
+    dot_send("先暂停刚才的任务")
+    expect(card).to_contain_text("暂停这条任务")
+    click("拒绝")
+    assert stored() == after_resume
+    print(
+        "Dot lifecycle: withdraw, delete-to-pause, decline, restore and receipt renewal passed"
+    )
+
     def task_button(label):
-        scenes.get_by_role("button",name=label,exact=True).click()
+        scenes.get_by_role("button", name=label, exact=True).click()
         expect(chat).to_be_visible()
+
     task_button("暂停任务")
     expect(scenes).to_contain_text("已暂停")
     assert stored()[0]["paused"]
@@ -360,11 +556,11 @@ def run(page):
     assert not stored()[0]["paused"]
     click("定时任务")
     click("暂停任务")
-    expect(chat.get_by_text("已暂停",exact=True)).to_be_visible()
+    expect(chat.get_by_text("已暂停", exact=True)).to_be_visible()
     assert stored()[0]["paused"]
     expect(scenes).to_contain_text("已暂停")
     click("核对并恢复")
-    expect(card).to_contain_text("18:00")
+    expect(card).to_contain_text("20:00")
     click("拒绝")
     click("定时任务")
     click("删除任务")
@@ -372,12 +568,40 @@ def run(page):
     expect(chat.get_by_text("0 / 16 个任务")).to_be_visible()
     assert not stored()
     click("返回对话")
+    dot_send("把刚才的改到晚上八点")
+    expect(chat.get_by_text(re.compile("你想修改哪条定时任务"))).to_be_visible()
+    expect(card).to_have_count(0)
+    assert not stored()
+    dot_send("每天9:05关厨房的灯")
+    expect(
+        chat.get_by_text(
+            re.compile("指定的房间|找不到|没有找到|没有.*厨房|未找到|不符|匹配")
+        )
+    ).to_be_visible()
+    expect(card).to_have_count(0)
+    assert not stored()
     toggle.click()
     dot_send("帮我每天9:00关灯")
     expect(card).to_contain_text("09:00")
     expect(card).to_contain_text("关闭")
     click("拒绝")
     assert not stored()
+    dot_send("帮我每天9:00关灯")
+    expect(card).to_contain_text("09:00")
+    click("确认发布")
+    expect(card).to_have_count(0)
+    local_jobs = stored()
+    assert len(local_jobs) == 1
+    dot_send("帮我删掉刚才的任务")
+    expect(card).to_contain_text("删除这条任务")
+    assert stored() == local_jobs
+    with page.expect_response("**/api/agent/dot/routines") as removed:
+        click("确认删除")
+    assert removed.value.ok and removed.value.request.post_data_json["op"] == "remove"
+    assert removed.value.request.post_data_json["id"] == local_jobs[0]["id"]
+    expect(card).to_have_count(0)
+    assert not stored()
+    print("Dot local receipt and confirmed chat deletion passed")
     click("智能助手")
     toggle.click()
     click("开启全程 AI")

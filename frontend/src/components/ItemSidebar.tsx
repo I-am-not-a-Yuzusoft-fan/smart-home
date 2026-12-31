@@ -6,6 +6,7 @@ import { useNow } from '../features/control/useNow.ts'
 import { deviceReady } from '../features/device/binding.ts'
 import { isMijiaSensor } from '../features/device/mijiaIdentity.ts'
 import { isTableLamp } from '../features/plan/tabletop.ts'
+import { planMaterials, type Material } from '../features/plan/materials.ts'
 import { ItemGraphic } from '../features/plan/itemArtwork2d.tsx'
 import type { CanvasTheme } from '../lib/useCanvasTheme.ts'
 import { ItemIcon } from '../lib/icons.tsx'
@@ -31,6 +32,7 @@ type Props = {
   onPreview: (type: ItemType, pointer: PointerEvent) => boolean
   onPlace: (type: ItemType) => void
   onDiscoverMijia?: (pointer?: PointerEvent) => void
+  materialBusy?: boolean
   onDropType: (type: ItemType, pointer: PointerEvent) => void
   onCancelDrag: () => void
   onSelectItem: (id: string, keyboard?: boolean) => void
@@ -53,10 +55,11 @@ export default function ItemSidebar({
   onDropType,
   onPlace,
   onDiscoverMijia,
+  materialBusy = false,
   onCancelDrag,
 }: Props) {
   const drag = useRef<{ pointerId: number; x: number; y: number; button: HTMLButtonElement } | null>(null)
-  const [grab, setGrab] = useState<{ type?: ItemType; x: number; y: number } | null>(null)
+  const [grab, setGrab] = useState<{ material: Material; x: number; y: number } | null>(null)
 
   const cancelDrag = useCallback(() => {
     const current = drag.current
@@ -68,6 +71,10 @@ export default function ItemSidebar({
     setGrab(null)
     onCancelDrag()
   }, [onCancelDrag])
+
+  useEffect(() => {
+    if (materialBusy) cancelDrag()
+  }, [materialBusy, cancelDrag])
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
@@ -87,37 +94,44 @@ export default function ItemSidebar({
 
   // The discovery tile has no catalogue type until the scan returns. Carry
   // only the pointer position and never drop a placeholder into the plan.
-  function materialDrag(type?: ItemType): ButtonHTMLAttributes<HTMLButtonElement> {
-    const choose = () => type ? onPlace(type) : onDiscoverMijia?.()
-    const cancel = (e: {pointerId: number}) => { if (drag.current?.pointerId === e.pointerId) cancelDrag() }
+  function materialDrag(material: Material): ButtonHTMLAttributes<HTMLButtonElement> {
+    if (materialBusy) return { disabled: true, draggable: false }
+    const choose = (pointer?: PointerEvent) => {
+      if (material.action === 'scan') onDiscoverMijia?.(pointer)
+      else if (pointer) onDropType(material.type, pointer)
+      else onPlace(material.type)
+    }
+    const cancel = (e: { pointerId: number }) => {
+      if (drag.current?.pointerId === e.pointerId) cancelDrag()
+    }
     return {
       draggable: false,
-      onClick: e => { if (!e.detail) choose() },
-      onPointerDown: e => {
+      onClick: (e) => {
+        if (!e.detail) choose()
+      },
+      onPointerDown: (e) => {
         if (e.button !== 0 || !e.isPrimary || drag.current) return
         e.preventDefault()
         e.currentTarget.setPointerCapture(e.pointerId)
         drag.current = { pointerId: e.pointerId, x: e.clientX, y: e.clientY, button: e.currentTarget }
       },
-      onPointerMove: e => {
+      onPointerMove: (e) => {
         if (drag.current?.pointerId !== e.pointerId) return
-        const overPlan = type && onPreview(type, e.nativeEvent)
-        setGrab(overPlan ? null : { type, x: e.clientX, y: e.clientY })
+        const overPlan = material.action === 'place' && onPreview(material.type, e.nativeEvent)
+        setGrab(overPlan ? null : { material, x: e.clientX, y: e.clientY })
       },
-      onPointerUp: e => {
+      onPointerUp: (e) => {
         if (drag.current?.pointerId !== e.pointerId) return
         const clicked = Math.hypot(e.clientX - drag.current.x, e.clientY - drag.current.y) <= 6
         cancelDrag()
-        if (clicked) choose()
-        else if (type) onDropType(type,e.nativeEvent)
-        else onDiscoverMijia?.(e.nativeEvent)
+        choose(clicked ? undefined : e.nativeEvent)
       },
       onPointerCancel: cancel,
       onLostPointerCapture: cancel,
     }
   }
 
-  const materials = types.filter((t) => !isMijiaSensor(t.key))
+  const materials = planMaterials(types, !!onDiscoverMijia)
   const namedRooms = useMemo(() => rooms.filter((room) => room.name), [rooms])
   const liveStates = useLiveStore((store) => store.states)
   const nowMs = useNow()
@@ -142,10 +156,19 @@ export default function ItemSidebar({
   return (
     <div className="flex h-full flex-col overflow-y-auto p-3">
       {grab && (
-        <div aria-hidden="true" className="pointer-events-none fixed z-50 flex items-center gap-2 text-xs font-semibold text-text-primary"
-          style={{ left: grab.x - 19, top: grab.y - 15, textShadow: '0 0 3px var(--color-bg-surface)' }}>
-          <span className="h-[30px] w-[38px] opacity-75">{grab.type ? <ItemGraphic type={grab.type} theme={theme} /> : <QrCode className="h-6 w-6" />}</span>
-          {grab.type?.name ?? '米家智能设备'}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed z-50 flex items-center gap-2 text-xs font-semibold text-text-primary"
+          style={{ left: grab.x - 19, top: grab.y - 15, textShadow: '0 0 3px var(--color-bg-surface)' }}
+        >
+          <span className="h-[30px] w-[38px] opacity-75">
+            {grab.material.action === 'scan' ? (
+              <QrCode className="h-6 w-6" />
+            ) : (
+              <ItemGraphic type={grab.material.type} theme={theme} />
+            )}
+          </span>
+          {grab.material.action === 'scan' ? grab.material.name : grab.material.type.name}
         </div>
       )}
       <section className="space-y-2">
@@ -153,47 +176,61 @@ export default function ItemSidebar({
           <h2 className="text-xs font-semibold tracking-wide text-text-secondary">素材库 · 点选或拖入画布</h2>
           <Badge variant="secondary">{materials.length}</Badge>
         </div>
-        {onDiscoverMijia && (
-          <button type="button" {...materialDrag()} data-material="mijia" aria-label="米家智能设备"
-            className="flex w-full cursor-grab touch-pan-y select-none items-center gap-2 rounded-[var(--radius-sm)] border border-accent/25 bg-accent/5 px-2.5 py-2 text-left text-accent hover:bg-accent/10">
-            <QrCode aria-hidden="true" className="h-5 w-5 shrink-0" />
-            <span>
-              <span className="block text-xs font-medium">米家智能设备</span>
-              <span className="block text-[11px] text-text-secondary">点选或拖到画布，扫码识别</span>
-            </span>
-          </button>
-        )}
         <div className="grid gap-1.5">
-          {materials.map((typ) => (
-            <button
-              key={typ.key}
-              type="button"
-              data-material={typ.key}
-              {...materialDrag(typ)}
-              className="group flex cursor-grab touch-pan-y select-none items-center gap-3 px-2.5 py-2 text-left hover:text-accent active:cursor-grabbing"
-              title={`点选输入坐标或拖拽放置「${typ.name}」`}
-            >
-              <span className="pointer-events-none h-8 w-10 shrink-0">
-                <ItemGraphic type={typ} theme={theme} />
-              </span>
-              <div className="min-w-0 flex-1">
-                <span className="block truncate text-xs font-medium text-text-primary">{typ.name}</span>
-                <span className="block truncate text-[10px] text-text-muted">
-                  {typ.kind === 'device' ? '设备' : '家具'} · {typ.defaultWidth}×{typ.defaultDepth}cm
-                  {typ.mount === 'wall' ? ' · 挂墙' : typ.mount === 'ceiling' ? ' · 吸顶' : isTableLamp(typ.key) ? ' · 地面或桌面' : ' · 落地'}
+          {materials.map((material) => {
+            if (material.action === 'scan')
+              return (
+                <button
+                  key={material.action}
+                  type="button"
+                  {...materialDrag(material)}
+                  data-material={material.key}
+                  aria-label={material.name}
+                  className="flex w-full cursor-grab touch-pan-y select-none items-center gap-2 rounded-[var(--radius-sm)] border border-accent/25 bg-accent/5 px-2.5 py-2 text-left text-accent hover:bg-accent/10 disabled:cursor-wait disabled:opacity-50"
+                >
+                  <QrCode aria-hidden="true" className="h-5 w-5 shrink-0" />
+                  <span>
+                    <span className="block text-xs font-medium">{material.name}</span>
+                    <span className="block text-[11px] text-text-secondary">点选或拖到画布，扫码识别</span>
+                  </span>
+                </button>
+              )
+            const typ = material.type
+            return (
+              <button
+                key={'place:' + typ.key}
+                type="button"
+                data-material={typ.key}
+                {...materialDrag(material)}
+                className="group flex cursor-grab touch-pan-y select-none items-center gap-3 px-2.5 py-2 text-left hover:text-accent active:cursor-grabbing disabled:cursor-wait disabled:opacity-50"
+                title={`点选输入坐标或拖拽放置「${typ.name}」`}
+              >
+                <span className="pointer-events-none h-8 w-10 shrink-0">
+                  <ItemGraphic type={typ} theme={theme} />
                 </span>
-              </div>
-              <GripVertical className="h-3.5 w-3.5 shrink-0 text-text-muted/50" />
-            </button>
-          ))}
+                <div className="min-w-0 flex-1">
+                  <span className="block truncate text-xs font-medium text-text-primary">{typ.name}</span>
+                  <span className="block truncate text-[10px] text-text-muted">
+                    {typ.kind === 'device' ? '设备' : '家具'} · {typ.defaultWidth}×{typ.defaultDepth}cm
+                    {typ.mount === 'wall'
+                      ? ' · 挂墙'
+                      : typ.mount === 'ceiling'
+                        ? ' · 吸顶'
+                        : isTableLamp(typ.key)
+                          ? ' · 地面或桌面'
+                          : ' · 落地'}
+                  </span>
+                </div>
+                <GripVertical className="h-3.5 w-3.5 shrink-0 text-text-muted/50" />
+              </button>
+            )
+          })}
         </div>
       </section>
 
       <section className="mt-4 space-y-2 border-t border-border-default pt-4">
         <div className="flex items-center justify-between">
-          <h2 className="text-xs font-semibold tracking-wide text-text-secondary">
-            已放置物品
-          </h2>
+          <h2 className="text-xs font-semibold tracking-wide text-text-secondary">已放置物品</h2>
           <span className="text-[11px] text-text-muted">
             {visibleItems.length}/{items.length}
           </span>

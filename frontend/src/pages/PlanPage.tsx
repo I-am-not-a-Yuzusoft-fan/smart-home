@@ -41,7 +41,8 @@ import ItemSidebar, { type ItemFilters } from '../components/ItemSidebar.tsx'
 import HomekitBindingDialog from '../components/HomekitBindingDialog.tsx'
 import MijiaBindingDialog from '../components/MijiaBindingDialog.tsx'
 import { isMijiaSensor } from '../features/device/mijiaIdentity.ts'
-import { deviceReady, isHomekitType, isMijiaType } from '../features/device/binding.ts'
+import { deviceReady, isHomekitType } from '../features/device/binding.ts'
+import { isDirectMaterial } from '../features/plan/materials.ts'
 import { UnderlayPanel } from '../components/UnderlayPanel.tsx'
 const TypeManager = lazy(() => import('../components/TypeManager.tsx'))
 import {
@@ -383,8 +384,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   const [types, setTypes] = useState<ItemType[]>([])
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null)
   const [revealId, setRevealId] = useState<string>()
-  // 新布放的网络设备先落库，再打开接入对话框；取消则保留为“未接入”。
-  const [bindingItem, setBindingItem] = useState<Item | null>(null)
+  // 米家素材只暂存落点，扫码确认后才由服务端创建具体设备。
   const [mijiaDiscovery, setMijiaDiscovery] = useState<{
     point?: Pt
     scope: string
@@ -651,7 +651,6 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       setGuide({ kind: 'none' })
       setCalibrating(false)
       setCalibPoints([])
-      setBindingItem(null)
       setHomekitBindingItem(null)
       const restored = await load()
       // 被删除后恢复的设备可能已不在 WebSocket 快照内。
@@ -1849,11 +1848,11 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   }
 
   function discoverMijia(pointer?: PointerEvent, request?: Parameters<NonNullable<Workspace['openMijiaBinding']>>[0]) {
-    if (!allowMijia || editBusy || bindingItem || mijiaDiscovery) {
+    if (!allowMijia || editBusy || mijiaDiscovery) {
       request?.onFinish()
       return
     }
-    const point = pointer ? dropPoint(pointer) : undefined
+    const point = pointer ? dropPoint(pointer) : request?.point
     if (point === null) return
     setWorkspaceMode('edit')
     setViewMode('2d')
@@ -1869,9 +1868,10 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   async function placeItem(placement: Placement, name: string) {
     if (effectiveMode !== 'edit' || editBusy) return false
     const { type: typ, x, y, rotation, wallId, wallOffset, blocked } = placement
-    if (isMijiaType(typ) && user.mijiaAvailable === false) {
+    const currentType = typeByKey.get(typ.key)
+    if (!currentType || !isDirectMaterial(currentType)) {
       setPlacing(undefined)
-      discoverMijia()
+      toast.warning(currentType ? '请从「米家智能设备」扫码添加。' : '素材已变更，请重新选择。')
       return false
     }
     if (blocked) {
@@ -1888,8 +1888,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       setSelectedItemId(created.id)
       setSelectedId(null)
       setSelectedRoomHash(null)
-      if (isMijiaType(typ)) setBindingItem(created)
-      else if (isHomekitType(typ)) setHomekitBindingItem(created)
+      if (isHomekitType(typ)) setHomekitBindingItem(created)
       setError(null)
       return true
     } catch (err) {
@@ -2277,11 +2276,10 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
                 onCancelDrag={clearPreview}
                 onDropType={onDropType}
                 onPlace={(type) => {
-                  if (editBusy) return
-                  if (isMijiaType(type) && user.mijiaAvailable === false) discoverMijia()
-                  else setPlacing(type)
+                  if (!editBusy && isDirectMaterial(type)) setPlacing(type)
                 }}
-                onDiscoverMijia={allowMijia && !editBusy ? discoverMijia : undefined}
+                onDiscoverMijia={allowMijia ? discoverMijia : undefined}
+                materialBusy={editBusy}
                 types={types}
                 items={items}
                 rooms={plan.rooms}
@@ -2966,7 +2964,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
         <AccessDialog user={user} items={items} types={types} onClose={() => setShowMembers(false)} onSignedOut={onSignedOut} />
       </Suspense>}
       <Suspense fallback={<p role="status" className="fixed top-16 right-4 z-50 rounded-md bg-bg-surface p-2 text-sm shadow-md">正在打开…</p>}>
-        {showTypes && user.role === 'admin' && <TypeManager onClose={() => setShowTypes(false)} />}
+        {showTypes && user.role === 'admin' && <TypeManager onClose={() => setShowTypes(false)} onTypesChanged={setTypes} />}
         {showShortcuts && <ShortcutHelpDialog open onOpenChange={setShowShortcuts} />}
         {showLogs && <CommandLogSheet open onOpenChange={setShowLogs} items={items} types={types} />}
         {showImportExport && user.role === 'admin' && <ImportExportDialog open onOpenChange={setShowImportExport}
@@ -2991,8 +2989,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
         key={scopeOf(user)}
         mijiaAvailable={user.mijiaAvailable}
         onBound={syncBinding}
-        item={bindingItem}
-        type={bindingItem ? typeByKey.get(bindingItem.typeKey) : undefined}
+        item={null}
         discovery={mijiaDiscovery && allowMijia && mijiaDiscovery.scope === scopeOf(user) ? {
           items, types: typeByKey, plan, scale: viewport.scale, busy: editBusy,
           point: mijiaDiscovery.point, current: mijiaDiscovery.current,
@@ -3014,18 +3011,8 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
           },
         } : undefined}
         onClose={() => {
-          setBindingItem(null)
           setMijiaDiscovery(undefined)
           mijiaDiscovery?.request?.onFinish()
-        }}
-        onSave={async (binding) => {
-          if (!bindingItem) return
-          const saved = await updateItem(bindingItem.id, {
-            attrs: { ...(bindingItem.attrs ?? {}), binding },
-          })
-          setItems((current) => current.map((row) => (row.id === saved.id ? saved : row)))
-          setBindingItem(null)
-          toast.success('设备绑定已保存')
         }}
       />
 

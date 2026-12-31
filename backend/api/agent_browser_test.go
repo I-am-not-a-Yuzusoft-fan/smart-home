@@ -198,6 +198,25 @@ func TestInferenceBrowser(t *testing.T) {
 			return `{"tool":"switch","index":1,"capability":"brightness","value":65}`
 		case strings.Contains(task.Prompt, "光线建议"):
 			return `{"tool":"reply","text":"阅读偏好是暖光。"}`
+		case task.Prompt == "把刚才的改到，呃……":
+			if !strings.Contains(chat.Messages[1].Content, `"editingRoutine"`) || !strings.Contains(chat.Messages[1].Content, `"tools":["reply"]`) {
+				t.Error("a partial edit must ask for the missing detail, with no write tools")
+			}
+			return `{"tool":"reply","text":"回家流程要改到几点？"}`
+		case strings.Contains(task.Prompt, "把刚才的改到") || strings.Contains(task.Prompt, "还是改到") || task.Prompt == "嗯，那就晚上八点吧":
+			if !strings.Contains(chat.Messages[1].Content, `"editingRoutine"`) || !strings.Contains(chat.Messages[1].Content, `"minute":1080`) || strings.Contains(chat.Messages[1].Content, `"editingRoutineId"`) || strings.Contains(chat.Messages[1].Content, `"switch"`) {
+				t.Error("expected one restricted revision, no ID and no immediate control")
+			}
+			on := true
+			if task.Prompt == "嗯，那就晚上八点吧" && !strings.Contains(input, "回家流程要改到几点") {
+				t.Error("lost the last clarification after switching views")
+			}
+			if strings.Contains(task.Prompt, "九点") {
+				on = false
+			}
+			return fmt.Sprintf(`{"tool":"routine","routine":{"title":"模型擅自改名","repeat":"weekdays","actions":[{"index":1,"on":%t,"minute":1200}]},"text":"模型虚构已发布"}`, on)
+		case strings.Contains(task.Prompt, "厨房的灯"):
+			return `{"tool":"routine","routine":{"title":"厨房关灯","repeat":"daily","actions":[{"index":1,"on":false,"minute":545}]},"text":"模型虚构已发布"}`
 		case strings.Contains(task.Prompt, "帮我配置一套5回家流程") || strings.Contains(task.Prompt, "修改定时流程"):
 			repeat, minute := "daily", 1020
 			if strings.Contains(task.Prompt, "改成工作日六点") {

@@ -11,6 +11,8 @@ import {
   type CapabilityType,
   type ItemType,
 } from '../api/client.ts'
+import { requiresMijiaBinding } from '../features/device/mijiaIdentity.ts'
+import { isDirectMaterial } from '../features/plan/materials.ts'
 import CapabilityForm, {
   defaultCapabilityValues,
   type CapabilityValues,
@@ -118,14 +120,14 @@ function cleanCapability(capability: DraftCapability): Capability {
   return out
 }
 
-type Props = { onClose: () => void }
+type Props = { onClose: () => void; onTypesChanged: (types: ItemType[]) => void }
 
 /**
  * 管理员类型工作台：内置类型清单 + 新建/编辑/删除 + 能力项编辑 + 动态表单预览。
  *
  * 它是 T7 家具库的数据来源；T6 不在这里做布放。
  */
-export default function TypeManager({ onClose }: Props) {
+export default function TypeManager({ onClose, onTypesChanged }: Props) {
   const [types, setTypes] = useState<ItemType[]>([])
   const [loading, setLoading] = useState(true)
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
@@ -149,10 +151,12 @@ export default function TypeManager({ onClose }: Props) {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [onClose, pendingConfirm])
 
-  async function refresh(selectKey?: string) {
+  async function refresh(selectKey?: string, changed = false) {
     setLoading(true)
     try {
-      const next = await listItemTypes()
+      const allTypes = await listItemTypes()
+      if (changed) onTypesChanged(allTypes)
+      const next = allTypes.filter(isDirectMaterial)
       setTypes(next)
       setError(null)
       if (selectKey) {
@@ -273,6 +277,9 @@ export default function TypeManager({ onClose }: Props) {
   }, [defaultPreview, draft.capabilities, previewOverrides])
 
   function buildInput() {
+    if (requiresMijiaBinding(draft.key.trim())) {
+      throw new Error('此类型由米家扫码识别，请使用其他类型 key。')
+    }
     const width = Number(draft.defaultWidth)
     const depth = Number(draft.defaultDepth)
     if (!Number.isFinite(width) || !Number.isFinite(depth)) {
@@ -310,7 +317,7 @@ export default function TypeManager({ onClose }: Props) {
           capabilitiesVersion: types.find((typ) => typ.key === selectedKey)?.capabilitiesVersion,
         })
       }
-      await refresh(creating ? input.key : selectedKey ?? undefined)
+      await refresh(creating ? input.key : selectedKey ?? undefined, true)
       toast.success(creating ? `已创建类型「${input.name}」` : `已保存类型「${input.name}」`)
     } catch (e) {
       setError(e instanceof ApiError || e instanceof Error ? e.message : '保存失败')
@@ -333,7 +340,7 @@ export default function TypeManager({ onClose }: Props) {
             await deleteItemType(keyToDelete)
             toast.success(`已删除类型「${draft.name || keyToDelete}」`)
             startCreate()
-            await refresh()
+            await refresh(undefined, true)
           } catch (e) {
             setError(e instanceof ApiError || e instanceof Error ? e.message : '删除失败')
           } finally {
@@ -357,7 +364,7 @@ export default function TypeManager({ onClose }: Props) {
           <div>
             <h2 className="text-base font-semibold">类型管理</h2>
             <p className="text-xs" style={{ color: 'var(--color-muted)' }}>
-              内置类型为只读。自定义类型仅本家庭可用，设备仅支持仿真驱动。
+              内置素材只读，自定义设备仅支持仿真。米家设备请从素材库扫码添加。
             </p>
           </div>
           <div className="flex items-center gap-2">

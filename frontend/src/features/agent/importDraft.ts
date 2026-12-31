@@ -153,12 +153,13 @@ export function combine(version: number, bundle?: Bundle, visual?: Visual) {
     rooms: walls.length ? bundle?.rooms : undefined,
     append: !walls.length,
   }
+  const repairs = (visual?.repairs ?? 0) + (bundle?.repairs ?? 0)
   const summary = [
     visual?.hints ? visual.hints + ' 处线索需核对。' : '',
     visual && jsonPlan ? '墙线匹配，采用 JSON 的精确墙体和门窗。' : '',
     inferred ? '已参考物品名称推断房间名，请核对。' : '',
     notice,
-    '修复 ' + ((visual?.repairs ?? 0) + (bundle?.repairs ?? 0)) + ' 处端点。',
+    repairs ? '修复 ' + repairs + ' 处端点。' : '',
   ]
     .filter(Boolean)
     .join(' ')

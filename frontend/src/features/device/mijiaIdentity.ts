@@ -15,6 +15,15 @@ export function mijiaSensorBase(key: string) {
 
 export const isMijiaSensor = (key: string) => !!mijiaSensorBase(key)
 
+export const MIJIA_LAMP = 'mijia_desk_lamp'
+export const MIJIA_SCAN = 'mijia'
+
+// Some older plans omit the driver. Match only registered result types, so
+// ordinary simulator templates (including the base sensors) remain available.
+export function requiresMijiaBinding(key: string): boolean {
+  return key === MIJIA_SCAN || key === MIJIA_LAMP || isMijiaSensor(key)
+}
+
 // Identity associations get their own household type. The base catalogue is
 // used for geometry and artwork only. Never copy its simulator or capabilities.
 export function scannedSensorType(device?: MijiaCloudDevice, base?: ItemType): ItemType | undefined {

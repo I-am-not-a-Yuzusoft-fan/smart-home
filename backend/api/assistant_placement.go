@@ -73,6 +73,9 @@ func (p *placementScene) addPosition(m furnitureMove, body gen.ItemInput) (float
 		if spec.AgainstWall != nil {
 			in.AgainstWall = *spec.AgainstWall
 		}
+		if spec.OnFloor != nil {
+			in.OnFloor = *spec.OnFloor
+		}
 		if spec.Relation != nil {
 			in.Relation = *spec.Relation
 		}
@@ -81,7 +84,7 @@ func (p *placementScene) addPosition(m furnitureMove, body gen.ItemInput) (float
 			if !found {
 				return 0, 0, nil, agentMissing()
 			}
-			if in.NearID != nil || in.Relation != "" || in.AgainstWall || !surface(base.TypeKey) || !tabletop(m.TypeKey) || base.box.Mount != "floor" || m.box.Mount != "floor" {
+			if in.OnFloor || in.NearID != nil || in.Relation != "" || in.AgainstWall || !surface(base.TypeKey) || !tabletop(m.TypeKey) || base.box.Mount != "floor" || m.box.Mount != "floor" {
 				return 0, 0, nil, agentInvalid("请将台灯放在现有茶几或书桌上，其他落地家具可放在桌子旁。")
 			}
 			x, y = base.FromX, base.FromY

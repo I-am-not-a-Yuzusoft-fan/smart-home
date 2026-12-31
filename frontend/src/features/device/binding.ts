@@ -48,6 +48,11 @@ export function bindingComplete(binding: DeviceBinding): boolean {
   )
 }
 
+/** Restricted members receive a boolean in place of the private binding. */
+export function mijiaReady(item: Pick<Item, 'attrs'>): boolean {
+  return typeof item.attrs?.bound === 'boolean' ? item.attrs.bound : bindingComplete(mijiaBindingOf(item))
+}
+
 export function homekitBindingComplete(binding: HomekitBinding): boolean {
   // IP 是发现/连接的主键；paired 由接入向导在配对+测试成功后写入。
   // accessoryId/name 用于同网段多配件时精确匹配。
@@ -60,8 +65,9 @@ export function homekitBindingComplete(binding: HomekitBinding): boolean {
  */
 export function deviceReady(item: Pick<Item, 'attrs'>, type?: ItemType): boolean {
   // 受限成员不接收 IP 与设备标识，仅使用服务端给出的绑定状态。
-  if ((isMijiaType(type) || isHomekitType(type)) && typeof item.attrs?.bound === 'boolean') return item.attrs.bound
-  if (isMijiaType(type)) return bindingComplete(mijiaBindingOf(item))
-  if (isHomekitType(type)) return homekitBindingComplete(homekitBindingOf(item))
+  if (isMijiaType(type)) return mijiaReady(item)
+  if (isHomekitType(type)) {
+    return typeof item.attrs?.bound === 'boolean' ? item.attrs.bound : homekitBindingComplete(homekitBindingOf(item))
+  }
   return true
 }

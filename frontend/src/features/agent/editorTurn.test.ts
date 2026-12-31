@@ -62,7 +62,11 @@ describe('单次工具调用与失败后的只读解释', () => {
     await expect(editorTurn(o)).resolves.toEqual({ answer: message })
     expect(o.remember).toHaveBeenCalledWith(expect.objectContaining({ id: 'p' }))
     expect(o.send).toHaveBeenCalledTimes(2)
-    expect(o.send).toHaveBeenLastCalledWith({ focusItem: 1, toolFeedback: reason })
+    expect(o.send).toHaveBeenLastCalledWith({
+      focusItem: 1,
+      toolFeedback: reason,
+      placementContext: expect.objectContaining({ phase: 'blocked', roomIndex: 1 }),
+    })
     expect(http).toHaveBeenCalledTimes(1)
   })
   it('解释时模型提出新操作或返回异常，均不执行第二个工具', async () => {
@@ -117,4 +121,30 @@ describe('单次工具调用与失败后的只读解释', () => {
       expect(clientFeedback(new ApiError(status, 'ERR', '请求失败'), true)).toBeUndefined()
     expect(Array.from(clientFeedback(new Error('长'.repeat(500)), true) ?? '')).toHaveLength(400)
   })
+})
+
+it('模型可以点明口语指代的物品，不能凭一段追问发起操作', async () => {
+  const o = opts('把那个除灰的家伙移到……')
+  o.send.mockResolvedValue({ ...reply('要把空气净化器移到哪里？'), subject: 1 })
+  await editorTurn(o)
+  expect(o.remember).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'p', inferred: true }))
+  expect(http).not.toHaveBeenCalled()
+  expect(o.saving).not.toHaveBeenCalled()
+  const target = o.remember.mock.calls.at(-1)?.[0]
+  const again = opts('书房右下角')
+  again.send.mockResolvedValue(reply('收到'))
+  await editorTurn({ ...again, focus: target })
+  expect(again.send).toHaveBeenCalledWith(
+    expect.objectContaining({
+      focusItem: 1,
+      placementContext: expect.objectContaining({ roomIndex: 1, relation: 'bottomRight' }),
+    }),
+  )
+})
+it('模型的追问不能盖过用户已经点名的主体', async () => {
+  const o = opts('把空气净化器移到……')
+  o.send.mockResolvedValue({ ...reply('你是在说餐桌吗？'), subject: 2 })
+  await editorTurn(o)
+  expect(o.remember).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'p' }))
+  expect(http).not.toHaveBeenCalled()
 })

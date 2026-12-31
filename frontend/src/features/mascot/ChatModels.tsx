@@ -19,13 +19,20 @@ export type KeyProvider = keyof typeof catalog
 export const keyProviders = Object.keys(catalog) as KeyProvider[]
 export const modelChangeEvent = 'butler-keys-updated'
 
-export type DotLine = { sensitive?: boolean; user?: boolean; text: string; privateRevision?: number }
-type DotTranscript = { messages: DotLine[]; history: string[] }
+export type DotLine = {
+  sensitive?: boolean
+  user?: boolean
+  text: string
+  privateRevision?: number
+  waitingRoutineId?: string
+}
+type DotTranscript = { publishedRoutineId?: string; messages: DotLine[]; history: string[] }
 type Approval = { canvas: boolean; devices: boolean; session: number }
 export type ChatRoute = {
   dot?: DotTranscript & {
     append: (line: DotLine) => void
     remember: (text: string) => void
+    published?: (id: string | undefined) => void
     clear: () => void
   }
   target?: ButlerModelStatus
@@ -40,16 +47,22 @@ function versions(option: ButlerModelStatus) {
   return option.provider === 'custom' ? [option.model] : catalog[option.provider]
 }
 
+const receiptId = (id: unknown) =>
+  typeof id === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id) ? id : undefined
 function dotText(value: unknown): DotTranscript {
   const data = value as Partial<DotTranscript> | null
   const messages = Array.isArray(data?.messages)
-    ? data.messages
-        .slice(-100)
-        .flatMap((m) =>
-          m && typeof m.text === 'string' && m.privateRevision === undefined && !m.sensitive
-            ? [{ text: m.text.slice(0, 4000), user: m.user === true }]
-            : [],
-        )
+    ? data.messages.slice(-100).flatMap((m) =>
+        m && typeof m.text === 'string' && m.privateRevision === undefined && !m.sensitive
+          ? [
+              {
+                text: m.text.slice(0, 4000),
+                user: m.user === true,
+                waitingRoutineId: m.user ? undefined : receiptId(m.waitingRoutineId),
+              },
+            ]
+          : [],
+      )
     : []
   const history = Array.isArray(data?.history)
     ? data.history
@@ -57,7 +70,8 @@ function dotText(value: unknown): DotTranscript {
         .slice(-4)
         .map((t) => t.slice(0, 500))
     : []
-  return { messages, history }
+  const publishedRoutineId = receiptId(data?.publishedRoutineId)
+  return { messages, history, publishedRoutineId }
 }
 
 export function useChatModels(account: string | undefined, scope: string, open: boolean, canEdit: boolean) {
@@ -159,6 +173,7 @@ export function useChatModels(account: string | undefined, scope: string, open: 
       remember: (text) => {
         if (direct) updateDot((d) => ({ ...d, history: [...d.history.slice(-3), text.slice(0, 500)] }))
       },
+      published: (id) => updateDot((d) => ({ ...d, publishedRoutineId: id })),
       clear: () => updateDot({ messages: [], history: [] }),
     },
     target,
@@ -240,6 +255,7 @@ export function ChatModels({
         <select
           className={control}
           aria-label="模型版本"
+          data-model-version=""
           title={target.model + (target.vision ? ' · 支持识图' : ' · 仅文字与几何')}
           disabled={disabled || review}
           value={target.model}
@@ -281,7 +297,9 @@ export function ChatModels({
           {target.configured ? (
             <>
               <p>
-                所选模型会收到你的消息、最多四轮相关对话和可见设备信息，可能产生费用。服务不可用时停止，不会自动降级。本地聊天单独保存。切换供应商或模型会沿用这次登录的
+                所选模型会收到你的消息、最多四轮相关对话和可见设备信息。编辑时还会分享画布和当前摆放任务的对象、位置和进度。在
+                Dot
+                修改已发布的任务时，会分享该任务的时间、重复方式和操作步骤。模型调用可能产生费用。服务不可用时停止，不会自动降级。本地聊天单独保存。切换供应商或模型会沿用这次登录的
                 API 对话，确认后新的供应商也能收到相关历史。
               </p>
               {canShareCanvas && (

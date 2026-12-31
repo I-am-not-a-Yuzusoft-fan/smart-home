@@ -17,6 +17,7 @@ type moveRequest struct {
 	RoomHash    string     `json:"roomHash,omitempty"`
 	Relation    string     `json:"relation,omitempty"`
 	AgainstWall bool       `json:"againstWall,omitempty"`
+	OnFloor     bool       `json:"onFloor,omitempty"`
 }
 
 func (in moveRequest) valid() bool {
@@ -24,12 +25,12 @@ func (in moveRequest) valid() bool {
 		return false
 	}
 	if in.OntoID != nil {
-		return *in.OntoID != in.ItemID && in.NearID == nil && in.RoomHash == "" && in.Relation == "" && !in.AgainstWall && in.DX == 0 && in.DY == 0
+		return !in.OnFloor && *in.OntoID != in.ItemID && in.NearID == nil && in.RoomHash == "" && in.Relation == "" && !in.AgainstWall && in.DX == 0 && in.DY == 0
 	}
 	if in.NearID != nil || in.RoomHash != "" || in.Relation != "" || in.AgainstWall {
 		return in.DX == 0 && in.DY == 0 && (in.NearID == nil || *in.NearID != in.ItemID) && (in.NearID != nil || in.Relation != "beside")
 	}
-	return math.Abs(in.DX) <= 5000 && math.Abs(in.DY) <= 5000 && math.Hypot(in.DX, in.DY) >= .1
+	return !in.OnFloor && math.Abs(in.DX) <= 5000 && math.Abs(in.DY) <= 5000 && math.Hypot(in.DX, in.DY) >= .1
 }
 
 type furnitureMove struct {
@@ -177,6 +178,9 @@ func (a *agentRequest) move(plan agentPlan, in moveRequest, token uuid.UUID, app
 }
 
 func (scene *placementScene) landing(target furnitureMove, in moveRequest) (float64, float64, error) {
+	if in.OnFloor && target.box.Mount != "floor" {
+		return 0, 0, agentInvalid("「" + target.Name + "」不能落地摆放，请核对安装方式。")
+	}
 	var anchor *furnitureMove
 	x, y := target.FromX, target.FromY
 	if in.NearID != nil {
@@ -196,9 +200,20 @@ func (scene *placementScene) landing(target furnitureMove, in moveRequest) (floa
 			return 0, 0, agentInvalid("「" + anchor.Name + "」不在指定房间中。")
 		}
 	}
-	x, y, ok := scene.findSpace(r, target, anchor, in.Relation, in.AgainstWall)
+	x, y, ok := scene.findSpace(r, target, anchor, in)
 	if !ok {
-		return 0, 0, agentInvalid(spaceFailure(target, scene.layout.known[r.Hash].Name, "的指定位置没有找到能避开家具、墙体和门口的空位"))
+		where := "指定位置"
+		if anchor != nil {
+			side := map[string]string{"left": "左侧", "right": "右侧", "above": "上方", "below": "下方"}[in.Relation]
+			if side == "" {
+				side = "旁边"
+			}
+			where = "「" + anchor.Name + "」" + side
+		}
+		if in.OnFloor {
+			where += "的地面"
+		}
+		return 0, 0, agentInvalid(spaceFailure(target, scene.layout.known[r.Hash].Name, "的"+where+"没有找到能避开家具、墙体和门口的空位"))
 	}
 	return x, y, nil
 }

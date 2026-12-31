@@ -84,7 +84,10 @@ func (s *Server) CreateItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	editor := r.Header.Get("X-Agent-Editor") == "1"
-	if mijiaIdentityType(body.TypeKey) {
+	// The stable demo still has a legacy manual lamp setup. Green and all
+	// real deployments create physical items only through CreateMijiaPlacement.
+	legacyLamp := s.options.Demo && s.options.Channel == "stable" && !editor && body.TypeKey == "mijia_desk_lamp"
+	if !legacyLamp && requiresMijiaBinding(body.TypeKey) {
 		writeError(w, 400, gen.VALIDATIONFAILED, identityRequiresScan)
 		return
 	}
@@ -100,6 +103,10 @@ func (s *Server) CreateItem(w http.ResponseWriter, r *http.Request) {
 		}
 		s.log.ErrorContext(r.Context(), "读取类型失败", "err", err)
 		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "创建物品失败")
+		return
+	}
+	if !legacyLamp && typ.requiresMijiaBinding() {
+		writeError(w, 400, gen.VALIDATIONFAILED, identityRequiresScan)
 		return
 	}
 	if typ.Kind == "device" && body.Status != nil {
@@ -155,13 +162,7 @@ func (s *Server) CreateItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, msg)
 		return
 	}
-	if !s.options.Demo && body.Attrs != nil {
-		if _, has := (*body.Attrs)["binding"]; has {
-			writeError(w, 403, gen.FORBIDDEN, "请使用受支持的设备授权流程")
-			return
-		}
-	}
-	if !requireAdminForBinding(w, r, body.Attrs) {
+	if !s.allowBindingAttrs(w, typ.Key, body.Attrs) || !requireAdminForBinding(w, r, body.Attrs) {
 		return
 	}
 	if msg, ok := validateAttrsNoCredentials(body.Attrs); !ok {
@@ -307,13 +308,7 @@ func (s *Server) UpdateItem(w http.ResponseWriter, r *http.Request, id openapi_t
 		update.Status = status
 	}
 	if body.Attrs != nil {
-		if !s.options.Demo && body.Attrs != nil {
-			if _, has := (*body.Attrs)["binding"]; has {
-				writeError(w, 403, gen.FORBIDDEN, "请在授权流程中变更设备绑定")
-				return
-			}
-		}
-		if !requireAdminForBindingUpdate(w, r, existing.Attrs, body.Attrs) {
+		if !s.allowBindingAttrs(w, existing.TypeKey, body.Attrs) || !requireAdminForBindingUpdate(w, r, existing.Attrs, body.Attrs) {
 			return
 		}
 		if msg, ok := validateAttrsNoCredentials(body.Attrs); !ok {
@@ -539,6 +534,31 @@ func itemStatusValue(status *gen.ItemInputStatus) *string {
 	}
 	value := string(*status)
 	return &value
+}
+
+// bound is generated for viewers. A simulator cannot be turned into a
+// physical item by adding attributes. Preserve the existing manual setup
+// for demo HomeKit devices and already placed Mi lamps.
+func (s *Server) allowBindingAttrs(w http.ResponseWriter, key string, attrs *map[string]any) bool {
+	if attrs == nil {
+		return true
+	}
+	if _, has := (*attrs)["bound"]; has {
+		writeError(w, 400, gen.VALIDATIONFAILED, "绑定状态由服务端提供，不能手动写入。")
+		return false
+	}
+	if _, has := (*attrs)["binding"]; !has {
+		return true
+	}
+	if !s.options.Demo {
+		writeError(w, 403, gen.FORBIDDEN, "请使用受支持的设备授权流程")
+		return false
+	}
+	if s.options.Channel != "stable" && key != "homekit_desk_lamp" && key != "mijia_desk_lamp" {
+		writeError(w, 400, gen.VALIDATIONFAILED, "普通物品不能写入设备绑定。")
+		return false
+	}
+	return true
 }
 
 // requireAdminForBinding 把设备接入绑定限定给管理员：家庭成员只操作设备，

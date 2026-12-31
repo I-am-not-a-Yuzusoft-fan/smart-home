@@ -38,6 +38,18 @@ func (s *Server) projectEditor(ctx context.Context, canvas *gen.EditorCanvas, de
 		}
 	}
 	projectGeometry(canvas, fields)
+	// Older tabs included driver templates in the palette. Filtering a type
+	// must never hide the existing instance or remove its real capabilities.
+	if catalog, ok := fields["catalog"]; ok {
+		visibleCatalog := catalog[:0]
+		for _, row := range catalog {
+			key, _ := row["key"].(string)
+			if !requiresMijiaBinding(key) {
+				visibleCatalog = append(visibleCatalog, row)
+			}
+		}
+		fields["catalog"] = visibleCatalog
+	}
 	if !turn.Allows("control") {
 		if !turn.Allows("edit") && !turn.Explaining() {
 			delete(fields, "catalog")
@@ -68,6 +80,17 @@ func (s *Server) projectEditor(ctx context.Context, canvas *gen.EditorCanvas, de
 		}
 		d := matches[0]
 		visible[i+1] = d
+		if requiresMijiaBinding(d.TypeKey) && !mijiaIdentityType(d.TypeKey) && turn.Allows("control") {
+			var writable []string
+			for _, cap := range d.Capabilities {
+				if cap.Writable {
+					writable = append(writable, cap.Key+":"+cap.Type)
+				}
+			}
+			if len(writable) > 0 {
+				row["writable"] = writable
+			}
+		}
 		if v := readings[d.ID]; v != nil && d.TypeKey != "smart_lock" && d.TypeKey != "smart_plug" {
 			row["readings"] = v
 		}
@@ -112,6 +135,7 @@ func projectGeometry(c *gen.EditorCanvas, fields map[string][]map[string]any) {
 	if c.Items == nil {
 		return
 	}
+	projectSupports(c, fields["items"])
 	for i, m := range *c.Items {
 		if m.Width == nil || m.Depth == nil {
 			continue
@@ -213,17 +237,39 @@ var relativeAmount = regexp.MustCompile(`(高|低|大|小|亮|暗|暖|冷|快|�
 
 // Guard both chat modes against a provider misreading a status question
 // or a short negation as an edit. Ignore spaces inserted by dictation.
-var readOnlyPattern = regexp.MustCompile(`(?:亮|开|关|锁|运行|停|工作)(?:着|了|着了)?(?:吗|没有|没|么)|(?:了|着)(?:吗|么|没有)|是不是|会不会|开还是关|开没开|关没关|(?:别|禁止|请勿|不能)(?:给我|再|去|帮我)?(?:打|开|关|调|动|移|挪|改|删|执行|操作|控|画)|多少|只(?:查|看|问|读|说|解释)|(?:查|查看)(?:看|询)?[^，。]{0,15}(?:状态|读数|亮度|温度)|(?:什么|啥)状态`)
+var readOnlyPattern = regexp.MustCompile(`(?:亮|开|关|锁|运行|停|工作)(?:着|了|着了)?(?:吗|没有|没|么)|(?:了|着|的|状态)(?:吗|么|没有)|检测到[^，。]{0,15}[吗么]|是不是|会不会|开还是关|开没开|关没关|(?:别|禁止|请勿|不能)(?:给我|再|去|帮我)?(?:打|开|关|调|动|移|挪|改|删|执行|操作|控|画)|多少|只(?:查|看|问|读|说|解释)|(?:查|查看)(?:看|询)?[^，。]{0,15}(?:状态|读数|亮度|温度)|(?:什么|啥)状态`)
 var englishQuestion = regexp.MustCompile(`(?i)^(?:is|are|what|when|where|who|why|how|which|does|do not|don't|never)\b`)
 
 func readOnlyRequest(prompt string) bool {
 	prompt = strings.TrimSpace(prompt)
-	return readOnlyPattern.MatchString(strings.Join(strings.Fields(prompt), "")) || englishQuestion.MatchString(prompt)
+	text := strings.ReplaceAll(strings.Join(strings.Fields(prompt), ""), "能不能", "能")
+	return readOnlyPattern.MatchString(text) || englishQuestion.MatchString(prompt)
 }
 
-func nonImmediateControl(prompt string) bool {
-	return readOnlyRequest(prompt) || containsAny(prompt, "提醒", "通知我", "叫我", "记住", "不要", "请勿", "先别", "别把", "不用", "不需要", "如果", "假设", "是否", "为什么", "怎么", "如何", "有没有", "能不能告诉", "吗？", "吗?") ||
-		deferredControl.MatchString(relativeAmount.ReplaceAllString(prompt, "$1"))
+func nonImmediateControl(prompt, name string) bool {
+	text := controlText(prompt)
+	return readOnlyRequest(prompt) || containsAny(text, "提醒", "通知我", "叫我", "记住", "不要", "请勿", "先别", "别把", "不用", "不需要", "如果", "假设", "是否", "为什么", "怎么", "如何", "有没有", "能不能告诉", "吗?", "取消") ||
+		deferredControl.MatchString(relativeAmount.ReplaceAllString(prompt, "$1")) || !requestsControl(prompt, name)
+}
+
+// Day and clock expressions outrank the background event ("我刚到家，晚上九点…").
+// An ordinary arrival statement is neither a requested schedule nor a trigger.
+var completedHomeEvent = regexp.MustCompile(`^(?:我(?:们)?)?(?:(?:刚刚?|刚才|已经?|终于|现在)(?:到家|回家|离家|出门)|(?:到家|回家|离家|出门)(?:了|啦|咯|喽))`)
+
+func immediateRoutineConflict(prompt string, editing bool) bool {
+	text := strings.TrimPrefix(controlText(prompt), "$routines")
+	if readOnlyRequest(prompt) {
+		return true
+	}
+	if deferredControl.MatchString(relativeAmount.ReplaceAllString(text, "$1")) ||
+		containsAny(text, "流程", "安排", "计划", "配置", "方案", "预约", "日程", "自动", "以后", "之后", "之前", "睡前", "稍后", "今天", "每晚", "每早") {
+		return false
+	}
+	if completedHomeEvent.MatchString(text) || containsAny(text, "现在", "马上", "立刻", "立即", "赶紧", "正在", "开着", "关着", "亮着", "已经") {
+		return true
+	}
+	// During a revision, a bare “把风扇也打开” can add a step to an existing task.
+	return !editing && !containsAny(text, "到家", "回家", "出门", "离家", "新增", "添加", "增加", "再加", "换成", "改成", "替换", "提前", "推迟") && requestsControl(text, "")
 }
 
 var unsupportedWeek = regexp.MustCompile(`每周[一二三四五六日天1-7]|(?:周|星期|礼拜)[一二三四五六日天1-7]`)
