@@ -21,6 +21,7 @@ import (
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/api"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/control"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device"
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/policy"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 )
 
@@ -31,6 +32,7 @@ type agentClient struct {
 	cookie           *http.Cookie
 	revision         int
 	access           string
+	planner          *policy.LLMClient
 	wrapCommands     func(api.CommandHandler) api.CommandHandler
 }
 
@@ -330,6 +332,9 @@ func (a *agentClient) serve(t *testing.T, channel string) {
 		slog.New(slog.NewTextHandler(io.Discard, nil)))
 	s.ConfigureDeployment(api.DeploymentOptions{Demo: true, Channel: channel})
 	handler.SetAuthorizer(s.Authorize)
+	if a.planner != nil {
+		s.SetButler(nil, a.planner)
+	}
 	if os.Getenv("RUN_AGENT_BROWSER") == "1" {
 		s.SetStaticDir(agentTestBuild())
 	}

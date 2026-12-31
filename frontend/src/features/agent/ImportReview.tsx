@@ -83,6 +83,9 @@ type Props = ReviewData & {
   onCancel: () => void
   onRetry: (width?: number) => void
   onAddItems?: (file: File) => void
+  onAsk: (prompt: string) => void
+  outbound?: React.ReactNode
+  response?: string
 }
 
 export type EditorPreview = {
@@ -187,6 +190,9 @@ export default function ImportReview({
   onConfirm,
   onRetry,
   onAddItems,
+  onAsk,
+  outbound,
+  response,
 }: Props) {
   const { onPreview, types, plan } = workspace
   const drawing = useMemo(() => drawingFor(draft, result, types, plan), [draft, result, types, plan])
@@ -201,6 +207,7 @@ export default function ImportReview({
     })),
   )
   const [span, setSpan] = useState(String(b.width))
+  const [adjust, setAdjust] = useState('')
   const [opacity, setOpacity] = useState(82)
   const changed = editable && Number(span) !== b.width
   const items = result.layout.objects ?? []
@@ -208,6 +215,7 @@ export default function ImportReview({
     onPreview({ ...drawing, opacity: opacity / 100 })
   }, [drawing, onPreview, opacity])
   useLayoutEffect(() => () => onPreview(null), [onPreview])
+  if (outbound) return <>{outbound}</>
   return (
     <div data-agent-review="true" className="flex min-h-0 flex-1 flex-col gap-2 px-3 pb-3 pt-2 text-xs">
       <div className="min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain leading-relaxed">
@@ -285,6 +293,31 @@ export default function ImportReview({
         )}
         <p className="text-text-secondary">尚未写入。确认后可在当前页面整体撤销，不绑定或操作真机。</p>
       </div>
+      {response && (
+        <p className="max-h-16 overflow-y-auto text-text-primary" role="status">
+          {response}
+        </p>
+      )}
+      <form
+        className="flex gap-1"
+        onSubmit={(e) => {
+          e.preventDefault()
+          onAsk(adjust.trim() || '请核对墙线、门窗和家具位置，修复明显错位。')
+        }}
+      >
+        <input
+          aria-label="修改成图的要求"
+          value={adjust}
+          onChange={(e) => setAdjust(e.target.value)}
+          disabled={busy}
+          maxLength={500}
+          className="min-w-0 flex-1 rounded-md border border-border-default bg-bg-app px-2 text-text-primary"
+          placeholder="例如，把沙发左移 20 厘米"
+        />
+        <Button type="submit" size="sm" disabled={busy}>
+          模型外发预览
+        </Button>
+      </form>
       {expired && <p>预览已过期，请重新生成。</p>}
       <div className="grid shrink-0 grid-cols-2 gap-2">
         <Button size="sm" disabled={busy} onClick={onCancel}>

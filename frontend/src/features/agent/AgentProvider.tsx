@@ -7,7 +7,7 @@ import { newestTick } from './polling.ts'
 import type { EditorPreview } from './ImportReview.tsx'
 
 const AgentPanel = lazy(() => import('./AgentPanel.tsx'))
-export type AssistantScope = Workspace & { open: () => void; client: ReturnType<typeof agentClient>; tick?:Tick; publish:(t:Tick)=>void }
+export type AssistantScope = Workspace & { open: () => void; openModel: () => void; client: ReturnType<typeof agentClient>; tick?:Tick; publish:(t:Tick)=>void }
 const AgentContext = createContext<AssistantScope | null>(null)
 
 export const useAssistantScope = () => useContext(AgentContext)
@@ -40,7 +40,7 @@ export function AgentProvider({ user, enabled, children, ...props }: Props) {
 }
 
 function AgentScope({ children, ...workspace }: Workspace & { children: ReactNode }) {
-  const [shown, show] = useState(false)
+  const [shown, show] = useState<false|'model'|'tools'>(false)
   const [tick, setTick] = useState<Tick>()
   const publishTick = useCallback((next: Tick) => setTick(current => newestTick(current, next)), [])
   const [available, setAvailable] = useState(true)
@@ -80,10 +80,10 @@ function AgentScope({ children, ...workspace }: Workspace & { children: ReactNod
       document.removeEventListener('visibilitychange', refresh)
     }
   }, [client, publishTick])
-  return <AgentContext.Provider value={available ? { ...workspace, client, open: () => show(true), tick, publish:publishTick } : null}>
+  return <AgentContext.Provider value={available ? { ...workspace, client, open: () => show("tools"), openModel: () => show("model"), tick, publish:publishTick } : null}>
     {children}
     {shown && <Suspense fallback={<div role="status" className="fixed inset-x-0 top-3 z-50 text-center">正在打开 Agent…</div>}>
-      <AgentPanel {...workspace} client={client} tick={tick} onTick={publishTick} onClose={() => show(false)} />
+      <AgentPanel startModel={shown==="model"} {...workspace} client={client} tick={tick} onTick={publishTick} onClose={() => show(false)} />
     </Suspense>}
   </AgentContext.Provider>
 }

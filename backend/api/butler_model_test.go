@@ -62,6 +62,19 @@ func TestPersonalButlerModel(t *testing.T) {
 	if err != nil || cfg.APIKey != "test-secret-key" || cfg.Model != "deepseek-v4-pro" {
 		t.Fatal("update failed")
 	}
+	for i, model := range []string{"gpt-4.1-mini", "gemini-3.1-flash-lite", "deepseek-flash"} {
+		provider := []string{"openai", "gemini", "deepseek"}[i]
+		request("PUT", `{"model":"`+model+`"}`, 400)
+		got := request("PUT", `{"model":"`+model+`","apiKey":"test-secret-key"}`, 200)
+		if model != "deepseek-flash" {
+			if prev, err := reopened.read(path); err != nil || prev != nil {
+				t.Fatal("a legacy revision could pick up another provider's credential")
+			}
+		}
+		if !strings.Contains(got, `"model":"`+model+`"`) || !strings.Contains(got, `"provider":"`+provider+`"`) || strings.Contains(got, `"vision":true`) != (i < 2) {
+			t.Fatalf("missing shared provider or model for %s", model)
+		}
+	}
 	if !strings.Contains(request("DELETE", "", 200), `"personal":false`) {
 		t.Fatal("failed to clear")
 	}

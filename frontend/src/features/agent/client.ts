@@ -1,3 +1,4 @@
+import type { InferenceInput, Proposal } from './inference.ts'
 import { request, type SessionUser } from '../../api/client.ts'
 import type { DraftWall } from './trace.ts'
 
@@ -77,9 +78,9 @@ export const dueCount = (d:Dashboard) => d.items.filter(i=>i.due).length + (d.en
 
 
 export function agentClient({ id: userID, householdId, accessRevision }: AgentUser) {
-  function call<T>(path: string, method = 'GET', revision?: number, body?: unknown) {
+  function call<T>(path: string, method = 'GET', revision?: number, body?: unknown, signal?:AbortSignal) {
     return request<T>('/api/agent' + path, {
-      method, cache: 'no-store',
+      method, signal, cache: 'no-store',
       headers: {
         'X-Agent-User': userID, 'X-Agent-Home': householdId ?? '',
         'X-Agent-Access': accessRevision ?? '',
@@ -89,6 +90,7 @@ export function agentClient({ id: userID, householdId, accessRevision }: AgentUs
     })
   }
   return {
+    infer: (rev:number, input:InferenceInput, signal:AbortSignal) => call<Proposal>('/infer','POST',rev,input,signal),
     dashboard: () => call<Dashboard>(''),
     tick: () => call<Tick>('/tick'),
     journal: (rev:number, change:JournalChange) => call<Dashboard>('/dot','POST',rev,change),

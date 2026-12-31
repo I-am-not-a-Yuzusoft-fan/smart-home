@@ -88,13 +88,25 @@ func (m *modelSettings) save(path string, cfg personalModel) error {
 	return os.Rename(f.Name(), path)
 }
 
+// Blue and earlier green binaries always send the legacy slot to DeepSeek.
+// Isolate new credentials even when both revisions share a database and epoch.
+const providerSlot = ".providers"
+
 func (s *Server) readPersonalModel(r *http.Request) (*personalModel, error) {
+	cfg, err := s.readModelSlot(r, providerSlot)
+	if err != nil || cfg != nil {
+		return cfg, err
+	}
+	return s.readModelSlot(r, "")
+}
+
+func (s *Server) readModelSlot(r *http.Request, slot string) (*personalModel, error) {
 	if s.runtimeSecrets != nil {
 		acct, ok := AccountFrom(r.Context())
 		if !ok {
 			return nil, nil
 		}
-		raw, found, err := s.runtimeSecrets.Get(r.Context(), itemstore.NamespaceButlerModel, acct.ID.String())
+		raw, found, err := s.runtimeSecrets.Get(r.Context(), itemstore.NamespaceButlerModel, acct.ID.String()+slot)
 		if err != nil {
 			return nil, err
 		}
@@ -107,10 +119,21 @@ func (s *Server) readPersonalModel(r *http.Request) (*personalModel, error) {
 		}
 		return &cfg, nil
 	}
-	return s.models.read(s.models.path(r))
+	return s.models.read(s.models.path(r) + slot)
 }
 
 func (s *Server) savePersonalModel(r *http.Request, cfg personalModel) error {
+	slot, previous := "", providerSlot
+	if policy.ModelProvider(cfg.Model) != "deepseek" {
+		slot, previous = previous, slot
+	}
+	if err := s.writeModelSlot(r, cfg, slot); err != nil {
+		return err
+	}
+	return s.clearModelSlot(r, previous)
+}
+
+func (s *Server) writeModelSlot(r *http.Request, cfg personalModel, slot string) error {
 	if s.runtimeSecrets != nil {
 		acct, ok := AccountFrom(r.Context())
 		if !ok {
@@ -121,20 +144,23 @@ func (s *Server) savePersonalModel(r *http.Request, cfg personalModel) error {
 			return err
 		}
 		uid := uuid.UUID(acct.ID)
-		return s.runtimeSecrets.Put(r.Context(), itemstore.NamespaceButlerModel, acct.ID.String(), &uid, raw)
+		return s.runtimeSecrets.Put(r.Context(), itemstore.NamespaceButlerModel, acct.ID.String()+slot, &uid, raw)
 	}
-	return s.models.save(s.models.path(r), cfg)
+	return s.models.save(s.models.path(r)+slot, cfg)
 }
 
 func (s *Server) clearPersonalModel(r *http.Request) error {
+	return errors.Join(s.clearModelSlot(r, ""), s.clearModelSlot(r, providerSlot))
+}
+func (s *Server) clearModelSlot(r *http.Request, slot string) error {
 	if s.runtimeSecrets != nil {
 		acct, ok := AccountFrom(r.Context())
 		if !ok {
 			return nil
 		}
-		return s.runtimeSecrets.Delete(r.Context(), itemstore.NamespaceButlerModel, acct.ID.String())
+		return s.runtimeSecrets.Delete(r.Context(), itemstore.NamespaceButlerModel, acct.ID.String()+slot)
 	}
-	err := os.Remove(s.models.path(r))
+	err := os.Remove(s.models.path(r) + slot)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -149,7 +175,7 @@ func (s *Server) modelFor(r *http.Request) (*policy.LLMClient, bool, error) {
 	if cfg == nil {
 		return s.llm, false, nil
 	}
-	return policy.NewLLMClient(policy.LLMConfig{BaseURL: "https://api.deepseek.com", Model: cfg.Model, APIKey: cfg.APIKey}), true, nil
+	return policy.NewLLMClient(policy.OfficialModel(cfg.Model, cfg.APIKey)), true, nil
 }
 
 func (s *Server) GetButlerModel(w http.ResponseWriter, r *http.Request) {
@@ -163,7 +189,7 @@ func (s *Server) GetButlerModel(w http.ResponseWriter, r *http.Request) {
 		model = policy.DefaultLLMModel
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, 200, gen.ButlerModelStatus{Model: model, Personal: personal, Configured: client.Configured()})
+	writeJSON(w, 200, gen.ButlerModelStatus{Model: model, Personal: personal, Configured: client.Configured(), Provider: client.Provider(), Vision: client.Vision()})
 }
 
 func (s *Server) SaveButlerModel(w http.ResponseWriter, r *http.Request) {
@@ -172,8 +198,8 @@ func (s *Server) SaveButlerModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	model := string(body.Model)
-	if model != policy.DefaultLLMModel && model != "deepseek-v4-pro" {
-		writeError(w, 400, gen.VALIDATIONFAILED, "请选择受支持的 DeepSeek 模型")
+	if policy.ModelProvider(model) == "" {
+		writeError(w, 400, gen.VALIDATIONFAILED, "请选择支持的模型")
 		return
 	}
 	s.models.mu.Lock()
@@ -181,11 +207,11 @@ func (s *Server) SaveButlerModel(w http.ResponseWriter, r *http.Request) {
 	key := ""
 	if body.ApiKey != nil {
 		key = strings.TrimSpace(*body.ApiKey)
-	} else if old, err := s.readPersonalModel(r); err == nil && old != nil {
+	} else if old, err := s.readPersonalModel(r); err == nil && old != nil && policy.ModelProvider(old.Model) == policy.ModelProvider(model) {
 		key = old.APIKey
 	}
 	if len(key) == 0 || len(key) > 512 || strings.IndexFunc(key, func(r rune) bool { return r < 33 || r > 126 }) >= 0 {
-		writeError(w, 400, gen.VALIDATIONFAILED, "请输入有效的 API Key")
+		writeError(w, 400, gen.VALIDATIONFAILED, "请输入当前供应商的 API Key，切换供应商后需重新填写")
 		return
 	}
 	if err := s.savePersonalModel(r, personalModel{Model: model, APIKey: key}); err != nil {

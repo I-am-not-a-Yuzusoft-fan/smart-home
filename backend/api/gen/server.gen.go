@@ -865,8 +865,12 @@ func (e UnderlayPatchRotationDeg) Valid() bool {
 
 // Defines values for SaveButlerModelJSONBodyModel.
 const (
-	DeepseekFlash SaveButlerModelJSONBodyModel = "deepseek-flash"
-	DeepseekV4Pro SaveButlerModelJSONBodyModel = "deepseek-v4-pro"
+	DeepseekFlash     SaveButlerModelJSONBodyModel = "deepseek-flash"
+	DeepseekV4Pro     SaveButlerModelJSONBodyModel = "deepseek-v4-pro"
+	Gemini31FlashLite SaveButlerModelJSONBodyModel = "gemini-3.1-flash-lite"
+	Gemini35FlashLite SaveButlerModelJSONBodyModel = "gemini-3.5-flash-lite"
+	Gpt41             SaveButlerModelJSONBodyModel = "gpt-4.1"
+	Gpt41Mini         SaveButlerModelJSONBodyModel = "gpt-4.1-mini"
 )
 
 // Valid indicates whether the value is a known member of the SaveButlerModelJSONBodyModel enum.
@@ -875,6 +879,14 @@ func (e SaveButlerModelJSONBodyModel) Valid() bool {
 	case DeepseekFlash:
 		return true
 	case DeepseekV4Pro:
+		return true
+	case Gemini31FlashLite:
+		return true
+	case Gemini35FlashLite:
+		return true
+	case Gpt41:
+		return true
+	case Gpt41Mini:
 		return true
 	default:
 		return false
@@ -982,6 +994,8 @@ type ButlerModelStatus struct {
 	Configured bool   `json:"configured"`
 	Model      string `json:"model"`
 	Personal   bool   `json:"personal"`
+	Provider   string `json:"provider"`
+	Vision     bool   `json:"vision"`
 }
 
 // Capability 能力项是类型级定义，不是实例值。值域校验读这里，不写数据库 CHECK。
@@ -1706,6 +1720,12 @@ type ParseButlerJSONBody struct {
 	AllowExternalLLM *bool   `json:"allowExternalLLM,omitempty"`
 	ClarifyItemId    *string `json:"clarifyItemId,omitempty"`
 	ConversationId   string  `json:"conversationId"`
+
+	// ExpectedModel 确认预览时显示的模型
+	ExpectedModel *string `json:"expectedModel,omitempty"`
+
+	// ExpectedProvider 确认预览时显示的供应商
+	ExpectedProvider *string `json:"expectedProvider,omitempty"`
 	ForceFallback    *bool   `json:"forceFallback,omitempty"`
 	Utterance        string  `json:"utterance"`
 }
@@ -1873,7 +1893,7 @@ type ServerInterface interface {
 	// GetButlerModel 查看本人模型设置，密钥不回传
 	// (GET /api/butler/model)
 	GetButlerModel(w http.ResponseWriter, r *http.Request)
-	// SaveButlerModel 保存个人 DeepSeek 配置，省略密钥时沿用个人密钥
+	// SaveButlerModel 保存三个聊天模式的个人模型配置，仅同供应商可沿用密钥
 	// (PUT /api/butler/model)
 	SaveButlerModel(w http.ResponseWriter, r *http.Request)
 	// ParseButler 解析当前自然语言指令（E3）
@@ -2080,7 +2100,7 @@ func (_ Unimplemented) GetButlerModel(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// SaveButlerModel 保存个人 DeepSeek 配置，省略密钥时沿用个人密钥
+// SaveButlerModel 保存三个聊天模式的个人模型配置，仅同供应商可沿用密钥
 // (PUT /api/butler/model)
 func (_ Unimplemented) SaveButlerModel(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)

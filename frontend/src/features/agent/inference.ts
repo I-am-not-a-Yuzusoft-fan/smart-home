@@ -1,0 +1,66 @@
+import type { ButlerModelStatus } from '../../api/client.ts'
+import type { Draft } from './client.ts'
+import { readRaster } from './raster.ts'
+
+export type Inquiry = {
+  prompt: string
+  history: string[]
+  draft?: Draft
+  image?: string
+  mode: 'agent' | 'dot'
+}
+export type Share = Partial<Record<'inventory' | 'memory' | 'image' | 'history', boolean>>
+export function inferInput(
+  { prompt, mode, draft, history, image, target }: Inquiry & { target: ButlerModelStatus },
+  share: Share,
+) {
+  if (!target.configured || (share.image && (!target.vision || !image))) throw Error('请核对模型及其视觉能力。')
+  return {
+    prompt,
+    mode,
+    draft,
+    consent: true,
+    model: target.model,
+    provider: target.provider,
+    imageConsent: !!share.image,
+    image: share.image ? image : undefined,
+    history: share.history ? history.slice(-4) : undefined,
+    inventory: !!share.inventory,
+    memory: mode === 'dot' && !!share.memory,
+  }
+}
+export type InferenceInput = ReturnType<typeof inferInput>
+export type Proposal = { steps: number } & (
+  | { tool: 'reply'; text: string }
+  | { tool: 'layout'; draft: Draft; text?: string }
+  | { tool: 'remember'; text: string }
+  | { tool: 'remind'; text: string; minute: number; date?: string }
+  | { tool: 'switch'; itemId: string; on: boolean }
+  | { tool: 'inspect'; itemId: string }
+  | { tool: 'note'; itemId: string; text: string }
+)
+
+// No filenames or metadata. The preview uses precisely the JPEG sent to the API.
+export async function thumbnail(file: File) {
+  const r = await readRaster(file)
+  const src = document.createElement('canvas')
+  src.width = r.width
+  src.height = r.height
+  const source = src.getContext('2d')
+  if (!source) throw Error('无法处理缩略图')
+  source.putImageData(new ImageData(new Uint8ClampedArray(r.data), r.width, r.height), 0, 0)
+  const dst = document.createElement('canvas')
+  for (const size of [960, 720, 480]) {
+    const k = Math.min(1, size / Math.max(r.width, r.height))
+    dst.width = Math.max(1, Math.round(r.width * k))
+    dst.height = Math.max(1, Math.round(r.height * k))
+    const ctx = dst.getContext('2d')
+    if (!ctx) throw Error('无法处理缩略图')
+    ctx.fillStyle = '#fff'
+    ctx.fillRect(0, 0, dst.width, dst.height)
+    ctx.drawImage(src, 0, 0, dst.width, dst.height)
+    const jpeg = dst.toDataURL('image/jpeg', 0.8).split(',')[1]
+    if (jpeg && jpeg.length <= 145000) return jpeg
+  }
+  throw Error('缩略图过大，请先裁剪。')
+}

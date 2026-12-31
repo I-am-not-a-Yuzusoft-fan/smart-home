@@ -76,6 +76,8 @@ func (s *Server) sharedBudget(next http.Handler) http.Handler {
 				limit = 24
 			case "/api/butler/probe":
 				limit = 6
+			case "/api/agent/infer":
+				limit = 12
 			case "/api/butler/parse":
 				limit = 45
 			}

@@ -27,17 +27,6 @@ type LLMConfig struct {
 
 // LoadLLMConfigFromEnv 从环境变量加载 LLM 配置（绝不入库、绝不硬编码密钥）。
 func LoadLLMConfigFromEnv() LLMConfig {
-	apiKey := strings.TrimSpace(os.Getenv("LLM_API_KEY"))
-	if apiKey == "" {
-		apiKey = strings.TrimSpace(os.Getenv("DEEPSEEK_API_KEY"))
-	}
-	baseURL := strings.TrimSpace(os.Getenv("LLM_BASE_URL"))
-	if baseURL == "" {
-		baseURL = strings.TrimSpace(os.Getenv("DEEPSEEK_BASE_URL"))
-	}
-	if baseURL == "" {
-		baseURL = "https://api.deepseek.com"
-	}
 	model := strings.TrimSpace(os.Getenv("LLM_MODEL"))
 	if model == "" {
 		model = strings.TrimSpace(os.Getenv("DEEPSEEK_MODEL"))
@@ -45,12 +34,20 @@ func LoadLLMConfigFromEnv() LLMConfig {
 	if model == "" {
 		model = DefaultLLMModel
 	}
-	return LLMConfig{
-		BaseURL: strings.TrimRight(baseURL, "/"),
-		APIKey:  apiKey,
-		Model:   model,
-		Timeout: 6 * time.Second,
+	key := strings.TrimSpace(os.Getenv("LLM_API_KEY"))
+	base := strings.TrimRight(strings.TrimSpace(os.Getenv("LLM_BASE_URL")), "/")
+	if base == "" && ModelProvider(model) == "deepseek" {
+		base = strings.TrimRight(strings.TrimSpace(os.Getenv("DEEPSEEK_BASE_URL")), "/")
 	}
+	cfg := OfficialModel(model, key)
+	if base != "" {
+		cfg = LLMConfig{BaseURL: base, Model: model, APIKey: key}
+	}
+	if cfg.APIKey == "" && cfg.BaseURL != "" && cfg.BaseURL == OfficialModel(model, "").BaseURL {
+		cfg.APIKey = strings.TrimSpace(os.Getenv(strings.ToUpper(ModelProvider(model)) + "_API_KEY"))
+	}
+	cfg.Timeout = 12 * time.Second
+	return cfg
 }
 
 // ProbeResult 是非破坏性连通性探针结果（参考 eidolon-sc-ios/ServiceProbe.swift）。
@@ -78,13 +75,16 @@ func NewLLMClientWithHTTPClient(cfg LLMConfig, client *http.Client) *LLMClient {
 	if client == nil {
 		timeout := cfg.Timeout
 		if timeout <= 0 {
-			timeout = 6 * time.Second
+			timeout = 18 * time.Second
 		}
 		client = &http.Client{Timeout: timeout}
 	}
+	// External model requests can contain private data. Never follow redirects.
+	local := *client
+	local.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &LLMClient{
 		cfg:  cfg,
-		http: client,
+		http: &local,
 	}
 }
 
@@ -209,33 +209,9 @@ func (c *LLMClient) ParseUtteranceWithWhitelist(ctx context.Context, history []s
 	if err != nil {
 		return ParsedIntent{}, err
 	}
-	endpoint := c.cfg.BaseURL + "/chat/completions"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	content, err := c.complete(ctx, payload)
 	if err != nil {
 		return ParsedIntent{}, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return ParsedIntent{}, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return ParsedIntent{}, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return ParsedIntent{}, fmt.Errorf("LLM HTTP %d", resp.StatusCode)
-	}
-	var decoded chatResponse
-	if err := json.Unmarshal(body, &decoded); err != nil || len(decoded.Choices) == 0 {
-		return ParsedIntent{}, errors.New("LLM_EMPTY_RESPONSE")
-	}
-	content := strings.TrimSpace(decoded.Choices[0].Message.Content)
-	if content == "" {
-		return ParsedIntent{}, errors.New("LLM_BLANK_CONTENT")
 	}
 	var intent ParsedIntent
 	if err := json.Unmarshal([]byte(content), &intent); err != nil {
@@ -251,6 +227,70 @@ func (c *LLMClient) ParseUtteranceWithWhitelist(ctx context.Context, history []s
 	return intent, nil
 }
 
+func (c *LLMClient) complete(ctx context.Context, payload []byte) (string, error) {
+	endpoint := c.cfg.BaseURL + "/chat/completions"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, (128<<10)+1))
+	if err != nil {
+		return "", err
+	}
+	if len(body) > 128<<10 {
+		return "", errors.New("LLM_TOO_LARGE")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("LLM HTTP %d", resp.StatusCode)
+	}
+	var decoded chatResponse
+	if err := json.Unmarshal(body, &decoded); err != nil || len(decoded.Choices) == 0 {
+		return "", errors.New("LLM_EMPTY_RESPONSE")
+	}
+	content := strings.TrimSpace(decoded.Choices[0].Message.Content)
+	if content == "" {
+		return "", errors.New("LLM_BLANK_CONTENT")
+	}
+	return content, nil
+}
+
+// CompleteJSON sends a single approved task. The image is a bounded, re-encoded
+// JPEG from the application's validator. Never accept a model-supplied URL.
+func (c *LLMClient) CompleteJSON(ctx context.Context, system, task, jpegBase64 string) (json.RawMessage, error) {
+	if !c.Configured() || (jpegBase64 != "" && (!c.Vision() || len(jpegBase64) > 180<<10)) {
+		return nil, errors.New("LLM_UNAVAILABLE")
+	}
+	var user any = task
+	if jpegBase64 != "" {
+		user = []any{map[string]string{"type": "text", "text": task}, map[string]any{"type": "image_url", "image_url": map[string]string{"url": "data:image/jpeg;base64," + jpegBase64}}}
+	}
+	body := map[string]any{"model": c.cfg.Model, "max_tokens": 4096, "response_format": typeOption{Type: "json_object"},
+		"messages": []any{chatMessage{Role: "system", Content: system}, map[string]any{"role": "user", "content": user}}}
+	if thinking := c.thinkingMode(); thinking != nil {
+		body["thinking"] = thinking
+	}
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	content, err := c.complete(ctx, payload)
+	if err != nil {
+		return nil, err
+	}
+	if len(content) > 48<<10 || !json.Valid([]byte(content)) {
+		return nil, errors.New("LLM_INVALID_JSON")
+	}
+	return json.RawMessage(content), nil
+}
+
 // Probe 执行极小连通性探测，不修改任何配置。
 func (c *LLMClient) Probe(ctx context.Context) ProbeResult {
 	if !c.Configured() {
@@ -258,7 +298,7 @@ func (c *LLMClient) Probe(ctx context.Context) ProbeResult {
 			OK:         false,
 			Configured: false,
 			Model:      c.cfg.Model,
-			Detail:     "未配置 DEEPSEEK_API_KEY / LLM_API_KEY，当前自动使用本地关键词降级解析器",
+			Detail:     "未配置模型密钥，当前使用本地解析",
 		}
 	}
 	start := time.Now()
@@ -266,12 +306,12 @@ func (c *LLMClient) Probe(ctx context.Context) ProbeResult {
 		Thinking:    c.thinkingMode(),
 		Model:       c.cfg.Model,
 		Messages:    []chatMessage{{Role: "user", Content: "ping, reply ok in json: {\"ok\":true}"}},
-		MaxTokens:   16,
+		MaxTokens:   512,
 		Temperature: 0,
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.BaseURL+"/chat/completions", bytes.NewReader(payload))
 	if err != nil {
-		return ProbeResult{OK: false, Configured: true, Model: c.cfg.Model, Detail: err.Error()}
+		return ProbeResult{OK: false, Configured: true, Model: c.cfg.Model, Detail: "模型服务配置无效"}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)

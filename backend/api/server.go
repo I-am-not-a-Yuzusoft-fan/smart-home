@@ -65,6 +65,7 @@ type Server struct {
 	simEnv             *control.SimEnvStore
 	butler             ButlerStore
 	models             modelSettings
+	modelTasks         requestSlots
 	llm                *policy.LLMClient
 	butlerSessions     *butlerSessionStore
 	butlerWhitelist    *butlerWhitelistCache

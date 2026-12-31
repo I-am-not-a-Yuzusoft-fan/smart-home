@@ -69,6 +69,7 @@ func (s *Server) registerAgent(r chi.Router) {
 	r.Post("/api/agent/confirm", s.agent((*agentRequest).confirmLight))
 	r.Post("/api/agent/plan/preview", s.agent((*agentRequest).previewPlan))
 	r.Post("/api/agent/plan", s.agent((*agentRequest).applyPlan))
+	r.Post("/api/agent/infer", s.infer)
 	r.Post("/api/agent/dot", s.agent((*agentRequest).dotEdit))
 	r.Post("/api/agent/dot/switch", s.agent((*agentRequest).dotSwitch))
 	r.Put("/api/agent/tools", s.agent((*agentRequest).setTools))
@@ -186,6 +187,11 @@ func (s *Server) agent(fn func(*agentRequest) (any, error)) http.HandlerFunc {
 				s.log.WarnContext(ctx, "Agent 操作未完成", "method", r.Method, "route", chi.RouteContext(r.Context()).RoutePattern())
 				writeError(w, 503, gen.INTERNAL, "Agent 读取或保存失败，请重新核对。")
 			}
+			return
+		}
+		// Release the transaction, connection and profile locks before any model I/O.
+		if job, ok := result.(*inferenceJob); ok {
+			s.runInference(w, r, accounts, job)
 			return
 		}
 		if a.command != nil {

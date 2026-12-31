@@ -243,7 +243,7 @@ func TestButlerOnlyCallsExternalLLMAfterExplicitConsent(t *testing.T) {
 		Content string `json:"content"`
 	}
 	llm := policy.NewLLMClientWithHTTPClient(
-		policy.LLMConfig{BaseURL: "https://llm.invalid", APIKey: "test-key", Model: "test-model"},
+		policy.OfficialModel(policy.DefaultLLMModel, "test-key"),
 		&http.Client{Transport: llmRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 			calls++
 			var request struct {

@@ -1,0 +1,240 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"image/jpeg"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/api/gen"
+)
+
+// Consent covers this request only, including at most one tool observation
+// or layout repair. The model never receives a session, DB ID or write token.
+type inferenceInput struct {
+	Mode         string     `json:"mode"`
+	Provider     string     `json:"provider"`
+	Model        string     `json:"model"`
+	Prompt       string     `json:"prompt"`
+	Consent      bool       `json:"consent"`
+	Inventory    bool       `json:"inventory"`
+	Memory       bool       `json:"memory"`
+	History      []string   `json:"history"`
+	Draft        *agentPlan `json:"draft"`
+	Image        string     `json:"image"`
+	ImageConsent bool       `json:"imageConsent"`
+}
+type inferenceJob struct {
+	in             inferenceInput
+	account        Account
+	data           agentDashboard
+	layoutRevision int64
+}
+
+func strictJSON(r io.Reader, dst any) bool {
+	d := json.NewDecoder(r)
+	d.DisallowUnknownFields()
+	return d.Decode(dst) == nil && d.Decode(new(any)) == io.EOF
+}
+
+func (s *Server) infer(w http.ResponseWriter, r *http.Request) {
+	var in inferenceInput
+	if !strictJSON(http.MaxBytesReader(w, r.Body, 256<<10), &in) || len(in.Image) > 180<<10 || len(in.History) > 4 || strings.TrimSpace(in.Prompt) == "" || utf8.RuneCountInString(in.Prompt) > 500 || (in.Mode != "agent" && in.Mode != "dot") {
+		writeError(w, 400, gen.VALIDATIONFAILED, "任务格式或附件大小无效。")
+		return
+	}
+	for _, line := range in.History {
+		if utf8.RuneCountInString(line) > 500 {
+			writeError(w, 400, gen.VALIDATIONFAILED, "对话过长。")
+			return
+		}
+	}
+	if !in.Consent || (in.Image != "") != in.ImageConsent {
+		writeError(w, 403, gen.FORBIDDEN, "请先确认本次外发内容。")
+		return
+	}
+	// Decode the request before taking a database connection.
+	s.agent(func(a *agentRequest) (any, error) {
+		t := a.tools
+		if !t.Enabled || a.account.Panel || a.account.Policy.Restricted || in.Mode == "dot" && !t.Dot ||
+			in.Inventory && !t.Inventory || in.Memory && (!t.Memory || in.Mode != "dot") ||
+			(in.Draft != nil || in.Image != "") && (in.Mode != "agent" || !t.Trace || a.account.Role != "admin") ||
+			in.Image != "" && in.Draft == nil {
+			return nil, agentDenied()
+		}
+		j := &inferenceJob{in: in, account: a.account, data: agentDashboard{Tools: t, Now: a.now}}
+		if p := in.Draft; p != nil {
+			if len(p.Walls) > 100 || len(p.Items) > 100 || len(p.Rooms) > 64 || !p.Automatic || p.Append && len(p.Walls) > 0 {
+				return nil, agentInvalid("无效的导入草稿。")
+			}
+			if (p.Append || len(p.Items) > 0 || len(p.Rooms) > 0) && !t.Import {
+				return nil, agentDenied()
+			}
+			version, err := a.checkPlan(p.Version, p.Append)
+			if err != nil {
+				return nil, err
+			}
+			j.layoutRevision = version
+		}
+		if in.Inventory || in.Memory {
+			value, err := a.dashboard()
+			if err != nil {
+				return nil, err
+			}
+			j.data = value.(agentDashboard)
+			if !in.Inventory {
+				j.data.Items = nil
+			}
+			if len(j.data.Items) > 100 {
+				return nil, agentInvalid("清单超过 100 件，请取消分享清单。")
+			}
+		}
+		return j, nil
+	})(w, r)
+}
+
+// Each verification has a fresh, short transaction. A model that stalls
+// cannot hold the deployment guard, block revocation, or consume the pool.
+func (j *inferenceJob) verify(ctx context.Context, r *http.Request, accounts *PGAccounts, s *Server, plan *agentPlan) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	sid, _ := ctx.Value(sessionKey{}).(string)
+	if current, err := s.current(ctx, j.account, sid); err != nil || !current || !agentEnabled() {
+		return agentDenied()
+	}
+	tx, err := accounts.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	a := &agentRequest{ctx: ctx, tx: tx, req: r, account: j.account, user: j.account.ID, home: *j.account.HouseholdID, group: s.options.Group}
+	if err = a.load(); err != nil {
+		return err
+	}
+	if j.in.Draft != nil {
+		current, err := a.checkPlan(j.in.Draft.Version, j.in.Draft.Append)
+		if err != nil {
+			return err
+		}
+		if current != j.layoutRevision {
+			return agentStale()
+		}
+	}
+	if plan != nil {
+		_, err = a.prepareLayout(*plan)
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+func previewJPEG(data string) (string, error) {
+	if data == "" {
+		return "", nil
+	}
+	raw, err := base64.StdEncoding.Strict().DecodeString(data)
+	if err != nil {
+		return "", err
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || cfg.Width > 1024 || cfg.Height > 1024 || cfg.Width == 0 || cfg.Height == 0 {
+		return "", errors.New("size")
+	}
+	img, err := jpeg.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return "", err
+	}
+	var clean bytes.Buffer
+	if err = jpeg.Encode(&clean, img, &jpeg.Options{Quality: 80}); err != nil || clean.Len() > 135<<10 {
+		return "", errors.New("image")
+	}
+	return base64.StdEncoding.EncodeToString(clean.Bytes()), nil
+}
+
+func (s *Server) runInference(w http.ResponseWriter, r *http.Request, accounts *PGAccounts, j *inferenceJob) {
+	wait, cancelWait := context.WithTimeout(r.Context(), time.Second)
+	release, err := s.modelTasks.acquire(wait)
+	cancelWait()
+	if err != nil {
+		writeError(w, 503, gen.INTERNAL, "模型繁忙，请稍后重试或使用本地处理。")
+		return
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(r.Context(), 22*time.Second)
+	defer cancel()
+	r = r.WithContext(ctx)
+	image, err := previewJPEG(j.in.Image)
+	if err != nil {
+		writeError(w, 400, gen.VALIDATIONFAILED, "图片无效或过大，请裁剪后重试。")
+		return
+	}
+	var feedback any
+	for step := 1; step <= 2; step++ {
+		llm, _, e := s.modelFor(r)
+		if e != nil || !llm.Configured() {
+			writeError(w, 400, gen.VALIDATIONFAILED, "请先在 Bot 配置可用的模型。")
+			return
+		}
+		if llm.Provider() != j.in.Provider || llm.Model() != j.in.Model || !agentEnabled() {
+			writeError(w, 409, gen.CONFLICT, "模型或渠道已更新，请重新预览。")
+			return
+		}
+		if image != "" && !llm.Vision() {
+			writeError(w, 400, gen.VALIDATIONFAILED, "此模型仅支持文字和几何数据。")
+			return
+		}
+		task, err := j.payload(feedback)
+		if err != nil || len(task) > 64<<10 {
+			writeError(w, 400, gen.VALIDATIONFAILED, "外发上下文过大，请精简后重试。")
+			return
+		}
+		if j.verify(ctx, r, accounts, s, nil) != nil {
+			writeError(w, 409, gen.CONFLICT, "权限或户型已变化，请重新打开对话。")
+			return
+		}
+		if !s.externalBudget(w, r) {
+			return
+		}
+		raw, err := llm.CompleteJSON(ctx, plannerInstructions, string(task), image)
+		if err != nil {
+			writeError(w, 502, gen.INTERNAL, "模型不可用或未返回有效 JSON。没有执行操作，可改用本地处理。")
+			return
+		}
+		proposal, observation, err := j.interpret(raw)
+		if err == nil {
+			err = j.verify(ctx, r, accounts, s, proposal.Draft)
+			var invalid *agentError
+			if err != nil && proposal.Draft != nil && errors.As(err, &invalid) && invalid.status == 400 {
+				observation = map[string]any{"rejected": raw, "layoutError": invalid.message}
+				err = nil
+			} else if err != nil {
+				writeError(w, 409, gen.CONFLICT, "权限或户型已变化，结果已丢弃。")
+				return
+			}
+			if observation == nil {
+				proposal.Steps = step
+				writeJSON(w, 200, proposal)
+				return
+			}
+			feedback = observation
+			continue
+		}
+		var problem *agentError
+		if errors.As(err, &problem) {
+			writeError(w, problem.status, problem.code, problem.message)
+			return
+		}
+		break
+	}
+	writeError(w, 422, gen.VALIDATIONFAILED, "模型方案未通过校验，请补充描述。原数据未修改。")
+}

@@ -7,11 +7,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 )
 
 func agentTestBuild() string {
+	if os.Getenv("AGENT_ISOLATED_DIST") == "inference" {
+		return "../../.cache/inference-dist"
+	}
 	if os.Getenv("AGENT_ISOLATED_DIST") == "dot" {
 		return "../../.cache/dot-dist"
 	}
@@ -43,9 +47,14 @@ func TestAgentBrowser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	runAgentScript(t, in, "scripts/check_agent.py")
+}
+
+func runAgentScript(t *testing.T, in []byte, script string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 160*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "python", "scripts/check_agent.py")
+	cmd := exec.CommandContext(ctx, "python", script)
 	cmd.Dir = "../.."
 	cmd.Stdin = bytes.NewReader(in)
 	cmd.Env = append(os.Environ(), "PYTHONUTF8=1", "PGPASSWORD=", "TEST_DATABASE_URL=")
@@ -54,4 +63,31 @@ func TestAgentBrowser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestInferenceBrowser(t *testing.T) {
+	if os.Getenv("RUN_AGENT_BROWSER") != "1" {
+		t.Skip("requires Edge + local build")
+	}
+	a := agentSetup(t, "latest")
+	a.withModel(t, func(input string) string {
+		switch {
+		case strings.Contains(input, "data:image/jpeg;base64,"):
+			return `{"tool":"layout","text":"已经核对缩略图"}`
+		case strings.Contains(input, "出门"):
+			return `{"tool":"remind","text":"带上钥匙","minute":510}`
+		case strings.Contains(input, "调整桌子"):
+			return `{"tool":"layout","moves":[{"index":1,"x":150,"y":130}],"text":"桌子调整完毕"}`
+		default:
+			return `{"tool":"reply","text":"已收到问题"}`
+		}
+	})
+	a.call(t, "PUT", "/api/agent/tools", `{"enabled":true,"inventory":true,"memory":true,"reminders":true,"dot":true,"trace":true,"import":true}`, 200)
+	server := httptest.NewServer(a.srv)
+	defer server.Close()
+	data, err := json.Marshal(map[string]string{"url": server.URL, "name": a.cookie.Name, "value": a.cookie.Value})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runAgentScript(t, data, "scripts/check_inference.py")
 }

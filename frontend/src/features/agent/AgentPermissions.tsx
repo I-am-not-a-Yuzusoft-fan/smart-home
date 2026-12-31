@@ -22,7 +22,7 @@ const grants = [
   ['lights', '模拟灯光建议', '仅限我指定的模拟灯。每次需要先预览、再确认，不会自动执行。', 'reminders'],
   ['control', 'Dot 设备控制', '仅限单台模拟灯、风扇或净化器。每次需预览并确认，保护期和家庭权限仍生效。', 'dot'],
   ['physical', 'Dot 米家真机控制', '仅限本家庭已绑定的米家台灯开关。需另行确认，定时提醒不会自动开灯。', 'control'],
-  ['trace', '识图建户', '仅管理员。图片留在本机，识别墙体和门窗后提交坐标校验。', 'enabled'],
+  ['trace', '识图建户', '仅管理员。默认本机识图。仅在外发预览中单独勾选后，才会发送缩略图。', 'enabled'],
   [
     'import',
     '导入房间与物品',
@@ -68,7 +68,7 @@ export default function AgentPermissions({ data, busy, client, change, admin }: 
           启用 Agent 模式和个人工具
         </label>
         <p className="mt-1.5 text-xs leading-relaxed text-text-secondary">
-          仅对本家庭中的本人账号生效。工具按规则运行，不调用外部模型。暂停或切回稳定版会保留备注和计划，重新启用后学习从头开始。退出家庭、角色变化或转为受限账号会清除个人记忆。
+          仅对本家庭中的本人账号生效。默认本地处理，调用外部模型需逐次确认。暂停或切回稳定版会保留备注和计划，重新启用后学习从头开始。退出家庭、角色变化或转为受限账号会清除个人记忆。
           {data.learningSince && ' 当前授权起点为 ' + timeText(data.learningSince, data.zone) + '。'}
         </p>
       </div>

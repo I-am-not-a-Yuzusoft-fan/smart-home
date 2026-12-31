@@ -1235,7 +1235,7 @@ paths:
           $ref: "#/components/responses/Unauthenticated"
     put:
       operationId: saveButlerModel
-      summary: 保存个人 DeepSeek 配置，省略密钥时沿用个人密钥
+      summary: 保存三个聊天模式的个人模型配置，仅同供应商可沿用密钥
       requestBody:
         required: true
         content:
@@ -1245,7 +1245,7 @@ paths:
               required: [model]
               additionalProperties: false
               properties:
-                model: { type: string, enum: [deepseek-flash, deepseek-v4-pro] }
+                model: { type: string, enum: [deepseek-flash, deepseek-v4-pro, gpt-4.1-mini, gpt-4.1, gemini-3.1-flash-lite, gemini-3.5-flash-lite] }
                 apiKey: { type: string, writeOnly: true, maxLength: 512 }
       responses:
         "200":
@@ -1286,7 +1286,7 @@ paths:
     post:
       operationId: parseButler
       summary: 解析当前自然语言指令（E3）
-      description: 仅 allowExternalLLM=true 时向外部 LLM 发送当前输入与最近最多 4 条会话输入（总计不超过 5 条）；不发送户型、房间、设备清单、设备状态或操作记录。会话闲置 30 分钟后清除；未授权、超时或未配置时使用本地关键词解析。
+      description: 外发须逐次同意。发送本次输入及允许访问的设备名称、类型、房间和临时代号，排除门锁和智能插座。不附加历史对话、实时状态或永久设备编号。
       requestBody:
         required: true
         content:
@@ -1303,6 +1303,12 @@ paths:
                 conversationId:
                   type: string
                   maxLength: 80
+                expectedProvider:
+                  type: string
+                  description: 确认预览时显示的供应商
+                expectedModel:
+                  type: string
+                  description: 确认预览时显示的模型
                 allowExternalLLM:
                   type: boolean
                   default: false
@@ -1444,8 +1450,10 @@ components:
   schemas:
     ButlerModelStatus:
       type: object
-      required: [model, configured, personal]
+      required: [model, configured, personal, provider, vision]
       properties:
+        provider: { type: string }
+        vision: { type: boolean }
         model: { type: string }
         configured: { type: boolean }
         personal: { type: boolean }

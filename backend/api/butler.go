@@ -260,6 +260,8 @@ func (s *Server) ProbeButler(w http.ResponseWriter, r *http.Request) {
 type butlerParseRequest struct {
 	Utterance        string `json:"utterance"`
 	ConversationID   string `json:"conversationId"`
+	ExpectedProvider string `json:"expectedProvider,omitempty"`
+	ExpectedModel    string `json:"expectedModel,omitempty"`
 	AllowExternalLLM bool   `json:"allowExternalLLM,omitempty"`
 	ForceFallback    bool   `json:"forceFallback,omitempty"`
 	ClarifyItemID    string `json:"clarifyItemId,omitempty"`
@@ -334,13 +336,17 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 
 	if externalConsent {
 		llm, _, _ := s.modelFor(r)
+		if (req.ExpectedProvider != "" || req.ExpectedModel != "") && (req.ExpectedProvider != llm.Provider() || req.ExpectedModel != llm.Model()) {
+			writeError(w, 409, gen.CONFLICT, "模型设置已更改，请重新确认外发。")
+			return
+		}
 		if llm.Configured() {
 			if !s.externalBudget(w, r) {
 				return
 			}
 			if p, err := privateIntent(r.Context(), llm, utterance, devices); err == nil {
 				parsed = p
-				source = "deepseek"
+				source = llm.Provider()
 				parsedOK = true
 			} else {
 				s.log.InfoContext(r.Context(), "外部 LLM 解析失败，已自动降级至本地关键词解析")

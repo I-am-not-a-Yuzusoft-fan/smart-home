@@ -128,3 +128,27 @@ func TestButlerModelPersistsAcrossRestartAndExpiresOn7dOrRedeploy(t *testing.T) 
 		t.Fatalf("expected invalidated config after redeploy, got personal=%v err=%v", personalRedeploy, err)
 	}
 }
+func TestProviderKeyNotReadableByBlueRevision(t *testing.T) {
+	secrets := &memRuntimeSecretStore{epoch: "one", ttl: time.Hour}
+	acct := Account{ID: uuid.New(), Role: "admin"}
+	server := New(nil, nil, nil, nil, nil, NewSessionCodec("fixture", time.Hour), false, "test", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	server.SetRuntimeSecrets(secrets)
+	r := httptest.NewRequest("GET", "/api/butler/model", nil)
+	r = r.WithContext(context.WithValue(r.Context(), accountKey{}, acct))
+	for _, model := range []string{"deepseek-flash", "gpt-4.1-mini", "gemini-3.1-flash-lite", "deepseek-v4-pro"} {
+		if err := server.savePersonalModel(r, personalModel{Model: model, APIKey: "fixture"}); err != nil {
+			t.Fatal(err)
+		}
+		legacy, err := server.readModelSlot(r, "")
+		if err != nil || (legacy != nil) != strings.HasPrefix(model, "deepseek-") {
+			t.Fatal("legacy secret mismatch", model)
+		}
+		current, err := server.readPersonalModel(r)
+		if err != nil || current == nil || current.Model != model {
+			t.Fatal("provider lost", model)
+		}
+	}
+	if err := server.clearPersonalModel(r); err != nil || len(secrets.entries) > 0 {
+		t.Fatal("unexpected remaining credentials")
+	}
+}

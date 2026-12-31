@@ -27,7 +27,7 @@ import ModelSettings from './ModelSettings.tsx'
 import ExternalReview from './ExternalReview.tsx'
 import { toast } from 'sonner'
 import {
-  dismissButlerSuggestion,
+  dismissButlerSuggestion, providerLabels, type ModelProvider, type ButlerModelStatus,
   executeButler,
   listButlerSuggestions,
   parseButler,
@@ -59,7 +59,7 @@ type ChatMessage = {
   role: 'user' | 'assistant'
   text: string
   createdAt: number
-  source?: 'deepseek' | 'keyword-fallback'
+  source?: ModelProvider | 'keyword-fallback'
   externalApproved?: boolean
   parseResult?: ButlerParseResult
   utterance?: string
@@ -188,7 +188,7 @@ export default function ButlerPanel({
     if (!restricted && tab === 'habits') void loadHabits()
   }, [open, tab, restricted, loadHabits])
 
-  const sendUtterance = async (rawText: string, clarifyItemId?: string, approvedQuestion?: string) => {
+  const sendUtterance = async (rawText: string, clarifyItemId?: string, approvedQuestion?: string, target?:ButlerModelStatus) => {
     const text = rawText.trim()
     if (!text || inFlight.current || sending || executingId) return
     const permissions = parsePermissions(canUseModel, text, approvedQuestion, clarifyItemId)
@@ -218,8 +218,10 @@ export default function ButlerPanel({
         utterance: text,
         conversationId,
         ...permissions,
+        expectedProvider: target?.provider,
+        expectedModel: target?.model,
         clarifyItemId,
-      })
+      }, userId)
       setMessages((prev) => [
         ...prev,
         {
@@ -361,7 +363,7 @@ export default function ButlerPanel({
           {canUseModel && mode==='ai' && !previewQuestion && <>
           <button
             type="button"
-            onClick={() => setSettings((v) => !v)}
+            onClick={() => scope ? scope.openModel() : setSettings((v) => !v)}
             aria-pressed={settings}
             aria-label="模型设置"
             title="模型设置"
@@ -440,9 +442,9 @@ export default function ButlerPanel({
         <ExternalReview question={previewQuestion} onCancel={() => {
           setPreviewQuestion(undefined)
           requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }))
-        }} onConfirm={(question) => void sendUtterance(input, undefined, question)} />
+        }} onConfirm={(question,target) => void sendUtterance(input, undefined, question,target)} />
       ) : canUseModel && settings ? (
-        <ModelSettings key={storageScope} onBack={() => setSettings(false)} />
+        <ModelSettings account={userId} key={storageScope} onBack={() => setSettings(false)} />
       ) : <>
       {/* 标签栏 */}
       <div className="flex items-center justify-between border-b border-border-default bg-bg-subtle/50 px-3 py-1.5 text-xs">
@@ -535,7 +537,8 @@ export default function ButlerPanel({
               const pr = msg.parseResult
               const blocked = pr?.status === 'confirm' && !msg.executed && !msg.cancelled
                 ? blockedReason(pr, msg.preview, states ?? {}, connected, Date.now() - msg.createdAt) : ''
-              const isExternal = msg.source === 'deepseek'
+              const isExternal = !!msg.source && msg.source!=='keyword-fallback'
+              const provider = isExternal ? providerLabels[msg.source as ModelProvider] : '本地解析'
               const isExecFailure = msg.execStatus === 'rejected' || msg.execStatus === 'partial' || msg.execStatus === 'error'
               return (
                 <div
@@ -563,7 +566,7 @@ export default function ButlerPanel({
                               }}
                             >
                               <Sparkles className="h-2.5 w-2.5" />
-                              DeepSeek
+                              {provider}
                             </span>
                           ) : (
                             <span className="inline-flex items-center gap-1 rounded-full border border-border-default bg-bg-subtle px-1.5 py-0.5 font-medium text-text-secondary">
@@ -576,7 +579,7 @@ export default function ButlerPanel({
                     ) : null}
 
                     {/* 外部模型降级说明：低饱和度中性提示，避免大面积黄色警告 */}
-                    {msg.externalApproved && msg.source !== 'deepseek' && (
+                    {msg.externalApproved && !isExternal && (
                       <div
                         className="mb-2 flex items-start gap-1.5 rounded-lg border px-2 py-1.5 text-[11px] leading-snug"
                         style={{
@@ -670,7 +673,7 @@ export default function ButlerPanel({
                                     {a.itemName}
                                   </span>
                                   <span className="shrink-0 text-[10px] text-text-muted">
-                                    {isExternal ? 'DeepSeek' : '本地解析'}
+                                    {provider}
                                   </span>
                                 </div>
                                 <div className="flex items-center justify-between gap-2 text-[11px]">
@@ -775,7 +778,7 @@ export default function ButlerPanel({
               <div className="flex items-start">
                 <div className="inline-flex items-center gap-2 rounded-xl border border-border-default bg-bg-app px-3 py-2 text-xs text-text-secondary">
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
-                  <span>{sendingMode === 'external' ? '正在请求 DeepSeek 外部模型解析…' : '正在本地解析指令…'}</span>
+                  <span>{sendingMode === 'external' ? '正在请求外部模型解析…' : '正在本地解析指令…'}</span>
                 </div>
               </div>
             ) : null}

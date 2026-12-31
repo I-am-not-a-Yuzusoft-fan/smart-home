@@ -204,6 +204,10 @@ func (s *Server) Authorize(ctx context.Context, actor, item uuid.UUID, capabilit
 // Request paths are checked before dispatch, not only in the React interface.
 func (s *Server) permitPath(r *http.Request, a Account) bool {
 	p := r.URL.Path
+	// A shared browser may have logged into a different account in another tab.
+	if expected := r.Header.Get("X-Model-User"); strings.HasPrefix(p, "/api/butler/") && expected != "" && expected != a.ID.String() {
+		return false
+	}
 	get := r.Method == http.MethodGet || r.Method == http.MethodHead
 	if a.Panel {
 		return (get && p == "/api/auth/me") || (p == "/api/panel" && (get || r.Method == http.MethodPost))

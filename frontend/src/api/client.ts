@@ -1010,7 +1010,7 @@ export type ButlerClarifyOption = {
 export type ButlerParseResult = {
   confirmationToken?: string
   status: 'confirm' | 'clarify' | 'rejected' | 'unparseable' | 'answer'
-  source: 'deepseek' | 'keyword-fallback'
+  source: ModelProvider | 'keyword-fallback'
   intent: ButlerParsedIntent
   actions: ButlerPlannedAction[]
   clarifyOptions?: ButlerClarifyOption[]
@@ -1061,16 +1061,20 @@ export type ButlerHabitReport = {
   suggestions: ButlerHabitSuggestion[]
 }
 
-export type ButlerModelStatus = { model: string; configured: boolean; personal: boolean }
+export type ModelProvider = 'deepseek' | 'openai' | 'gemini' | 'custom'
+export const providerLabels = { deepseek:'DeepSeek', openai:'OpenAI', gemini:'Gemini', custom:'部署者配置的接口' }
+export type ButlerModelStatus = { model: string; provider:ModelProvider; vision:boolean; configured: boolean; personal: boolean }
 const modelPath = '/api/butler/model'
-export const getButlerModel = () => request<ButlerModelStatus>(modelPath)
-export const saveButlerModel = (model: string, apiKey?: string) =>
-  request<ButlerModelStatus>(modelPath, { method: 'PUT', body: JSON.stringify({ model, apiKey }) })
-export const clearButlerModel = () => request<ButlerModelStatus>(modelPath, { method: 'DELETE' })
+const modelHeaders = (account?:string) => account ? { 'X-Model-User':account } : undefined
+export const getButlerModel = (account?:string) => request<ButlerModelStatus>(modelPath,{headers:modelHeaders(account)})
+export const saveButlerModel = (model: string, apiKey?: string, account?:string) =>
+  request<ButlerModelStatus>(modelPath, { method: 'PUT', headers:modelHeaders(account), body: JSON.stringify({ model, apiKey }) })
+export const clearButlerModel = (account?:string) => request<ButlerModelStatus>(modelPath, { method: 'DELETE',headers:modelHeaders(account) })
 
 /** 非破坏性测试外部 LLM（DeepSeek / OpenAI 兼容）连通性。 */
-export const probeButler = () =>
+export const probeButler = (account?:string) =>
   request<ButlerProbeResult>('/api/butler/probe', {
+    headers:modelHeaders(account),
     method: 'POST',
     body: JSON.stringify({}),
   })
@@ -1080,10 +1084,13 @@ export const parseButler = (input: {
   utterance: string
   conversationId: string
   allowExternalLLM?: boolean
+  expectedModel?: string
+  expectedProvider?: string
   forceFallback?: boolean
   clarifyItemId?: string
-}) =>
+},account?:string) =>
   request<ButlerParseResult>('/api/butler/parse', {
+    headers:modelHeaders(account),
     method: 'POST',
     body: JSON.stringify(input),
   })
