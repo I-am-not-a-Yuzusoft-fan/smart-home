@@ -303,3 +303,21 @@
   --radius-md: var(--radius-md);
   --radius-lg: var(--radius-lg);
 }
+/* Keep the actual editor usable beside the same conversation during a staged import. */
+[data-radix-popper-content-wrapper]:has(> [data-review-docked="true"]) {
+  position: fixed !important;
+  inset: auto 12px 12px auto !important;
+  transform: none !important;
+  z-index: 45 !important;
+}
+[data-review-docked="true"] {
+  width: 348px !important;
+  height: min(600px, calc(100dvh - 84px)) !important;
+  animation: none !important;
+}
+@media (max-width: 767px) {
+  [data-review-docked="true"] {
+    width: calc(100vw - 24px) !important;
+    height: min(350px, 44dvh) !important;
+  }
+}

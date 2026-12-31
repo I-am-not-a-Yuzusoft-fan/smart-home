@@ -312,7 +312,7 @@ export default function AgentTrace({ client, data, version, canDraw, onApplied, 
           <p className="text-xs">新增 {review.segments} 段墙体、{review.doors} 扇门、{review.windows} 扇窗。墙体按交点切分。</p>
 
           {/* 智能房间用途推断与命名 */}
-          {roomDrafts.length > 0 && <div className="space-y-1.5 rounded-md border border-border-default bg-bg-surface p-2 text-xs">
+          {data.tools.import && roomDrafts.length > 0 && <div className="space-y-1.5 rounded-md border border-border-default bg-bg-surface p-2 text-xs">
             <label className="flex items-center gap-2 font-medium">
               <input type="checkbox" checked={includeRooms}
                 onChange={e => { setIncludeRooms(e.target.checked); setRenovationDirty(true) }} />
@@ -344,7 +344,7 @@ export default function AgentTrace({ client, data, version, canDraw, onApplied, 
           </div>}
 
           {/* 智能家具识别、布局与挂墙关联 */}
-          <div className="space-y-1.5 rounded-md border border-border-default bg-bg-surface p-2 text-xs">
+          {!data.tools.import ? <p className="text-xs">需要命名或布置时，请先在 Bot 授权「导入房间与物品」。</p> : <div className="space-y-1.5 rounded-md border border-border-default bg-bg-surface p-2 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-1">
               <label className="flex items-center gap-2 font-medium">
                 <input type="checkbox" checked={includeItems}
@@ -385,7 +385,7 @@ export default function AgentTrace({ client, data, version, canDraw, onApplied, 
                   onClick={() => { setItemDrafts(old => old.filter((_, j) => j !== idx)); setRenovationDirty(true) }}>移除</button>
               </div>)}
             </div>}
-          </div>
+          </div>}
 
           {!renovationDirty && ((review.roomNameCount ?? 0) > 0 || (review.itemCount ?? 0) > 0) && (
             <p className="text-xs text-accent">

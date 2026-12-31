@@ -324,6 +324,10 @@ export default function ButlerPanel({
   return (
     <PopoverContent
       aria-label="智能管家对话"
+      data-review-docked={scope?.reviewing ? 'true' : undefined}
+      onInteractOutside={e=>{
+        if(scope?.reviewing && e.target instanceof Element && e.target.closest('main[data-agent-canvas]')) e.preventDefault()
+      }}
       side={layout.side}
       sideOffset={layout.sideOffset}
       collisionPadding={layout.collisionPadding}

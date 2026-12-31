@@ -148,7 +148,28 @@ export default function ToolChat({ mode, actions, workspace }: Props) {
             return line(
               '已识别 ' + draft.walls.length + ' 条墙线。已有户型不会被替换。可单独选择物品 JSON 进行追加。',
             )
-          const result = await client.previewPlan(rev, draft)
+          if (draft.items?.length && !tools.import) return line('请先在 Bot 授权「导入房间与物品」。')
+          let result = await client.previewPlan(rev, draft)
+          if (
+            !controller.signal.aborted &&
+            tools.import &&
+            !draft.items?.length &&
+            /智能布置|推荐家具/.test(prompt) &&
+            result.suggestedItems?.length
+          ) {
+            draft.items = result.suggestedItems.map(({ name, typeKey, roomHash, roomName, x, y, rotation }) => ({
+              name,
+              typeKey,
+              roomHash,
+              roomName,
+              x,
+              y,
+              rotation,
+            }))
+            draft.rooms = result.layout.names ?? undefined
+            task.summary += ' 预览含系统推荐的家具与模拟设备。'
+            result = await client.previewPlan(rev, draft)
+          }
           if (controller.signal.aborted) {
             await client.cancel(rev, result.token)
             return

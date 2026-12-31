@@ -146,7 +146,7 @@ export function combine(version: number, bundle?: Bundle, visual?: Visual) {
     return { ...item, roomName: prefix[1] }
   })
   const draft: Draft = {
-    automatic:true,
+    automatic: true,
     version,
     walls,
     items: placements,

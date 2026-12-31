@@ -106,6 +106,29 @@ def run(report):
         require(report["switch"]["status"].get(200) == 3 and
                 set(report["switch"]["status"]) <= {200, 400, 409}, "Confirmation was replayable")
         require(lab.sql("SELECT count(*) FROM command_log WHERE status='ok'") == "3", "Duplicate command")
+        # Real channel pause invalidates a previously approved action, and the
+        # same account must opt back in to see the private journal again.
+        report["stage"] = "pause-with-preview"
+        actor, last = requests[0]
+        action = {"itemId": last["itemId"], "on": not last["on"]}
+        proposal, _ = expect(green, 200, "/api/agent/dot/switch", action, **actor)
+        action["token"] = proposal["token"]
+        lab.activate("paused")
+        green.wait(False)
+        expect(green, 503, "/api/agent/dot/switch", action, **actor)
+        lab.activate("latest")
+        green.wait(True)
+        paused, _ = expect(green, 200, "/api/agent", **actor)
+        require(not paused["tools"]["enabled"] and not paused.get("entries"), "Journal visible during pause")
+        actor["agent"]["agentRevision"] = paused["revision"]
+        expect(green, 403, "/api/agent/dot/switch", action, **actor)
+        resumed, _ = expect(green, 200, "/api/agent/tools", {**paused["tools"], "enabled": True},
+                            method="PUT", **actor)
+        actor["agent"]["agentRevision"] = resumed["revision"]
+        require(len(resumed["entries"]) == 1, "Journal lost across pause")
+        expect(green, 409, "/api/agent/dot/switch", action, **actor)
+        require(lab.sql("SELECT count(*) FROM command_log") == "3", "Stale action on resume")
+        report["pausedApprovalRejected"] = True
         report["stage"] = "done"
         report["passed"] = True
 

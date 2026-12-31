@@ -82,7 +82,7 @@ export function interpret(mode: 'agent' | 'dot', raw: string, data: Dashboard): 
     .replace(/\s+/g, '')
     .replace(/^(?:请|帮我|麻烦|请帮我)+/, '')
     .replace(/[。！!]$/, '')
-  if (!dot && /导入|户型图|描图|识图|画户型|校准|修复|摆放/.test(s)) {
+  if (!dot && /导入|户型图|描图|识图|画户型|校准|修复|摆放|识别.*家具|智能布置/.test(s)) {
     if (!t.trace) return denied('识图建户')
     return /精细描图|手动校准|两点校准/.test(s) ? view('trace') : { kind: 'attach' }
   }

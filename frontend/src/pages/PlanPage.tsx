@@ -115,6 +115,8 @@ import { connectLiveState, useLiveStore } from '../store/liveState.ts'
 import { useNow } from '../features/control/useNow.ts'
 import { liveValuesFor, stampedSummary } from '../features/control/live.ts'
 import { AgentProvider } from '../features/agent/AgentProvider.tsx'
+import { Button } from '../components/ui/button.tsx'
+import type { EditorPreview } from '../features/agent/ImportReview.tsx'
 
 type Props = {
   user: SessionUser
@@ -389,7 +391,13 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   const [filters, setFilters] = useState<ItemFilters>({ room: '', kind: '', q: '' })
   const [showTypes, setShowTypes] = useState(false)
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('control')
-  const [viewMode, setViewMode] = useState<CanvasViewMode>('2d')
+  const [preferredView, setViewMode] = useState<CanvasViewMode>('2d')
+  // Only the renderer receives temporary objects. The editor, history, live
+  // equipment store and device handlers always refer to the committed home.
+  const [scene, setScene] = useState<EditorPreview | null>(null)
+  const drawing = scene?.plan ?? plan
+  const viewMode = scene ? '2d' : preferredView
+  const visibleItems = useMemo(() => scene ? [...items, ...scene.items] : items, [items, scene?.items])
   const [showTextures, setShowTextures] = useState(true)
   const { loaded: floorTextures, failed: textureError } = useFloorTextureImages(showTextures || viewMode === '3d', imageRetry, viewMode === '3d')
   const [leftOpen, setLeftOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1280 : true))
@@ -401,12 +409,15 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   const [showImportExport, setShowImportExport] = useState(false)
   const [pendingWallDelete, setPendingWallDelete] = useState<{ id: string; message: string } | null>(null)
   const canvasTheme = useCanvasTheme()
-  const effectiveMode: WorkspaceMode = user.role === 'admin' ? workspaceMode : 'control'
+  const effectiveMode: WorkspaceMode = user.role === 'admin' ? (scene ? 'edit' : workspaceMode) : 'control'
   const [showDims, setShowDims] = useState(true)
   // 正在拖的端点：整段坐标都存下来，渲染预览时直接用，不必回头找 wall。
   const [editing, setEditing] = useState<Edit | null>(null)
   const [hoverId, setHoverId] = useState<string | null>(null)
-  const [viewport, setViewport] = useState<Viewport>({ scale: 1, x: 0, y: 0 })
+  const [editorViewport, setEditorViewport] = useState<Viewport>({ scale: 1, x: 0, y: 0 })
+  const [reviewViewport, setReviewViewport] = useState<Viewport>({ scale: 1, x: 0, y: 0 })
+  const viewport = scene ? reviewViewport : editorViewport
+  const setViewport = scene ? setReviewViewport : setEditorViewport
   const [spaceDown, setSpaceDown] = useState(false)
   // 网格吸附默认关：户型以真实尺寸为准，网格是辅助对齐，不该在你没要求时替你改数字。
   const [gridSnap, setGridSnap] = useState(false)
@@ -512,23 +523,23 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   // 轻量轮换：家具保持原顺序，设备整体转一格；选中项最后渲染。
   // 重叠关系只影响设备透明度，不参与排序——未来 3D 渲染可复用 selected 语义。
   const renderedItems = useMemo(() => {
-    const selected = items.find((item) => item.id === selectedItemId)
-    const rest = items.filter((item) => item.id !== selectedItemId)
+    const selected = visibleItems.find((item) => item.id === selectedItemId)
+    const rest = visibleItems.filter((item) => item.id !== selectedItemId)
     const furniture = rest.filter((item) => item.kind !== 'device')
     const devices = rest.filter((item) => item.kind === 'device')
     const offset = devices.length > 0 ? topPhase % devices.length : 0
     const rotatedDevices = [...devices.slice(offset), ...devices.slice(0, offset)]
     return [...furniture, ...rotatedDevices, ...(selected ? [selected] : [])]
-  }, [items, selectedItemId, topPhase])
+  }, [visibleItems, selectedItemId, topPhase])
 
   const labels = useMemo(() => effectiveMode === 'control' ? deviceLabels(items, typeByKey, viewport.scale, selectedItemId)
     : new Map<string, DeviceLabel>(), [items, typeByKey, viewport.scale, selectedItemId, effectiveMode])
 
-  const labelObstacles = useMemo(() => items.map(item => {
+  const labelObstacles = useMemo(() => visibleItems.map(item => {
     const type = typeByKey.get(item.typeKey)
     return makeOBB2D(item.x, item.y, type?.defaultWidth ?? 60, type?.defaultDepth ?? 60, item.rotation)
   }).concat([...labels.values()].map(({ x, y, width, height }) => makeOBB2D(x + width / 2, y + height / 2, width, height, 0))),
-    [items, typeByKey, labels])
+    [visibleItems, typeByKey, labels])
 
   const topNonSelectedId = [...renderedItems]
     .reverse()
@@ -650,7 +661,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   /** 让所有墙正好落进视口，四周留 60 px。空户型就回到 1:1 原点。 */
   const fitToContent = useCallback(() => {
     showHint()
-    if (plan.corners.length === 0) {
+    if (drawing.corners.length === 0) {
       setViewport({ scale: 1, x: 0, y: 0 })
       return
     }
@@ -664,10 +675,10 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       maxX = Math.max(maxX, x)
       maxY = Math.max(maxY, y)
     }
-    for (const c of plan.corners) take(c.x, c.y)
+    for (const c of drawing.corners) take(c.x, c.y)
     // 半圆墙会鼓到包围盒外面（顶墙弯 180° 能顶出去一个半径），
     // 只按角点算会把它和弧长标注一起裁掉。
-    for (const w of plan.walls) {
+    for (const w of drawing.walls) {
       if (Math.abs(w.arcExtent) < 0.5) continue
       for (const pt of arcPoints({ x: w.ax, y: w.ay }, { x: w.bx, y: w.by }, w.arcExtent)) take(pt.x, pt.y)
     }
@@ -682,7 +693,19 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       x: (size.width - bw * scale) / 2 - minX * scale,
       y: (size.height - bh * scale) / 2 - minY * scale,
     })
-  }, [plan.corners, plan.walls, size.height, size.width])
+  }, [drawing.corners, drawing.walls, size.height, size.width, setViewport])
+  const previewToken = scene?.token
+  useEffect(() => {
+    if (previewToken) fitToContent()
+  }, [previewToken,fitToContent])
+
+  function zoomReview(factor: number) {
+    setReviewViewport(v => {
+      const scale = clamp(v.scale * factor, ZOOM_MIN, ZOOM_MAX)
+      return {scale, x: size.width / 2 + (v.x - size.width / 2) * scale / v.scale,
+        y: size.height / 2 + (v.y - size.height / 2) * scale / v.scale}
+    })
+  }
 
   // 首次打开或跨过窄屏断点时重新全览，普通编辑和缩放保持视角。
   const compact = size.width < 640
@@ -702,9 +725,9 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
     setViewport({ scale, x: size.width / 2 - box.x * scale, y: size.height / 2 - 12 - box.y * scale })
   }
 
-  const editBusy = saving || loading || underlayBusy || !!readIssue
+  const editBusy = saving || loading || underlayBusy || !!readIssue || !!scene
   const cad = usePlanTools({
-    plan, items, types: typeByKey, active: effectiveMode === 'edit' && viewMode === '2d',
+    plan, items, types: typeByKey, active: !scene && effectiveMode === 'edit' && viewMode === '2d',
     busy: editBusy, scale: viewport.scale, singleItem: selectedItemId, singleWall: selectedId,
     clearSingle: () => { setSelectedId(null); setSelectedItemId(null); setSelectedRoomHash(null) },
     stopDrawing: () => {
@@ -826,8 +849,8 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   // 两面墙在转角处共用同一条 `M外—M内` 线段，任意夹角都严丝合缝，
   // 直角时它就是那条 45° 斜接线，和制图习惯一致。
   const { wallQuads } = useMemo(() => {
-    const byCorner = new Map<string, typeof plan.walls>()
-    for (const wall of plan.walls) {
+    const byCorner = new Map<string, typeof drawing.walls>()
+    for (const wall of drawing.walls) {
       for (const id of [wall.aId, wall.bId]) {
         const list = byCorner.get(id)
         if (list) list.push(wall)
@@ -860,7 +883,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       return da <= db ? unit(wall.bx - wall.ax, wall.by - wall.ay) : unit(wall.ax - wall.bx, wall.ay - wall.by)
     }
     /** 两墙夹角的一半正弦；自由端 / T 型路口返回 null。 */
-    const sinHalfAt = (wall: Wall, p: Pt, corner: typeof plan.walls): number | null => {
+    const sinHalfAt = (wall: Wall, p: Pt, corner: typeof drawing.walls): number | null => {
       if (corner.length !== 2) return null
       const a = outOf(wall, p)
       const other = corner[0] === wall ? corner[1] : corner[0]
@@ -879,7 +902,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
     const endFace = (
       wall: Wall,
       p: Pt,
-      corner: typeof plan.walls,
+      corner: typeof drawing.walls,
       normal: Pt,
       dir: Pt | null,
     ): [Pt, Pt] => {
@@ -913,7 +936,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       return da >= db ? [a, b] : [b, a]
     }
     const quads = new Map<string, Pt[]>()
-    for (const wall of plan.walls) {
+    for (const wall of drawing.walls) {
       const a = { x: wall.ax, y: wall.ay }
       const b = { x: wall.bx, y: wall.by }
       if (Math.abs(wall.arcExtent) >= 0.5) {
@@ -954,11 +977,11 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
     // 斜接是端点自带的，不再额外补圆点——以前锐角补圆、直角斜接，
     // 同一个三角形上就会出现「一个圆角一个尖角」。
     return { wallQuads: quads }
-  }, [plan.walls])
+  }, [drawing.walls])
 
   const liveCorners = useMemo(
-    () => plan.corners.filter((c) => plan.walls.some((w) => w.aId === c.id || w.bId === c.id)),
-    [plan.corners, plan.walls],
+    () => drawing.corners.filter((c) => drawing.walls.some((w) => w.aId === c.id || w.bId === c.id)),
+    [drawing.corners, drawing.walls],
   )
 
   /** 屏幕坐标 → 世界坐标（厘米）。 */
@@ -968,7 +991,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
 
   /** 平面图的几何中心，用来判断墙的哪一侧算"外侧"。 */
   /** 两级标注的第一级：共线且相接的墙合成一条链，出总长。 */
-  const runs = useMemo(() => collinearRuns(plan.walls), [plan.walls])
+  const runs = useMemo(() => collinearRuns(drawing.walls), [drawing.walls])
   /** 只有一面墙的链：它已经开始画外侧尺寸线，墙上的分段标签就重复了，让位。 */
   const singleRunWallIds = useMemo(
     () => new Set(runs.filter((run) => run.wallIds.length === 1).flatMap((run) => run.wallIds)),
@@ -978,14 +1001,14 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   /** 户型包围盒：外轮廓尺寸链与弧长尺寸都靠它判断"里侧/外侧"。 */
   const planBounds = useMemo(() => {
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
-    for (const c of plan.corners) {
+    for (const c of drawing.corners) {
       if (c.x < minX) minX = c.x
       if (c.x > maxX) maxX = c.x
       if (c.y < minY) minY = c.y
       if (c.y > maxY) maxY = c.y
     }
     return { minX, minY, maxX, maxY }
-  }, [plan.corners])
+  }, [drawing.corners])
 
   /**
    * 包住所有墙的包围盒（弧墙按采样点算）：尺寸线要注写在图形轮廓线以外，
@@ -1002,8 +1025,8 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       if (y < minY) minY = y
       if (y > maxY) maxY = y
     }
-    for (const c of plan.corners) push(c.x, c.y)
-    for (const w of plan.walls) {
+    for (const c of drawing.corners) push(c.x, c.y)
+    for (const w of drawing.walls) {
       push(w.ax, w.ay)
       push(w.bx, w.by)
       if (Math.abs(w.arcExtent) >= 0.5) {
@@ -1011,12 +1034,12 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       }
     }
     return { minX, minY, maxX, maxY }
-  }, [plan.corners, plan.walls])
+  }, [drawing.corners, drawing.walls])
 
   /** 只有外轮廓上的链才画尺寸线；内墙的长度由墙上的标签负责。 */
   const outerRuns = useMemo(
-    () => (plan.corners.length === 0 ? [] : outerRunsInBounds(runs, planBounds)),
-    [runs, plan.corners.length, planBounds],
+    () => (drawing.corners.length === 0 ? [] : outerRunsInBounds(runs, planBounds)),
+    [runs, drawing.corners.length, planBounds],
   )
 
   /**
@@ -1029,7 +1052,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   const dimRuns = useMemo(() => {
     if (outerRuns.length === 0) return []
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
-    for (const c of plan.corners) {
+    for (const c of drawing.corners) {
       if (c.x < minX) minX = c.x
       if (c.x > maxX) maxX = c.x
       if (c.y < minY) minY = c.y
@@ -1041,7 +1064,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
         ? near(run.a.y, maxY) && near(run.b.y, maxY)
         : near(run.a.x, minX) && near(run.b.x, minX),
     )
-  }, [outerRuns, plan.corners])
+  }, [outerRuns, drawing.corners])
 
   /** 每个房间的开间×进深：后端的栋深多边形是绕中线走的，这里只报边长，不改几何。 */
 
@@ -1066,14 +1089,14 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   }
 
   const center = (() => {
-    if (plan.corners.length === 0) return { x: 0, y: 0 }
+    if (drawing.corners.length === 0) return { x: 0, y: 0 }
     let sx = 0
     let sy = 0
-    for (const c of plan.corners) {
+    for (const c of drawing.corners) {
       sx += c.x
       sy += c.y
     }
-    return { x: sx / plan.corners.length, y: sy / plan.corners.length }
+    return { x: sx / drawing.corners.length, y: sy / drawing.corners.length }
   })()
 
   /**
@@ -1178,6 +1201,11 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   }
 
   function onMouseDown(e: Konva.KonvaEventObject<MouseEvent>) {
+    if (scene) {
+      const p = stageRef.current?.getPointerPosition()
+      if (p && e.evt.button !== 2) panRef.current = { sx:p.x, sy:p.y, vx:viewport.x, vy:viewport.y }
+      return
+    }
     if (effectiveMode === 'edit' && (saving || loading || readIssue || restoring.current)) return
     arcKeyRef.current = e.evt.altKey || e.evt.ctrlKey
     if (bend) {
@@ -1271,6 +1299,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       return
     }
 
+    if (scene) return
     const p = toWorld(raw)
     if (cad.tool) { cad.move(p); return }
     if (editing) {
@@ -1329,6 +1358,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   }
 
   async function onMouseUp(e: Konva.KonvaEventObject<MouseEvent>) {
+    if (scene) { panRef.current = null; return }
     const stage = stageRef.current
     if (panRef.current) {
       panRef.current = null
@@ -1953,10 +1983,10 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
 
   // 拖动中的那面墙按编辑后的坐标画，其余原样——这份派生数据同时喂给渲染与手柄。
   const renderWalls = editing
-    ? plan.walls.map((w) =>
+    ? drawing.walls.map((w) =>
         w.id === editing.wallId ? { ...w, ax: editing.ax, ay: editing.ay, bx: editing.bx, by: editing.by } : w,
       )
-    : plan.walls
+    : drawing.walls
 
   const selected = plan.walls.find((w) => w.id === selectedId) ?? null
 
@@ -1992,7 +2022,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       : []
   const labelSize = 12 / viewport.scale
   const wallOpenings = selected ? plan.openings.filter((o) => o.wallId === selected.id) : []
-  const wallsById = useMemo(() => new Map(plan.walls.map((w) => [w.id, w])), [plan.walls])
+  const wallsById = useMemo(() => new Map(drawing.walls.map((w) => [w.id, w])), [drawing.walls])
 
   // 有墙但推不出房间时的提示文案：空户型和"画了墙但没围上"要说不同的话，
   // 否则用户画了三面墙回到刷新，会以为房间功能坏了。
@@ -2019,18 +2049,20 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
     </label>
   )
 
-  const deviceCount = useMemo(() => items.filter((it) => it.kind === 'device').length, [items])
+  const deviceCount = useMemo(() => visibleItems.filter((it) => it.kind === 'device').length, [visibleItems])
   const wallpaperUrl = useThemeStore((s) => s.wallpaperUrl)
   const wallpaperOpacity = useThemeStore((s) => s.overrides.wallpaperOpacity ?? 0.25)
 
   return (
     <AgentProvider
       enabled={agentEnabled}
+      reviewing={!!scene}
+      onPreview={setScene}
       user={user}
       plan={plan}
       types={types}
       version={plan.version}
-      canDraw={!editBusy && !plan.walls.length && !plan.staleRooms.length && !items.length}
+      canDraw={!saving && !loading && !underlayBusy && !readIssue && !plan.walls.length && !plan.staleRooms.length && !items.length}
       onApplied={async (uncertain = false) => {
         setWorkspaceMode('edit')
         setViewMode('2d')
@@ -2066,10 +2098,10 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
         }}
         liveConnected={liveConnected && !readIssue}
         loading={loading}
-        roomCount={plan.rooms.length}
+        roomCount={drawing.rooms.length}
         deviceCount={deviceCount}
-        leftOpen={leftOpen}
-        rightOpen={rightOpen}
+        leftOpen={!scene && leftOpen}
+        rightOpen={!scene && rightOpen}
         onToggleLeft={() => {
           if (window.innerWidth < 1280) setRightOpen(false)
           setLeftOpen(v => !v)
@@ -2151,7 +2183,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       )}
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        {leftOpen ? (
+        {leftOpen && !scene ? (
           <aside className="absolute inset-y-0 left-0 z-30 w-[min(21rem,100%)] shrink-0 xl:w-60 border-r border-border-default bg-bg-surface shadow-[var(--shadow-lg)] xl:static xl:shadow-none">
             {effectiveMode === 'control' ? (
               <RoomDeviceList
@@ -2190,9 +2222,12 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
 
         <main
           ref={hostRef}
-          className={`relative min-w-0 flex-1 overflow-hidden ${wallpaperUrl ? 'bg-transparent' : 'bg-bg-canvas'}`}
+          data-agent-canvas={scene ? 'preview' : undefined}
+          data-preview-count={scene?.items.length}
+          data-preview-opacity={scene?.opacity}
+          className={`relative min-w-0 flex-1 overflow-hidden ${scene ? 'mb-[min(370px,calc(44dvh+20px))] md:mb-0 md:mr-[372px]' : ''} ${wallpaperUrl ? 'bg-transparent' : 'bg-bg-canvas'}`}
         >
-        {effectiveMode === 'edit' && selectedRoom && (
+        {!scene && effectiveMode === 'edit' && selectedRoom && (
           <RoomPanel
             room={selectedRoom}
             onClose={() => setSelectedRoomHash(null)}
@@ -2200,7 +2235,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
             onClear={() => void forgetRoomName(selectedRoom.hash)}
           />
         )}
-        {effectiveMode === 'edit' && selected && wallForm && (
+        {!scene && effectiveMode === 'edit' && selected && wallForm && (
           <div
             className="absolute right-3 top-14 z-10 max-h-[calc(100%-170px)] w-56 overflow-y-auto rounded p-3 text-xs"
             style={{
@@ -2309,7 +2344,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
           </div>
         )}
         {/* 提示放左上角：仅在 2D 视图显示，避免与 3D 顶部视角控制浮条重叠 */}
-        {viewMode === '2d' && effectiveMode === 'edit' && !showUnderlay && (
+        {viewMode === '2d' && effectiveMode === 'edit' && !showUnderlay && !scene && (
           <PlanToolBar cad={cad} width={size.width} busy={editBusy} />
         )}
         {viewMode === '2d' && effectiveMode === 'control' ? (
@@ -2320,7 +2355,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
             点击设备操控 · 空格/中键平移 · 滚轮缩放 · 按 ? 查看快捷键
           </div>
         ) : null}
-        {effectiveMode === 'edit' && showUnderlay ? (
+        {effectiveMode === 'edit' && showUnderlay && !scene ? (
           <UnderlayPanel
             underlay={plan.underlay}
             isAdmin={user.role === 'admin'}
@@ -2396,7 +2431,8 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
             {gridLines}
 
             {/* 房间画在墙下面：支持 CC0 无缝贴图或简洁蓝图填充，墙压在上面边界才清楚 */}
-            {plan.rooms.map((room) => {
+            <Group opacity={scene && !scene.append ? scene.opacity : 1}>
+            {drawing.rooms.map((room) => {
               const texSpec = resolveRoomTextureSpec(room.kind)
               return (
                 <RoomShape
@@ -2411,6 +2447,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
             })}
 
             {/* 房间填充在底图下面、底图在墙下面：底图不压色，墙压在最上面才看得清边界 */}
+            </Group>
             {underlayTransform && underlayImage && plan.underlay?.visible ? (
               <KonvaImage
                 image={underlayImage}
@@ -2426,8 +2463,8 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
             ) : null}
           </Layer>
 
-          {showDims ? (
-            <Layer listening={!cad.tool}>
+          {showDims && !scene ? (
+            <Layer listening={!scene && !cad.tool}>
               {dimRuns.map((run) => (
                 <RunDimension
                   key={`dim-${run.wallIds.join('-')}`}
@@ -2485,7 +2522,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
             </Layer>
           ) : null}
 
-          <Layer listening={!cad.tool}>
+          <Layer listening={!scene && !cad.tool} opacity={scene && !scene.append ? scene.opacity : 1}>
             {renderWalls.map((w) => (
               <WallLine
                 key={`line-${w.id}`}
@@ -2605,7 +2642,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
             {/* 门窗画在墙上方：白色块盖住墙线，看起来才像"洞"。
                 位置由「墙 + 沿墙偏移」算出来，和物品的挂墙逻辑共用 clampWallOffset。 */}
             <Group listening={!bend}>
-              {plan.openings.map((opening) => {
+              {drawing.openings.map((opening) => {
                 const wall = wallsById.get(opening.wallId)
                 if (!wall) return null
                 return (
@@ -2614,7 +2651,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
                     opening={opening}
                     wall={wall}
                     scale={viewport.scale}
-                    swing={swingSide(opening, wall, (x, y) => roomAt(x, y) !== null)}
+                    swing={swingSide(opening, wall, (x, y) => drawing.rooms.some(r=>pointInPolygon({x,y},r.ring)))}
                     theme={canvasTheme}
                     onPick={() => {
                       setSelectedId(wall.id)
@@ -2627,7 +2664,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
             </Group>
 
             {/* 房间标注位于物品下方，防止面积文字盖住设备操作目标 */}
-            {plan.rooms.map((room) => (
+            {drawing.rooms.map((room) => (
               <RoomLabel
                 key={`room-label-${room.hash}`}
                 obstacles={labelObstacles}
@@ -2640,7 +2677,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
 
           {/* 物品层在墙之上：家具要压在墙线上，但顺序反过来就点不到被盖住的墙了。
               选中用几何命中（wallAt/handleAt），不依赖 Konva 的 hit graph。 */}
-          <Layer listening={!bend && !cad.tool && !spaceDown && !calibrating}>
+          <Layer listening={!scene && !bend && !cad.tool && !spaceDown && !calibrating}>
             {renderedItems.map((item) => {
               const typ = typeByKey.get(item.typeKey)
               const vals =
@@ -2672,7 +2709,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
                   summary={item.kind !== 'device' ? '' : !deviceReady(item, typ) ? '未接入' :
                     (liveConnected ? '' : '缓存 · ') + summary.label}
                   updated={item.kind === 'device' ? summary.time : ''}
-                  opacity={opacity}
+                  opacity={scene && item.id.startsWith('draft-item-') ? scene.opacity : opacity}
                   onSelect={(shift) => {
                     if (shift && effectiveMode === 'edit') { cad.toggle(item.id, true); return }
                     cad.clear()
@@ -2746,7 +2783,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
           </div>
         )}
 
-        {!loading && hint && viewMode === '2d' && !cad.tool && !showUnderlay && (
+        {!scene && !loading && hint && viewMode === '2d' && !cad.tool && !showUnderlay && (
           <button type="button" disabled={!cad.problems.size} onClick={locateOpenWalls}
             aria-pressed={cad.flashing} title={cad.problems.size ? '点击闪烁标红未围合墙，红圈提示断点' : undefined}
             className="absolute left-3 top-[52px] max-w-[calc(100%-24px)] rounded-lg border border-amber-300 bg-amber-50/95 px-2.5 py-1.5 text-left text-xs text-amber-900 shadow-sm enabled:cursor-pointer enabled:hover:bg-amber-100 aria-pressed:border-red-400 aria-pressed:text-red-700">
@@ -2760,7 +2797,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
           </div>
         )}
 
-        <CanvasFloatingBar
+        {scene ? <ReviewRuler viewport={viewport} bounds={planBounds} zoom={zoomReview} fit={fitToContent} /> : <CanvasFloatingBar
           mode={effectiveMode}
           viewMode={viewMode}
           showTextures={showTextures}
@@ -2805,10 +2842,10 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
             a.click()
             toast.success('已导出平面图 PNG')
           }}
-        />
+        />}
         </main>
 
-        {rightOpen ? (
+        {rightOpen && !scene ? (
           <aside className="absolute inset-y-0 right-0 z-30 flex w-80 max-w-full shrink-0 flex-col border-l border-border-default bg-bg-surface shadow-[var(--shadow-lg)] xl:static xl:shadow-none">
             <Tabs
               value={rightTab}
@@ -2935,6 +2972,42 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
     </div>
     </AgentProvider>
   )
+}
+
+function ReviewRuler({viewport, bounds, zoom, fit}: {
+  viewport: Viewport
+  bounds: {minX:number;maxX:number;minY:number;maxY:number}
+  zoom: (factor:number)=>void
+  fit: ()=>void
+}) {
+  const {scale,x,y}=viewport
+  const left=x+bounds.minX*scale, top=y+bounds.minY*scale
+  const w=bounds.maxX-bounds.minX, h=bounds.maxY-bounds.minY
+  const segment=scale>1.6?50:100
+  return <>
+    <div className="pointer-events-none absolute inset-0 overflow-hidden text-xs font-medium text-accent" aria-label="户型实际尺寸">
+      <div className="absolute flex h-3 items-center justify-center border-x border-current" style={{left,top:top+h*scale+17,width:w*scale}}>
+        <div className="absolute w-full border-t border-current"/>
+        <span className="relative rounded bg-bg-surface px-2 py-0.5">{+(w/100).toFixed(2)} 米</span>
+      </div>
+      <div className="absolute flex w-3 items-center justify-center border-y border-current" style={{left:left-26,top,height:h*scale}}>
+        <div className="absolute h-full border-l border-current"/>
+        <span className="relative -rotate-90 whitespace-nowrap rounded bg-bg-surface px-2 py-0.5">{+(h/100).toFixed(2)} 米</span>
+      </div>
+      <div className="absolute bottom-2 left-3 flex items-center gap-2 rounded-md bg-bg-surface/95 px-2 py-1 text-text-primary">
+        <div data-testid="meter" className="h-2 border-x-2 border-b-2 border-current" style={{width:segment*scale}}/>
+        {segment/100} 米
+      </div>
+    </div>
+    <div className="absolute inset-x-0 top-2 flex justify-center text-xs">
+      <div className="surface-glass flex items-center gap-1 rounded-xl border px-2 py-1 shadow-sm">
+        <strong className="px-2 text-accent">导入预览 · 未保存</strong>
+        <Button size="sm" variant="ghost" onClick={()=>zoom(1/1.2)} aria-label="缩小预览">－</Button>
+        <Button size="sm" variant="ghost" onClick={fit}>全览</Button>
+        <Button size="sm" variant="ghost" onClick={()=>zoom(1.2)} aria-label="放大预览">＋</Button>
+      </div>
+    </div>
+  </>
 }
 
 type WallShapeProps = {

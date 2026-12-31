@@ -4,6 +4,7 @@ import { ApiError, type Plan, type ItemType } from '../../api/client.ts'
 import { Button } from '../../components/ui/button.tsx'
 import { agentClient, type AgentUser, type Tick } from './client.ts'
 import { newestTick } from './polling.ts'
+import type { EditorPreview } from './ImportReview.tsx'
 
 const AgentPanel = lazy(() => import('./AgentPanel.tsx'))
 export type AssistantScope = Workspace & { open: () => void; client: ReturnType<typeof agentClient>; tick?:Tick; publish:(t:Tick)=>void }
@@ -27,7 +28,8 @@ export function AgentTrigger() {
   </Button>
 }
 
-export type Workspace = { user: AgentUser; version: number; plan: Plan; types: ItemType[]; canDraw: boolean; onApplied: (uncertain?: boolean) => Promise<void> }
+export type Workspace = { user: AgentUser; version: number; plan: Plan; types: ItemType[]; canDraw: boolean; onApplied: (uncertain?: boolean) => Promise<void>
+  reviewing: boolean; onPreview: (scene: EditorPreview | null) => void }
 type Props = Workspace & { children: ReactNode; enabled: boolean }
 
 export function AgentProvider({ user, enabled, children, ...props }: Props) {

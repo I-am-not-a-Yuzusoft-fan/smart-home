@@ -232,12 +232,15 @@ def trace(page, panel, writes):
     else:
         fixtures = [([root / "one-bed-45.png"], "")]
     # No calibration or furniture clicks. Cancelling must leave the server empty.
-    preview = page.get_by_role("dialog", name=re.compile("户型与家具预览"))
+    preview = page.get_by_role("dialog", name="智能管家对话").locator("[data-agent-review]")
+    canvas = page.locator("main[data-agent-canvas=preview]")
     page.set_viewport_size({"width": 390, "height": 844})
     with page.expect_file_chooser() as picker:
         button("一键导入户型与家具").click()
     picker.value.set_files(fixtures[0][0][0])
     expect(preview.get_by_role("button", name="确认导入")).to_be_visible()
+    expect(canvas.get_by_text("导入预览 · 未保存")).to_be_visible()
+    expect(canvas.locator(".konvajs-content canvas").first).to_be_visible()
     if package:
         with page.expect_response("**/api/agent/plan/preview") as resp:
             preview.get_by_label("补充家具 JSON").set_input_files(fixtures[0][0][1])
@@ -246,9 +249,15 @@ def trace(page, panel, writes):
     box = preview.get_by_role("button", name="确认导入").bounding_box()
     assert box["x"] > 0 and box["x"] + box["width"] <= 390 and box["y"] + box["height"] <= 844
     page.screenshot(path=".cache/dot-mobile.png")
+    assert canvas.bounding_box()["y"] + canvas.bounding_box()["height"] <= page.locator("[data-review-docked]").bounding_box()["y"] + 2
+    initial = canvas.get_by_test_id("meter").bounding_box()["width"]
+    canvas.get_by_role("button", name="放大预览").click()
+    assert canvas.get_by_test_id("meter").bounding_box()["width"] > initial
+    canvas.get_by_role("button", name="全览").click()
     with page.expect_response("**/api/agent/preview") as cancelled:
         preview.get_by_role("button", name="取消").click()
     assert cancelled.value.status == 200
+    expect(canvas).to_have_count(0)
     assert not page.request.get("/api/plan").json()["walls"] and not page.request.get("/api/items").json()
     page.set_viewport_size({"width": 1366, "height": 840})
     page.reload()
@@ -279,12 +288,20 @@ def trace(page, panel, writes):
             span.fill("670" if span.input_value() == "660" else "660")
             preview.get_by_role("button", name="重新生成").click()
             expect(confirm).to_be_visible()
-        expect(preview.get_by_test_id("ghost")).to_have_attribute("opacity", "0.76")
-        expect(preview.get_by_test_id("ghost").locator(":scope > g > circle")).to_have_count(25 if package else 0)
+        expect(canvas).to_have_attribute("data-preview-opacity", "0.82")
+        expect(canvas).to_have_attribute("data-preview-count", "25" if package else "0")
+        if package:
+            expect(canvas.get_by_text("9.8 米", exact=True)).to_be_visible()
+            expect(canvas.get_by_text("5.4 米", exact=True)).to_be_visible()
+        assert canvas.bounding_box()["width"] <= page.locator("[data-review-docked]").bounding_box()["x"] + 2
+        assert page.locator("[role=dialog]").count() == 1
+        canvas.get_by_role("button", name="缩小预览").click()
+        canvas.get_by_role("button", name="全览").click()
         assert not page.request.get("/api/items").json()
         page.screenshot(path=".cache/dot-import.png")
         assert not page.request.get("/api/plan").json()["walls"]
         confirm.click()
+        expect(canvas).to_have_count(0)
         expect(panel.get_by_text(re.compile("已导入 .* 件物品")).last).to_be_visible()
         page.keyboard.press("Escape")
         expect(panel).to_have_count(0)
@@ -317,6 +334,22 @@ def trace(page, panel, writes):
         page.reload()
         panel = open_chat(page, "Agent")
     print("chat import and undo", len(fixtures), "passed")
+    if not package:
+        # The original green channel's recommendations and the new attachment
+        # path must agree. Suggestions may be inspected without applying them.
+        panel.get_by_label("Agent 指令").fill("请帮我智能布置户型")
+        with page.expect_file_chooser() as picker:
+            panel.get_by_role("button", name="发送指令").click()
+        picker.value.set_files(fixtures[0][0])
+        expect(preview.get_by_text(re.compile("预览含系统推荐"))).to_be_visible()
+        expect(canvas).to_be_visible()
+        assert int(canvas.get_attribute("data-preview-count")) > 0
+        panel.get_by_role("button", name="Dot", exact=True).click()
+        expect(canvas).to_have_count(0)
+        assert not page.request.get("/api/plan").json()["walls"] and not page.request.get("/api/items").json()
+        panel.get_by_role("button", name="Agent", exact=True).click()
+        expect(panel.get_by_label("Agent 指令")).to_be_visible()
+        print("suggested layout discarded on mode change")
 
     # A response can be lost after COMMIT. The UI should reconcile via GET,
     # show an unknown result and never automatically send a second mutation.
