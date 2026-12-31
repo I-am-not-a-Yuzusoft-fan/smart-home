@@ -1200,7 +1200,7 @@ paths:
     post:
       operationId: restorePlanHistory
       summary: 按当前管理员页面的历史恢复户型
-      description: 首次 GET /api/plan 及编辑写入携带相同的 X-Plan-Page UUID。X-Plan-History 响应头包含 undo、redo 数量及 dirty 标志。最多保留 20 步，reset 目标独立保留。
+      description: 首次 GET /api/plan 及编辑写入携带相同的 X-Plan-Page UUID。X-Plan-History 响应头包含 undo、redo 数量及 dirty、agentUndo 标志。最多保留 20 步，reset 目标独立保留。聊天撤回携带 X-Agent-Undo（值为 1）及 X-Agent-User，限当前管理员本页最新的连续 Agent 编辑。手动编辑或版本冲突后须停止。
       requestBody:
         required: true
         content:
@@ -1308,6 +1308,7 @@ paths:
                   maxLength: 4000
                 direct: { type: boolean, default: false }
                 shareDevices: { type: boolean, default: false }
+                canvas: { $ref: '#/components/schemas/EditorCanvas' }
                 expectedPersonal: { type: boolean }
                 history:
                   type: array
@@ -1812,6 +1813,67 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/WallSnapshot"
+    EditorCanvas:
+      type: object
+      description: 管理员单独授权共享的当前编辑几何，坐标和尺寸以厘米计，面积为平方米。限 40 KiB。
+      additionalProperties: false
+      required: [walls, rooms]
+      properties:
+        walls:
+          type: array
+          maxItems: 250
+          items:
+            type: object
+            additionalProperties: false
+            required: [ax, ay, bx, by, thickness, arcExtent, openings]
+            properties:
+              ax: { type: number, format: double }
+              ay: { type: number, format: double }
+              bx: { type: number, format: double }
+              by: { type: number, format: double }
+              thickness: { type: number, format: double }
+              arcExtent: { type: number, format: double }
+              openings:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [kind, offset, width]
+                  properties:
+                    kind: { type: string }
+                    offset: { type: number, format: double }
+                    width: { type: number, format: double }
+        rooms:
+          type: array
+          maxItems: 100
+          items:
+            type: object
+            additionalProperties: false
+            required: [areaM2, ring]
+            properties:
+              name: { type: string }
+              kind: { type: string }
+              areaM2: { type: number, format: double }
+              ring:
+                type: array
+                items: { $ref: '#/components/schemas/PlanPoint' }
+        items:
+          type: array
+          maxItems: 100
+          items:
+            type: object
+            additionalProperties: false
+            required: [name, type, x, y, rotation]
+            properties:
+              name: { type: string }
+              type: { type: string }
+              room: { type: string }
+              x: { type: number, format: double }
+              y: { type: number, format: double }
+              rotation: { type: number, format: double }
+              width: { type: number, format: double }
+              depth: { type: number, format: double }
+              selected: { type: boolean }
     PlanPoint:
       type: object
       required: [x, y]

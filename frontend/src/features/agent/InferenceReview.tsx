@@ -52,6 +52,12 @@ export default function InferenceReview({
           {question.prompt}
         </blockquote>
         <p>将附带住宅当地时间及可用工具。模型最多请求两次，可能产生费用。请检查姓名、地址等隐私。</p>
+        {question.canvas &&
+          choice(
+            'canvas',
+            '共享当前编辑户型的墙、门窗和房间轮廓' +
+              (question.canvas.items ? '，含物品名称、类型、位置和选中项。' : '。'),
+          )}
         {draft && (
           <p>
             含本次草稿的 {draft.walls.length} 面墙、门窗、{draft.items?.length ?? 0}{' '}
@@ -91,7 +97,7 @@ export default function InferenceReview({
             )}
           </>
         )}
-        <p>模型只能提出方案，修改和控制均须另行确认。取消不会触发新的请求。</p>
+        <p>明确要求的绘制和移动会直接应用到编辑器，可聊天撤回。设备控制、记忆和提醒仍需确认。</p>
       </div>
       <div className="grid shrink-0 grid-cols-2 gap-2">
         <Button size="sm" onClick={onCancel} disabled={busy}>

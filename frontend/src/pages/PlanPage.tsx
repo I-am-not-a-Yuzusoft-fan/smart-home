@@ -1,6 +1,6 @@
 import { Loader2, SlidersHorizontal, Sparkles } from 'lucide-react'
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { Arrow, Circle, Group, Image as KonvaImage, Layer, Line, Path, Rect, Stage, Text } from 'react-konva'
+import { Circle, Group, Image as KonvaImage, Layer, Line, Path, Rect, Stage, Text } from 'react-konva'
 import type Konva from 'konva'
 import { toast } from 'sonner'
 import {
@@ -116,7 +116,6 @@ import { useNow } from '../features/control/useNow.ts'
 import { liveValuesFor, stampedSummary } from '../features/control/live.ts'
 import { AgentProvider } from '../features/agent/AgentProvider.tsx'
 import { Button } from '../components/ui/button.tsx'
-import type { EditorPreview } from '../features/agent/ImportReview.tsx'
 
 type Props = {
   user: SessionUser
@@ -394,10 +393,10 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   const [preferredView, setViewMode] = useState<CanvasViewMode>('2d')
   // Only the renderer receives temporary objects. The editor, history, live
   // equipment store and device handlers always refer to the committed home.
-  const [scene, setScene] = useState<EditorPreview | null>(null)
-  const drawing = scene?.plan ?? plan
-  const viewMode = scene ? '2d' : preferredView
-  const visibleItems = useMemo(() => scene ? (scene.append ? [...items, ...scene.items] : scene.items) : items, [items, scene?.items, scene?.append])
+  const [agentDocked, setAgentDocked] = useState(false)
+  const drawing = plan
+  const viewMode = preferredView
+  const visibleItems = items
   const [showTextures, setShowTextures] = useState(true)
   const { loaded: floorTextures, failed: textureError } = useFloorTextureImages(showTextures || viewMode === '3d', imageRetry, viewMode === '3d')
   const [leftOpen, setLeftOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1280 : true))
@@ -409,15 +408,14 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   const [showImportExport, setShowImportExport] = useState(false)
   const [pendingWallDelete, setPendingWallDelete] = useState<{ id: string; message: string } | null>(null)
   const canvasTheme = useCanvasTheme()
-  const effectiveMode: WorkspaceMode = user.role === 'admin' ? (scene ? 'edit' : workspaceMode) : 'control'
+  const effectiveMode: WorkspaceMode = user.role === 'admin' ? workspaceMode : 'control'
   const [showDims, setShowDims] = useState(true)
   // 正在拖的端点：整段坐标都存下来，渲染预览时直接用，不必回头找 wall。
   const [editing, setEditing] = useState<Edit | null>(null)
   const [hoverId, setHoverId] = useState<string | null>(null)
   const [editorViewport, setEditorViewport] = useState<Viewport>({ scale: 1, x: 0, y: 0 })
-  const [reviewViewport, setReviewViewport] = useState<Viewport>({ scale: 1, x: 0, y: 0 })
-  const viewport = scene ? reviewViewport : editorViewport
-  const setViewport = scene ? setReviewViewport : setEditorViewport
+  const viewport = editorViewport
+  const setViewport = setEditorViewport
   const [spaceDown, setSpaceDown] = useState(false)
   // 网格吸附默认关：户型以真实尺寸为准，网格是辅助对齐，不该在你没要求时替你改数字。
   const [gridSnap, setGridSnap] = useState(false)
@@ -520,8 +518,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
     return () => window.clearInterval(timer)
   }, [hasRotatingOverlap, rotatingDevices.length])
 
-  // 轻量轮换：家具保持原顺序，设备整体转一格；选中项最后渲染。
-  // 重叠关系只影响设备透明度，不参与排序——未来 3D 渲染可复用 selected 语义。
+  // 选中项在同类中置顶。桌面设备始终在家具上方，选中桌子后也能点到台灯。
   const renderedItems = useMemo(() => {
     const selected = visibleItems.find((item) => item.id === selectedItemId)
     const rest = visibleItems.filter((item) => item.id !== selectedItemId)
@@ -529,7 +526,9 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
     const devices = rest.filter((item) => item.kind === 'device')
     const offset = devices.length > 0 ? topPhase % devices.length : 0
     const rotatedDevices = [...devices.slice(offset), ...devices.slice(0, offset)]
-    return [...furniture, ...rotatedDevices, ...(selected ? [selected] : [])]
+    if (selected?.kind === 'furniture') furniture.push(selected)
+    if (selected?.kind === 'device') rotatedDevices.push(selected)
+    return [...furniture, ...rotatedDevices]
   }, [visibleItems, selectedItemId, topPhase])
 
   const labels = useMemo(() => effectiveMode === 'control' ? deviceLabels(items, typeByKey, viewport.scale, selectedItemId)
@@ -626,13 +625,13 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   }, [])
 
   const restoring = useRef(false)
-  const restore = useCallback(async (action: 'undo' | 'redo' | 'reset') => {
+  const restore = useCallback(async (action: 'undo' | 'redo' | 'reset', agentOnly = false) => {
     if (restoring.current || saving || underlayBusy || loading || readIssue) return
     if (action === 'undo' && !history.undo || action === 'redo' && !history.redo) return
     restoring.current = true
     setSaving(true)
     try {
-      await restoreHistory(action)
+      await restoreHistory(action, agentOnly ? user.id : undefined)
       cad.clear()
       setSelectedId(null)
       setSelectedItemId(null)
@@ -650,13 +649,15 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       if (restored?.some(it => it.kind === 'device' && !items.some(old => old.id === it.id))) {
         setLiveRevision(v => v + 1)
       }
+      return !!restored
     } catch (e) {
+      if (agentOnly) throw e
       setError(e instanceof Error ? e.message : '恢复户型失败')
     } finally {
       restoring.current = false
       setSaving(false)
     }
-  }, [history, load, loading, saving, underlayBusy, readIssue])
+  }, [history, load, loading, saving, underlayBusy, readIssue, user.id])
 
   /** 让所有墙正好落进视口，四周留 60 px。空户型就回到 1:1 原点。 */
   const fitToContent = useCallback(() => {
@@ -694,22 +695,9 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       y: (size.height - bh * scale) / 2 - minY * scale,
     })
   }, [drawing.corners, drawing.walls, size.height, size.width, setViewport])
-  const previewToken = scene?.token
-  useEffect(() => {
-    if (previewToken) fitToContent()
-  }, [previewToken,fitToContent])
-
-  function zoomReview(factor: number) {
-    setReviewViewport(v => {
-      const scale = clamp(v.scale * factor, ZOOM_MIN, ZOOM_MAX)
-      return {scale, x: size.width / 2 + (v.x - size.width / 2) * scale / v.scale,
-        y: size.height / 2 + (v.y - size.height / 2) * scale / v.scale}
-    })
-  }
-
   // 首次打开或跨过窄屏断点时重新全览，普通编辑和缩放保持视角。
   const compact = size.width < 640
-  useEffect(() => { fittedRef.current = false }, [compact])
+  useEffect(() => { fittedRef.current = false }, [compact, agentDocked])
   useEffect(() => {
     if (loading || !sizeReady || fittedRef.current || plan.corners.length === 0) return
     fittedRef.current = true
@@ -725,9 +713,9 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
     setViewport({ scale, x: size.width / 2 - box.x * scale, y: size.height / 2 - 12 - box.y * scale })
   }
 
-  const editBusy = saving || loading || underlayBusy || !!readIssue || !!scene
+  const editBusy = saving || loading || underlayBusy || !!readIssue
   const cad = usePlanTools({
-    plan, items, types: typeByKey, active: !scene && effectiveMode === 'edit' && viewMode === '2d',
+    plan, items, types: typeByKey, active: effectiveMode === 'edit' && viewMode === '2d',
     busy: editBusy, scale: viewport.scale, singleItem: selectedItemId, singleWall: selectedId,
     clearSingle: () => { setSelectedId(null); setSelectedItemId(null); setSelectedRoomHash(null) },
     stopDrawing: () => {
@@ -1201,11 +1189,6 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   }
 
   function onMouseDown(e: Konva.KonvaEventObject<MouseEvent>) {
-    if (scene) {
-      const p = stageRef.current?.getPointerPosition()
-      if (p && e.evt.button !== 2) panRef.current = { sx:p.x, sy:p.y, vx:viewport.x, vy:viewport.y }
-      return
-    }
     if (effectiveMode === 'edit' && (saving || loading || readIssue || restoring.current)) return
     arcKeyRef.current = e.evt.altKey || e.evt.ctrlKey
     if (bend) {
@@ -1299,7 +1282,6 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       return
     }
 
-    if (scene) return
     const p = toWorld(raw)
     if (cad.tool) { cad.move(p); return }
     if (editing) {
@@ -1358,7 +1340,6 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   }
 
   async function onMouseUp(e: Konva.KonvaEventObject<MouseEvent>) {
-    if (scene) { panRef.current = null; return }
     const stage = stageRef.current
     if (panRef.current) {
       panRef.current = null
@@ -2049,15 +2030,20 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
     </label>
   )
 
-  const deviceCount = useMemo(() => visibleItems.filter((it) => it.kind === 'device' && !it.id.startsWith('ghost-move-')).length, [visibleItems])
+  const deviceCount = useMemo(() => visibleItems.filter((it) => it.kind === 'device').length, [visibleItems])
   const wallpaperUrl = useThemeStore((s) => s.wallpaperUrl)
   const wallpaperOpacity = useThemeStore((s) => s.overrides.wallpaperOpacity ?? 0.25)
 
   return (
     <AgentProvider
       enabled={agentEnabled}
-      reviewing={!!scene}
-      onPreview={setScene}
+      dock={setAgentDocked}
+      items={items}
+      selected={selectedItem}
+      canEdit={!editBusy && user.role === 'admin'}
+      inspect={(id) => { setWorkspaceMode('edit'); selectFromList(id) }}
+      canUndo={!!history.agentUndo}
+      undoAgent={async () => !!(await restore('undo', true))}
       user={user}
       plan={plan}
       types={types}
@@ -2066,8 +2052,13 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       onApplied={async (uncertain = false, moved=false) => {
         setWorkspaceMode('edit')
         setViewMode('2d')
+        cad.clear()
+        setSelectedId(null)
+        setSelectedRoomHash(null)
+        if (!moved) setSelectedItemId(null)
         fittedRef.current = false
-        if (await load() && !uncertain) toast.success(moved?'已移动家具，可在编辑工具栏撤销。':'已绘制户型，可在编辑工具栏撤销整次导入。')
+        if (!(await load())) throw Error('请刷新页面核对户型，勿重复提交。')
+        if (!uncertain && !agentDocked) toast.success(moved ? '已移动家具，可在编辑工具栏撤销。' : '已导入户型，可在编辑工具栏撤销。')
       }}
     >
     <div className="relative flex h-dvh flex-col overflow-hidden bg-bg-app text-text-primary">
@@ -2100,8 +2091,8 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
         loading={loading}
         roomCount={drawing.rooms.length}
         deviceCount={deviceCount}
-        leftOpen={!scene && leftOpen}
-        rightOpen={!scene && rightOpen}
+        leftOpen={!agentDocked && leftOpen}
+        rightOpen={!agentDocked && rightOpen}
         onToggleLeft={() => {
           if (window.innerWidth < 1280) setRightOpen(false)
           setLeftOpen(v => !v)
@@ -2183,7 +2174,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       )}
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        {leftOpen && !scene ? (
+        {leftOpen && !agentDocked ? (
           <aside className="absolute inset-y-0 left-0 z-30 w-[min(21rem,100%)] shrink-0 xl:w-60 border-r border-border-default bg-bg-surface shadow-[var(--shadow-lg)] xl:static xl:shadow-none">
             {effectiveMode === 'control' ? (
               <RoomDeviceList
@@ -2222,13 +2213,10 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
 
         <main
           ref={hostRef}
-          data-agent-canvas={scene ? 'preview' : undefined}
-          data-preview-count={scene?.items.length}
-          data-move-count={scene?.moves?.length}
-          data-preview-opacity={scene?.opacity}
-          className={`relative min-w-0 flex-1 overflow-hidden ${scene ? 'mb-[min(370px,calc(44dvh+20px))] md:mb-0 md:mr-[372px]' : ''} ${wallpaperUrl ? 'bg-transparent' : 'bg-bg-canvas'}`}
+          data-agent-canvas={agentDocked ? 'editor' : undefined}
+          className={`relative min-w-0 flex-1 overflow-hidden ${agentDocked ? 'mb-[min(476px,calc(54dvh+20px))] md:mb-0 md:mr-[372px]' : ''} ${wallpaperUrl ? 'bg-transparent' : 'bg-bg-canvas'}`}
         >
-        {!scene && effectiveMode === 'edit' && selectedRoom && (
+        {effectiveMode === 'edit' && selectedRoom && (
           <RoomPanel
             room={selectedRoom}
             onClose={() => setSelectedRoomHash(null)}
@@ -2236,7 +2224,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
             onClear={() => void forgetRoomName(selectedRoom.hash)}
           />
         )}
-        {!scene && effectiveMode === 'edit' && selected && wallForm && (
+        {effectiveMode === 'edit' && selected && wallForm && (
           <div
             className="absolute right-3 top-14 z-10 max-h-[calc(100%-170px)] w-56 overflow-y-auto rounded p-3 text-xs"
             style={{
@@ -2345,7 +2333,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
           </div>
         )}
         {/* 提示放左上角：仅在 2D 视图显示，避免与 3D 顶部视角控制浮条重叠 */}
-        {viewMode === '2d' && effectiveMode === 'edit' && !showUnderlay && !scene && (
+        {viewMode === '2d' && effectiveMode === 'edit' && !showUnderlay && (!agentDocked || !compact || cad.tool) && (
           <PlanToolBar cad={cad} width={size.width} busy={editBusy} />
         )}
         {viewMode === '2d' && effectiveMode === 'control' ? (
@@ -2356,7 +2344,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
             点击设备操控 · 空格/中键平移 · 滚轮缩放 · 按 ? 查看快捷键
           </div>
         ) : null}
-        {effectiveMode === 'edit' && showUnderlay && !scene ? (
+        {effectiveMode === 'edit' && showUnderlay ? (
           <UnderlayPanel
             underlay={plan.underlay}
             isAdmin={user.role === 'admin'}
@@ -2432,7 +2420,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
             {gridLines}
 
             {/* 房间画在墙下面：支持 CC0 无缝贴图或简洁蓝图填充，墙压在上面边界才清楚 */}
-            <Group opacity={scene && !scene.append ? scene.opacity : 1}>
+            <Group>
             {drawing.rooms.map((room) => {
               const texSpec = resolveRoomTextureSpec(room.kind)
               return (
@@ -2464,8 +2452,8 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
             ) : null}
           </Layer>
 
-          {showDims && !scene ? (
-            <Layer listening={!scene && !cad.tool}>
+          {showDims ? (
+            <Layer listening={!cad.tool}>
               {dimRuns.map((run) => (
                 <RunDimension
                   key={`dim-${run.wallIds.join('-')}`}
@@ -2523,7 +2511,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
             </Layer>
           ) : null}
 
-          <Layer listening={!scene && !cad.tool} opacity={scene && !scene.append ? scene.opacity : 1}>
+          <Layer listening={!cad.tool}>
             {renderWalls.map((w) => (
               <WallLine
                 key={`line-${w.id}`}
@@ -2678,7 +2666,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
 
           {/* 物品层在墙之上：家具要压在墙线上，但顺序反过来就点不到被盖住的墙了。
               选中用几何命中（wallAt/handleAt），不依赖 Konva 的 hit graph。 */}
-          <Layer listening={!scene && !bend && !cad.tool && !spaceDown && !calibrating}>
+          <Layer listening={!bend && !cad.tool && !spaceDown && !calibrating}>
             {renderedItems.map((item) => {
               const typ = typeByKey.get(item.typeKey)
               const vals =
@@ -2688,7 +2676,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
               const isOn = vals.power === true || vals.on === true
               const summary = stampedSummary(typ, vals, (key) => liveStates[item.id + ':' + key]?.ts, nowMs)
               const opacity =
-                item.id === selectedItemId || (effectiveMode === 'edit' && item.kind === 'furniture')
+                agentDocked || item.id === selectedItemId || (effectiveMode === 'edit' && item.kind === 'furniture')
                   ? 1
                   : overlapsAny(item, items, typeByKey)
                     ? item.id === topNonSelectedId
@@ -2710,7 +2698,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
                   summary={item.kind !== 'device' ? '' : !deviceReady(item, typ) ? '未接入' :
                     (liveConnected ? '' : '缓存 · ') + summary.label}
                   updated={item.kind === 'device' ? summary.time : ''}
-                  opacity={item.id.startsWith('ghost-move-') ? 0.52 : scene && item.id.startsWith('draft-item-') ? scene.opacity : opacity}
+                  opacity={opacity}
                   onSelect={(shift) => {
                     if (shift && effectiveMode === 'edit') { cad.toggle(item.id, true); return }
                     cad.clear()
@@ -2729,18 +2717,6 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
           </Layer>
 
           <Layer listening={false}>
-            {scene?.moves?.map((m, n) => {
-              const typ = typeByKey.get(m.typeKey)
-              const unit=1/viewport.scale
-              const w=typ?.defaultWidth??50,h=typ?.defaultDepth??50
-              return <Group key={'path-'+n}>
-                <Rect x={m.x} y={m.y} offsetX={w/2} offsetY={h/2} width={w} height={h} rotation={m.rotation} stroke="#087c70" strokeWidth={2*unit} dash={[5*unit,3*unit]} fill="rgba(13,148,136,.12)"/>
-                {!scene.moves!.slice(0,n).some(o=>o.fromX===m.fromX&&o.fromY===m.fromY&&o.x===m.x&&o.y===m.y)&&<>
-                  <Arrow points={[m.fromX,m.fromY,m.x,m.y]} stroke="#087c70" fill="#087c70" strokeWidth={2*unit} pointerLength={8*unit} pointerWidth={8*unit} />
-                  <Circle x={m.fromX} y={m.fromY} radius={3*unit} fill="#fff" stroke="#087c70" strokeWidth={1.5*unit}/>
-                </>}
-              </Group>
-            })}
             {/* 端点小圆点只在「正在画墙」或「悬停/选中某面墙」时出现：
                 墙现在是实心的，常显的圆点会变成一个个关节疙瘩，糊住转角。 */}
             {liveCorners
@@ -2796,7 +2772,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
           </div>
         )}
 
-        {!scene && !loading && hint && viewMode === '2d' && !cad.tool && !showUnderlay && (
+        {!loading && hint && viewMode === '2d' && !cad.tool && !showUnderlay && (
           <button type="button" disabled={!cad.problems.size} onClick={locateOpenWalls}
             aria-pressed={cad.flashing} title={cad.problems.size ? '点击闪烁标红未围合墙，红圈提示断点' : undefined}
             className="absolute left-3 top-[52px] max-w-[calc(100%-24px)] rounded-lg border border-amber-300 bg-amber-50/95 px-2.5 py-1.5 text-left text-xs text-amber-900 shadow-sm enabled:cursor-pointer enabled:hover:bg-amber-100 aria-pressed:border-red-400 aria-pressed:text-red-700">
@@ -2810,7 +2786,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
           </div>
         )}
 
-        {scene ? <ReviewRuler moving={!!scene.moves} viewport={viewport} bounds={planBounds} zoom={zoomReview} fit={fitToContent} /> : <CanvasFloatingBar
+        {(!agentDocked || !compact) && <CanvasFloatingBar
           mode={effectiveMode}
           viewMode={viewMode}
           showTextures={showTextures}
@@ -2858,7 +2834,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
         />}
         </main>
 
-        {rightOpen && !scene ? (
+        {rightOpen && !agentDocked ? (
           <aside className="absolute inset-y-0 right-0 z-30 flex w-80 max-w-full shrink-0 flex-col border-l border-border-default bg-bg-surface shadow-[var(--shadow-lg)] xl:static xl:shadow-none">
             <Tabs
               value={rightTab}
@@ -2985,43 +2961,6 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
     </div>
     </AgentProvider>
   )
-}
-
-function ReviewRuler({viewport, bounds, zoom, fit, moving}: {
-  moving:boolean
-  viewport: Viewport
-  bounds: {minX:number;maxX:number;minY:number;maxY:number}
-  zoom: (factor:number)=>void
-  fit: ()=>void
-}) {
-  const {scale,x,y}=viewport
-  const left=x+bounds.minX*scale, top=y+bounds.minY*scale
-  const w=bounds.maxX-bounds.minX, h=bounds.maxY-bounds.minY
-  const segment=scale>1.6?50:100
-  return <>
-    <div className="pointer-events-none absolute inset-0 overflow-hidden text-xs font-medium text-accent" aria-label="户型实际尺寸">
-      <div className="absolute flex h-3 items-center justify-center border-x border-current" style={{left,top:top+h*scale+17,width:w*scale}}>
-        <div className="absolute w-full border-t border-current"/>
-        <span className="relative rounded bg-bg-surface px-2 py-0.5">{+(w/100).toFixed(2)} 米</span>
-      </div>
-      <div className="absolute flex w-3 items-center justify-center border-y border-current" style={{left:left-26,top,height:h*scale}}>
-        <div className="absolute h-full border-l border-current"/>
-        <span className="relative -rotate-90 whitespace-nowrap rounded bg-bg-surface px-2 py-0.5">{+(h/100).toFixed(2)} 米</span>
-      </div>
-      <div className="absolute bottom-2 left-3 flex items-center gap-2 rounded-md bg-bg-surface/95 px-2 py-1 text-text-primary">
-        <div data-testid="meter" className="h-2 border-x-2 border-b-2 border-current" style={{width:segment*scale}}/>
-        {segment/100} 米
-      </div>
-    </div>
-    <div className="absolute inset-x-0 top-2 flex justify-center text-xs">
-      <div className="surface-glass flex items-center gap-1 rounded-xl border px-2 py-1 shadow-sm">
-        <strong className="px-2 text-accent">{moving?'移动预览':'导入预览'} · 未保存</strong>
-        <Button size="sm" variant="ghost" onClick={()=>zoom(1/1.2)} aria-label="缩小预览">－</Button>
-        <Button size="sm" variant="ghost" onClick={fit}>全览</Button>
-        <Button size="sm" variant="ghost" onClick={()=>zoom(1.2)} aria-label="放大预览">＋</Button>
-      </div>
-    </div>
-  </>
 }
 
 type WallShapeProps = {

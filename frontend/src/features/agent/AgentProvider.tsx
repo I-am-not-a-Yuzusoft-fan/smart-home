@@ -1,10 +1,9 @@
 import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useEffectEvent, useState, type ReactNode } from 'react'
 import { Bot } from 'lucide-react'
-import { ApiError, type Plan, type ItemType } from '../../api/client.ts'
+import { ApiError, type Plan, type Item, type ItemType } from '../../api/client.ts'
 import { Button } from '../../components/ui/button.tsx'
 import { agentClient, type AgentUser, type Tick } from './client.ts'
 import { newestTick } from './polling.ts'
-import type { EditorPreview } from './ImportReview.tsx'
 
 import { KeyDialog } from '../mascot/ModelSettings.tsx'
 const AgentPanel = lazy(() => import('./AgentPanel.tsx'))
@@ -29,8 +28,21 @@ export function AgentTrigger() {
   </Button>
 }
 
-export type Workspace = { user: AgentUser; version: number; plan: Plan; types: ItemType[]; canDraw: boolean; onApplied: (uncertain?: boolean, moved?:boolean) => Promise<void>
-  reviewing: boolean; onPreview: (scene: EditorPreview | null) => void }
+export type Workspace = {
+  user: AgentUser
+  version: number
+  plan: Plan
+  types: ItemType[]
+  items: Item[]
+  selected?: Item | null
+  canDraw: boolean
+  canEdit: boolean
+  canUndo: boolean
+  undoAgent: () => Promise<boolean>
+  dock: (visible: boolean) => void
+  inspect: (id: string) => void
+  onApplied: (uncertain?: boolean, moved?: boolean) => Promise<void>
+}
 type Props = Workspace & { children: ReactNode; enabled: boolean }
 
 export function AgentProvider({ user, enabled, children, ...props }: Props) {
@@ -46,7 +58,7 @@ function AgentScope({ children, ...workspace }: Workspace & { children: ReactNod
   const publishTick = useCallback((next: Tick) => setTick(current => newestTick(current, next)), [])
   const [available, setAvailable] = useState(true)
   // Returning from a phone's file picker rechecks the session. A refreshed
-  // user object for the same scope must not replace the local drawing draft.
+  // user object for the same scope must not reset the active conversation.
   const [client] = useState(() => agentClient(workspace.user))
   // Opening the panel already fetches a fresh dashboard, including its due
   // count. Changing panel visibility or receiving the first poll response

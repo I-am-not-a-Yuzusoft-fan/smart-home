@@ -258,6 +258,7 @@ func (s *Server) ProbeButler(w http.ResponseWriter, r *http.Request, params gen.
 }
 
 type butlerParseRequest struct {
+	Canvas           *gen.EditorCanvas `json:"canvas,omitempty"`
 	Direct           bool              `json:"direct,omitempty"`
 	ShareDevices     bool              `json:"shareDevices,omitempty"`
 	ExpectedPersonal *bool             `json:"expectedPersonal,omitempty"`
@@ -291,6 +292,14 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 	acct, ok := AccountFrom(r.Context())
 	if !ok {
 		writeError(w, http.StatusUnauthorized, gen.UNAUTHENTICATED, "未登录")
+		return
+	}
+	if req.Canvas != nil && (!req.Direct || acct.Role != "admin" || !agentEnabled()) {
+		writeError(w, 403, gen.FORBIDDEN, "仅允许管理员在全程 AI 中共享当前户型。")
+		return
+	}
+	if !validCanvas(req.Canvas) {
+		writeError(w, 400, gen.VALIDATIONFAILED, "画布无效或过大，请取消共享后重试。")
 		return
 	}
 	userID := uuid.UUID(acct.ID)

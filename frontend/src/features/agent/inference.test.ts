@@ -1,3 +1,4 @@
+import { editorContext } from './editorContext.ts'
 import { expect, it } from 'vitest'
 import { inferInput } from './inference.ts'
 
@@ -22,4 +23,59 @@ it('每次外发只包含本次明确选择的内容，拒绝向文字模型传�
   )
   expect(approved.image).toBe(data.image)
   expect(approved.history).toEqual(data.history)
+})
+
+it('户型共享只导出几何和选中项，未授权时不附带画布、物品或状态', () => {
+  const selected = {
+    id: 'private-item',
+    name: '选中灯',
+    kind: 'device' as const,
+    typeKey: 'lamp',
+    x: 70,
+    y: 75,
+    rotation: 0,
+    attrs: { secret: 'private-binding' },
+  }
+  const scene = {
+    items: [selected],
+    selected,
+    types: [],
+    plan: {
+      version: 1,
+      corners: [],
+      openings: [],
+      openWalls: 0,
+      openWallIds: [],
+      staleRooms: [],
+      underlay: null,
+      rooms: [{ name: '房间', areaM2: 3, hash: 'private-room', ring: [{ x: 1, y: 2 }] }],
+      walls: [
+        {
+          id: 'private-wall',
+          ax: 0,
+          ay: 0,
+          bx: 200,
+          by: 0,
+          thickness: 12,
+          arcExtent: 0,
+          aId: 'private-A',
+          bId: 'private-B',
+        },
+      ],
+    },
+  }
+  expect(editorContext(scene, false).items).toBeUndefined()
+  const canvas = editorContext(scene, true)
+  expect(canvas.items?.[0].selected).toBe(true)
+  expect(JSON.stringify(canvas)).not.toContain('private')
+  const data = {
+    canvas,
+    history: [],
+    mode: 'agent' as const,
+    prompt: '它在哪里',
+    target: { provider: 'openai' as const, model: 'gpt-4.1', configured: true, personal: true, vision: true },
+  }
+  expect(inferInput(data, {}).canvas).toBeUndefined()
+  expect(inferInput(data, { canvas: true }).inventory).toBe(false)
+  expect(inferInput(data, { canvas: true }).canvas?.items?.[0].name).toBe('选中灯')
 })

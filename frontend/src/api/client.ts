@@ -325,8 +325,12 @@ export const transformSelection = (body: PlanSelection & {
   version: number; action: SelectionAction; x: number; y: number; degrees: number
 }) => request<PlanSelection>('/api/plan/selection', { method: 'POST', body: JSON.stringify(body) })
 
-export const restoreHistory = (action: 'undo' | 'redo' | 'reset') =>
-  request<void>('/api/plan/history', { method: 'POST', body: JSON.stringify({ action }) })
+export const restoreHistory = (action: 'undo' | 'redo' | 'reset', agentUser?: string) =>
+  request<void>('/api/plan/history', {
+    method: 'POST',
+    headers: agentUser ? { 'X-Agent-Undo': '1', 'X-Agent-User': agentUser } : undefined,
+    body: JSON.stringify({ action }),
+  })
 
 export const getPlan = () => request<Plan>('/api/plan')
 
@@ -1088,6 +1092,7 @@ export const parseButler = (input: {
   expectedProvider?: string
   expectedPersonal?: boolean
   direct?: boolean
+  canvas?: import('../features/agent/editorContext.ts').EditorContext
   shareDevices?: boolean
   history?: Array<{user:string; assistant:string}>
   forceFallback?: boolean

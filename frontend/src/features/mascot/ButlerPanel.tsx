@@ -1,3 +1,4 @@
+import { editorContext } from '../agent/editorContext.ts'
 import { randomId } from '../../lib/randomId.ts'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useAssistantScope } from '../agent/AgentProvider.tsx'
@@ -127,6 +128,13 @@ export default function ButlerPanel({
   const canUseModel = !!userId?.trim() && !restricted
   const models = useChatModels(open && canUseModel ? userId : undefined)
   const { route } = models
+  const dock = scope?.dock
+  const agentOpen = open && mode === 'agent'
+  useEffect(()=>{
+    if (!dock || !agentOpen) return
+    dock(true)
+    return () => dock(false)
+  }, [agentOpen, dock])
   const [toolBusy,setToolBusy] = useState(false)
   const history = useRef<{session:number;turns:Array<{user:string;assistant:string}>}>({session:0,turns:[]})
   const [previewQuestion, setPreviewQuestion] = useState<string>()
@@ -236,7 +244,12 @@ export default function ButlerPanel({
         expectedProvider: destination?.provider,
         expectedModel: destination?.model,
         expectedPersonal: destination?.personal,
-        ...(direct ? {direct:true, shareDevices:route.devices,history:turns}:{}),
+        ...(direct ? {
+          direct: true,
+          shareDevices: route.devices,
+          history: turns,
+          canvas: route.canvas && scope?.user.role === 'admin' ? editorContext(scope, true) : undefined,
+        } : {}),
         clarifyItemId,
       }, userId)
       if (direct) {
@@ -347,9 +360,9 @@ export default function ButlerPanel({
   return (
     <PopoverContent
       aria-label="智能管家对话"
-      data-review-docked={scope?.reviewing ? 'true' : undefined}
+      data-agent-docked={agentOpen ? 'true' : undefined}
       onInteractOutside={e=>{
-        if(scope?.reviewing && e.target instanceof Element && e.target.closest('main[data-agent-canvas]')) e.preventDefault()
+        if(agentOpen && e.target instanceof Element && e.target.closest('main[data-agent-canvas]')) e.preventDefault()
       }}
       side={layout.side}
       sideOffset={layout.sideOffset}
@@ -376,7 +389,7 @@ export default function ButlerPanel({
             <div className="truncate text-xs font-semibold text-text-primary">
               {live2d ? '智能管家 · ' + (characterName ?? '夜乃樱') : pack?.name ?? '智能管家 · 小樱'}
             </div>
-            <p className="truncate text-[11px] text-text-muted">{route.direct?'全程 AI · 不降级':mode==='agent'?'本机识图 · 确认后导入':mode==='dot'?'私人记忆 · 住宅时区':canUseModel ? '默认本地解析' : '仅本地解析'}</p>
+            <p className="truncate text-[11px] text-text-muted">{route.direct?(route.canvas?'全程 AI · 共享编辑户型':'全程 AI · 不降级'):mode==='agent'?'直接编辑 · 可聊天撤回':mode==='dot'?'私人记忆 · 住宅时区':canUseModel ? '默认本地解析' : '仅本地解析'}</p>
           </div>
         </div>
 
@@ -457,7 +470,7 @@ export default function ButlerPanel({
             {title}{key==='dot' && !!scope.tick?.due && <span role="status" className="rounded-full bg-accent px-1.5 text-[11px] text-accent-foreground">{scope.tick.due}</span>}
           </button>)}
       </nav>}
-      {canUseModel&&!settings&&tab==='chat'&&<ChatModels models={models} disabled={sending||!!executingId||toolBusy||!!previewQuestion||!!pending}
+      {canUseModel&&!settings&&tab==='chat'&&<ChatModels canShareCanvas={scope?.user.role==='admin'} models={models} disabled={sending||!!executingId||toolBusy||!!previewQuestion||!!pending}
         openKeys={()=>scope?scope.openModel():setSettings(true)} />}
       <div inert={models.review} className={'flex min-h-0 flex-1 flex-col '+(models.review?'opacity-20':'')}>
       {scope && mode!=='ai' ?
@@ -819,7 +832,7 @@ export default function ButlerPanel({
             className="shrink-0 space-y-1.5 border-t border-border-default bg-bg-surface p-2.5"
           >
             <div className="flex items-center justify-between gap-1 text-[11px] text-text-secondary">
-              <span className="truncate">{route.direct ? (route.devices?'全程 AI · 已共享设备名称和房间 · 操作需确认':'全程 AI · 仅对话 · 未共享设备') : '默认由应用服务解析，不发给外部模型'}</span>
+              <span className="truncate">{route.direct ? (route.canvas?'全程 AI · 共享编辑户型':route.devices?'全程 AI · 已共享设备名称和房间 · 操作需确认':'全程 AI · 仅对话 · 未共享设备') : '默认由应用服务解析，不发给外部模型'}</span>
               {canUseModel && !route.direct && (
                 <button
                   type="button"

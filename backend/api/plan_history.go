@@ -18,6 +18,7 @@ import (
 const editLimit = 20
 
 type editHistory struct {
+	agentDepth       int // consecutive edits made by this page’s Agent
 	revision         int64
 	initial, current *layoutSnapshot
 	past, future     []*layoutSnapshot
@@ -60,7 +61,7 @@ func (sessions *editSessions) invalidateType(key, caller string, w http.Response
 
 func (h *editHistory) describe(w http.ResponseWriter, key string) {
 	w.Header().Set("X-Plan-Revision", planRevision(key, h.revision))
-	w.Header().Set("X-Plan-History", fmt.Sprintf(`{"undo":%d,"redo":%d,"dirty":%t}`, len(h.past), len(h.future), !h.current.Same(h.initial)))
+	w.Header().Set("X-Plan-History", fmt.Sprintf(`{"undo":%d,"redo":%d,"dirty":%t,"agentUndo":%t}`, len(h.past), len(h.future), !h.current.Same(h.initial), h.agentDepth > 0))
 	w.Header().Set("Cache-Control", "no-store")
 }
 
@@ -264,6 +265,11 @@ func (s *Server) trackEdits(next http.Handler) http.Handler {
 			if !before.Same(after) {
 				h.rememberRemoved(before, after)
 				h.past = pushEdit(h.past, before)
+				if r.URL.Path == "/api/agent/plan" {
+					h.agentDepth = min(h.agentDepth+1, len(h.past))
+				} else {
+					h.agentDepth = 0
+				}
 				h.future = nil
 				h.current = after
 			}
@@ -300,6 +306,12 @@ func (s *Server) RestorePlanHistory(w http.ResponseWriter, r *http.Request) {
 			writeStaleLayout(w)
 			return
 		}
+	}
+	actor, _ := AccountFrom(r.Context())
+	agentUndo := r.Header.Get("X-Agent-Undo") == "1"
+	if agentUndo && (body.Action != gen.Undo || !agentEnabled() || h.agentDepth == 0 || r.Header.Get("X-Agent-User") != actor.ID.String()) {
+		writeError(w, 409, gen.CONFLICT, "最近一步不是当前页面的 Agent 编辑，已保留手动修改。")
+		return
 	}
 	var target *layoutSnapshot
 	switch body.Action {
@@ -338,6 +350,11 @@ func (s *Server) RestorePlanHistory(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.rememberRemoved(current, target)
+		if agentUndo {
+			h.agentDepth--
+		} else {
+			h.agentDepth = 0
+		}
 		switch body.Action {
 		case gen.Undo:
 			h.past = h.past[:len(h.past)-1]

@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { fetchApi, startPlanSession } from './planSession.ts'
+import { capturePlanGuard, fetchApi, startPlanSession } from './planSession.ts'
 
 it('保留设备超时的 JSON 错误类型，避免误把有回执的失败改成普通网络错误', async () => {
   const fetch = vi.fn(async () => Response.json({ error: { code: 'DEVICE_TIMEOUT' } }, { status: 503 }))
@@ -115,5 +115,26 @@ it('冲突后暂停后续写入直到重新读取，换页前排队的请求不�
     close()
     await expect(pending).rejects.toThrow('页面')
     expect(fetch).toHaveBeenCalledTimes(4)
+  } finally { close() }
+})
+
+it('慢模型与排队中的 Agent 操作均不能落到新的手工编辑上', async () => {
+  const fetch = vi.fn()
+    .mockResolvedValueOnce(new Response('{}', { headers: { 'X-Plan-Revision': 'first' } }))
+    .mockResolvedValueOnce(new Response('{}', { headers: { 'X-Plan-Revision': 'second' } }))
+  vi.stubGlobal('fetch', fetch)
+  const close = startPlanSession(vi.fn(), vi.fn())
+  try {
+    await fetchApi('/api/plan', {})
+    const current=capturePlanGuard()
+    expect(current()).toBe(true)
+    const manual=fetchApi('/api/items', {method:'POST'})
+    const apply=fetchApi('/api/agent/plan', {method:'POST'})
+    const undo=fetchApi('/api/plan/history',{method:'POST',headers:{'X-Agent-Undo':'1'}})
+    await manual
+    await expect(apply).rejects.toThrow('户型已变化')
+    await expect(undo).rejects.toThrow('户型已变化')
+    expect(current()).toBe(false)
+    expect(fetch).toHaveBeenCalledTimes(2)
   } finally { close() }
 })

@@ -1,14 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { moveCommand, moveDraft, draftChanges } from './movement.ts'
-import type { PlanPreview, Draft } from './client.ts'
+import { moveCommand, isAgentUndo, verifyModelMove } from './movement.ts'
 
 const targets = [
   { id: 'desk', name: '茶几', typeKey: 'table', room: '客厅' },
   { id: 'lamp', name: '台灯', typeKey: 'desk_lamp', room: '客厅' },
 ]
-const objects = targets.map((t) => ({ ...t, x: 150, y: 125, rotation: 0, roomName: t.room, fixed: false }))
-const draft: Draft = { version: 1, automatic: true, walls: [], items: objects }
-const before = { layout: { objects, names: [] } } as unknown as PlanPreview
 describe('家具移动', () => {
   it.each([
     ['把茶几右移30厘米', 30, 0],
@@ -29,20 +25,34 @@ describe('家具移动', () => {
       expect(() => moveCommand(text, targets)).toThrow()
     },
   )
-  it('茶几和台灯一起预览，不改原草稿', () => {
-    const next = moveDraft('茶几右移30厘米', draft, before)
-    expect(next.items?.map((i) => i.x)).toEqual([180, 180])
-    expect(draft.items?.map((i) => i.x)).toEqual([150, 150])
-    const changes = draftChanges(before, {
-      ...before,
-      layout: { ...before.layout, objects: objects.map((o) => ({ ...o, x: 180 })) },
-    })
-    expect(changes.map((c) => [c.fromX, c.x])).toEqual([
-      [150, 180],
-      [150, 180],
-    ])
+  it('只在有选中目标时解析代词', () => {
+    expect(moveCommand('把它往右挪30厘米', targets, 'desk')).toEqual({ itemId: 'desk', dx: 30, dy: 0 })
+    expect(() => moveCommand('把它往右挪30厘米', targets)).toThrow()
+    expect(moveCommand('把台灯往右挪30厘米', targets, 'desk').itemId).toBe('lamp')
+  })
+  it.each([
+    '这个画的不对',
+    '这个画得不对！',
+    '撤回',
+    '请撤销刚才的移动',
+    '这个不对',
+    '还原上一步',
+    '你画错了',
+    '这张户型图画的不对，帮我撤回',
+  ])('撤回 %s', (s) => expect(isAgentUndo(s)).toBe(true))
+  it.each(['怎么撤回', '不要撤销', '撤销吗？', '你画错了吗', '取消', '我说这个不对怎么办', '如果画错了怎么办'])(
+    '不撤回 %s',
+    (s) => expect(isAgentUndo(s)).toBe(false),
+  )
+  it('模型不能调换指代目标、物品与明确位移', () => {
+    const move = { itemId: 'lamp', dx: 30, dy: 0 }
+    expect(() => verifyModelMove('把它向右移动30厘米', targets, 'desk', move)).toThrow()
+    expect(() => verifyModelMove('把茶几向右移动30厘米', targets, 'lamp', move)).toThrow()
+    expect(() => verifyModelMove('把台灯向左移动30厘米', targets, 'lamp', move)).toThrow()
+    expect(() => verifyModelMove('把台灯向右移动30厘米', targets, 'lamp', move)).not.toThrow()
   })
   it('识别桌面放灯', () => {
+    expect(moveCommand('把它放在茶几上', targets, 'lamp')).toEqual({ itemId: 'lamp', ontoId: 'desk', dx: 0, dy: 0 })
     expect(moveCommand('把台灯移到茶几上', targets)).toEqual({ itemId: 'lamp', ontoId: 'desk', dx: 0, dy: 0 })
   })
 })

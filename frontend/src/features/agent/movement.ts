@@ -1,21 +1,55 @@
-import type { Draft, FurnitureMove, MoveRequest, PlanPreview } from './client.ts'
+import type { MoveRequest } from './client.ts'
 
 type Target = { id: string; name: string; typeKey: string; room?: string; typeName?: string }
 const table = (key: string) => key === 'desk' || key === 'table'
 const lamp = (key: string) => key === 'desk_lamp' || key === 'lamp'
 
-export function isMovement(prompt: string) {
-  return /移|挪|搬|放到|放在/.test(prompt)
+// Only an explicit correction undoes an edit. Never interpret questions or negations as undo.
+export function isAgentUndo(prompt: string) {
+  const text = prompt
+    .normalize('NFKC')
+    .replace(/\s|[。！!，,]/g, '')
+    .replace(/^(?:请|麻烦)?(?:帮我)?/, '')
+  if (/^(取消|错了|不合适|不对|有误)$/.test(text)) return false
+  const command =
+    /^(?:撤销|撤回|回退|还原|取消)(?:(?:刚才|刚刚|上一次|上一步|这一次|这次|当前)的?)?(?:操作|导入|绘图|绘制|画图|移动|修改|渲染|编辑|户型|布局)?(?:吧|一下)?$/
+  const feedback =
+    /^(?:你|刚才|刚刚)?(?:这个|这次|这张图|这张户型图|这个户型|刚才|这一步)?(?:画|绘制|移|挪|摆|放|导入|移动|位置|布局|户型)?(?:的|得)?(?:不对|不合适|错了|有误)(?:了|吧|一下|重新来|(?:请|帮我)?撤回|(?:请|帮我)?撤销)?$/
+  return command.test(text) || feedback.test(text)
 }
-export function moveCommand(prompt: string, items: Target[]): MoveRequest {
+export function editInstruction(text: string) {
+  return !/(?<!识)别|不要|不用|不想|不能|不移|取消|撤销|撤回|如果|假设|建议|如何|怎么|能否|是否|可不可以|可以吗|[?？吗]|先不|暂不|什么|为什么|能不能|有没有|不该|不应|不准|不会|讨论|讲解|举例|解释|不对|[“”「」"]/.test(
+    text,
+  )
+}
+
+export function isMovement(prompt: string) {
+  return /移|挪|搬|放到|放在|[向往][上下左右]\s*(?:半|\d)/.test(prompt)
+}
+export function moveCommand(prompt: string, items: Target[], selectedId?: string): MoveRequest {
   const s = prompt.normalize('NFKC').replace(/\s/g, '').toLowerCase().replace('半米', '0.5米')
-  if (/别|不要|不移|取消|撤销|如何|怎么|[?？]|[+-]\d|[一二三四五六七八九十]米/.test(s))
+  if (!editInstruction(prompt) || /[+-]\d|[一二三四五六七八九十]米/.test(s))
     throw Error('请明确要移动的物品、方向和距离，例如“茶几向右移动 30 厘米”。')
   const explicit = items.filter((i) => s.includes(i.name.normalize('NFKC').replace(/\s/g, '').toLowerCase()))
   const names = explicit.length ? explicit : items.filter((i) => i.typeName && s.includes(i.typeName))
   const matches = names.filter((i) => !names.some((o) => o.name !== i.name && o.name.includes(i.name)))
   const namedRoom = matches.filter((i) => i.room && s.includes(i.room))
-  const selection = namedRoom.length ? namedRoom : matches
+  const referring = /它|这件|这个|选中|刚才那个|当前物品/.test(s) || /^(请|再|继续)?[往向]?[左右上下]/.test(s)
+  const clicked = referring ? items.find((i) => i.id === selectedId) : undefined
+  const selection = namedRoom.length
+    ? namedRoom
+    : !matches.length && referring
+      ? items.filter((i) => i.id === selectedId)
+      : matches
+  if (
+    clicked &&
+    lamp(clicked.typeKey) &&
+    selection.length === 1 &&
+    table(selection[0].typeKey) &&
+    s.includes(selection[0].name + '上')
+  ) {
+    return { itemId: clicked.id, ontoId: selection[0].id, dx: 0, dy: 0 }
+  }
   const upper = selection.filter((i) => lamp(i.typeKey))
   const lower = selection.filter((i) => table(i.typeKey))
   if (
@@ -41,38 +75,30 @@ export function moveCommand(prompt: string, items: Target[]): MoveRequest {
   }
 }
 
-export function moveDraft(prompt: string, draft: Draft, result: PlanPreview): Draft {
-  const objects = result.layout.objects ?? []
-  const move = moveCommand(
-    prompt,
-    objects.map((o, n) => ({ ...o, id: String(n), room: o.roomName })),
-  )
-  const source = objects[Number(move.itemId)]
-  const dest = move.ontoId === undefined ? undefined : objects[Number(move.ontoId)]
-  if (source.wall != null) throw Error('挂墙物品请在编辑器中沿墙移动。')
-  const dx = dest ? dest.x - source.x : move.dx,
-    dy = dest ? dest.y - source.y : move.dy
-  const items = draft.items?.map((item, index) => {
-    const pos = objects[index]
-    if (!pos) return item
-    if (pos !== source && !(table(source.typeKey) && lamp(pos.typeKey) && pos.x === source.x && pos.y === source.y))
-      return item
-    return { ...item, x: pos.x + dx, y: pos.y + dy }
-  })
-  return { ...draft, items }
-}
-
-export function draftChanges(before: PlanPreview, after: PlanPreview): FurnitureMove[] {
-  const rows = after.layout.objects ?? []
-  return (before.layout.objects ?? []).flatMap((old, n) => {
-    const next = rows[n]
+// An untrusted model must not substitute another target or reverse an explicit distance.
+export function verifyModelMove(prompt: string, items: Target[], selectedId: string | undefined, move: MoveRequest) {
+  const referred = /它|选中|这件|这个|^(?:请|再|继续)?[往向]?[左右上下]/.test(prompt)
+  const named = items.filter((i) => prompt.includes(i.name))
+  if (
+    !items.some((i) => i.id === move.itemId) ||
+    (referred && selectedId !== move.itemId) ||
+    (!referred && named.length && !named.some((i) => i.id === move.itemId)) ||
+    (move.ontoId && named.length && !named.some((i) => i.id === move.ontoId))
+  ) {
+    throw Error('模型给出的目标与指令不符，未移动。请点选或指定完整名称。')
+  }
+  if (
+    (referred || named.length) &&
+    /[左右上下]/.test(prompt) &&
+    /(\d+(\.\d+)?\s*(厘米|公分|cm|米|m)|半米)/i.test(prompt)
+  ) {
+    const exact = moveCommand(prompt, items, selectedId)
     if (
-      !next ||
-      old.name !== next.name ||
-      old.typeKey !== next.typeKey ||
-      (old.x === next.x && old.y === next.y && old.rotation === next.rotation)
+      exact.itemId !== move.itemId ||
+      exact.ontoId !== move.ontoId ||
+      Math.abs(exact.dx - move.dx) > 0.01 ||
+      Math.abs(exact.dy - move.dy) > 0.01
     )
-      return []
-    return [{ ...next, id: 'draft-item-' + n, fromX: old.x, fromY: old.y }]
-  })
+      throw Error('模型给出的位移与指令不符，未移动。请核对物品和距离。')
+  }
 }

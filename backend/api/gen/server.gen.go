@@ -1099,6 +1099,40 @@ type Corner struct {
 	Y  float64            `json:"y"`
 }
 
+// EditorCanvas 管理员单独授权共享的当前编辑几何，坐标和尺寸以厘米计，面积为平方米。限 40 KiB。
+type EditorCanvas struct {
+	Items *[]struct {
+		Depth    *float64 `json:"depth,omitempty"`
+		Name     string   `json:"name"`
+		Room     *string  `json:"room,omitempty"`
+		Rotation float64  `json:"rotation"`
+		Selected *bool    `json:"selected,omitempty"`
+		Type     string   `json:"type"`
+		Width    *float64 `json:"width,omitempty"`
+		X        float64  `json:"x"`
+		Y        float64  `json:"y"`
+	} `json:"items,omitempty"`
+	Rooms []struct {
+		AreaM2 float64     `json:"areaM2"`
+		Kind   *string     `json:"kind,omitempty"`
+		Name   *string     `json:"name,omitempty"`
+		Ring   []PlanPoint `json:"ring"`
+	} `json:"rooms"`
+	Walls []struct {
+		ArcExtent float64 `json:"arcExtent"`
+		Ax        float64 `json:"ax"`
+		Ay        float64 `json:"ay"`
+		Bx        float64 `json:"bx"`
+		By        float64 `json:"by"`
+		Openings  []struct {
+			Kind   string  `json:"kind"`
+			Offset float64 `json:"offset"`
+			Width  float64 `json:"width"`
+		} `json:"openings"`
+		Thickness float64 `json:"thickness"`
+	} `json:"walls"`
+}
+
 // Error defines model for Error.
 type Error struct {
 	Error struct {
@@ -1723,10 +1757,13 @@ type SaveButlerModelJSONBodyModel string
 
 // ParseButlerJSONBody defines parameters for ParseButler.
 type ParseButlerJSONBody struct {
-	AllowExternalLLM *bool   `json:"allowExternalLLM,omitempty"`
-	ClarifyItemId    *string `json:"clarifyItemId,omitempty"`
-	ConversationId   string  `json:"conversationId"`
-	Direct           *bool   `json:"direct,omitempty"`
+	AllowExternalLLM *bool `json:"allowExternalLLM,omitempty"`
+
+	// Canvas 管理员单独授权共享的当前编辑几何，坐标和尺寸以厘米计，面积为平方米。限 40 KiB。
+	Canvas         *EditorCanvas `json:"canvas,omitempty"`
+	ClarifyItemId  *string       `json:"clarifyItemId,omitempty"`
+	ConversationId string        `json:"conversationId"`
+	Direct         *bool         `json:"direct,omitempty"`
 
 	// ExpectedModel 确认预览时显示的模型
 	ExpectedModel    *string `json:"expectedModel,omitempty"`

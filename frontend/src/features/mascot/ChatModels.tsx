@@ -14,6 +14,7 @@ export const modelChangeEvent = 'butler-keys-updated'
 export type ChatRoute = {
   target?: ButlerModelStatus
   direct: boolean
+  canvas?: boolean
   devices: boolean
   session: number
 }
@@ -28,14 +29,16 @@ export function useChatModels(account?: string) {
   const [selection, setSelection] = useState<Selection>()
   const [failed, setFailed] = useState(false)
   const [revision, reload] = useState(0)
-  const [approval, setApproval] = useState<{ devices: boolean; session: number }>()
+  const [approval, setApproval] = useState<{ canvas: boolean; devices: boolean; session: number }>()
   const [review, setReview] = useState(false)
+  const [canvas, setCanvas] = useState(false)
   const [share, setShare] = useState(false)
   useEffect(() => {
     let current = true
     setApproval(undefined)
     setReview(false)
     setShare(false)
+    setCanvas(false)
     setChoices([])
     setSelection(undefined)
     setFailed(false)
@@ -81,10 +84,17 @@ export function useChatModels(account?: string) {
     if (approval) {
       setApproval(undefined)
       setShare(false)
+      setCanvas(false)
       setReview(true)
     }
   }
-  const route: ChatRoute = { target, direct: !!approval, devices: !!approval?.devices, session: approval?.session ?? 0 }
+  const route: ChatRoute = {
+    target,
+    direct: !!approval,
+    canvas: !!approval?.canvas,
+    devices: !!approval?.devices,
+    session: approval?.session ?? 0,
+  }
   return {
     route,
     choices,
@@ -94,6 +104,8 @@ export function useChatModels(account?: string) {
     setReview,
     share,
     setShare,
+    canvas,
+    setCanvas,
     setApproval,
     retry: () => reload((n) => n + 1),
   }
@@ -103,9 +115,11 @@ const control =
   'min-w-0 h-8 rounded-lg border border-border-default bg-bg-surface px-1.5 text-xs text-text-primary outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-60'
 export function ChatModels({
   models,
+  canShareCanvas,
   disabled,
   openKeys,
 }: {
+  canShareCanvas?: boolean
   models: ReturnType<typeof useChatModels>
   disabled: boolean
   openKeys: () => void
@@ -119,6 +133,8 @@ export function ChatModels({
     setReview,
     share,
     setShare,
+    canvas,
+    setCanvas,
     setApproval,
   } = models
   if (!target)
@@ -179,6 +195,7 @@ export function ChatModels({
             if (direct) {
               setApproval(undefined)
               setShare(false)
+              setCanvas(false)
             } else setReview(true)
           }}
           title={direct ? '关闭全程 AI，恢复本地处理' : '开启全程 AI，直接与所选模型对话'}
@@ -210,11 +227,24 @@ export function ChatModels({
                   onChange={(e) => setShare(e.target.checked)}
                 />
                 允许发送可见设备名称、类型和房间。Agent 和 Dot
-                在有读取权限时还能查询单件状态和位置。移动现有家具需勾选此项。
+                在有读取权限时还能查询单件状态和位置。移动家具可选此项或共享户型。
               </label>
+              {canShareCanvas && (
+                <label className="flex items-start gap-2 text-text-primary">
+                  <input
+                    type="checkbox"
+                    aria-label="共享当前编辑户型"
+                    className="mt-0.5 accent-accent"
+                    checked={canvas}
+                    onChange={(e) => setCanvas(e.target.checked)}
+                  />
+                  共享当前编辑户型。每次附上墙、门窗、房间轮廓及物品名称、类型、位置和选中项。Agent 和 Dot
+                  按工具读取权限提供物品。不含原图或设备状态。
+                </label>
+              )}
               <p>
-                可直接追问并修改本次 AI
-                生成的草稿。外发附件和私人记忆单独预览，设备操作、导入和提醒仍需确认。关闭窗口后结束授权。
+                Agent
+                按指令绘制和移动后直接保存，可在聊天撤回。附件和私人记忆单独授权，设备操作和提醒仍需确认。关闭窗口即结束授权。
               </p>
             </>
           ) : (
@@ -227,6 +257,7 @@ export function ChatModels({
               onClick={() => {
                 setReview(false)
                 setShare(false)
+                setCanvas(false)
               }}
             >
               取消
@@ -237,7 +268,7 @@ export function ChatModels({
               onClick={() => {
                 setReview(false)
                 if (!target.configured) return openKeys()
-                setApproval({ session: Date.now(), devices: share })
+                setApproval({ session: Date.now(), devices: share, canvas: !!canShareCanvas && canvas })
               }}
             >
               {target.configured ? (

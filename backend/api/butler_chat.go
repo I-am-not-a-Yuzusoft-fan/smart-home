@@ -49,6 +49,10 @@ func (s *Server) directChat(w http.ResponseWriter, r *http.Request, acct Account
 		return
 	}
 	system := chatSystem
+	if req.Canvas != nil {
+		b, _ := json.Marshal(req.Canvas)
+		system += "\n" + canvasInstructions + "\ncanvas=" + string(b)
+	}
 	refs := map[string]policy.DeviceSnapshot{}
 	if req.ShareDevices {
 		devices, err := s.getButlerWhitelist(ctx)

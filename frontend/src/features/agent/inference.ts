@@ -1,17 +1,19 @@
+import type { EditorContext } from './editorContext.ts'
 import type { ButlerModelStatus } from '../../api/client.ts'
 import type { Draft } from './client.ts'
 import { readRaster } from './raster.ts'
 
 export type Inquiry = {
+  canvas?: EditorContext
   prompt: string
   history: string[]
   draft?: Draft
   image?: string
   mode: 'agent' | 'dot'
 }
-export type Share = Partial<Record<'inventory' | 'memory' | 'image' | 'history', boolean>>
+export type Share = Partial<Record<'inventory' | 'memory' | 'image' | 'history' | 'canvas', boolean>>
 export function inferInput(
-  { prompt, mode, draft, history, image, target }: Inquiry & { target: ButlerModelStatus },
+  { prompt, mode, draft, history, image, target, canvas }: Inquiry & { target: ButlerModelStatus },
   share: Share,
 ) {
   if (!target.configured || (share.image && (!target.vision || !image))) throw Error('请核对模型及其视觉能力。')
@@ -19,6 +21,7 @@ export function inferInput(
     prompt,
     mode,
     draft,
+    canvas: share.canvas ? canvas : undefined,
     consent: true,
     model: target.model,
     provider: target.provider,

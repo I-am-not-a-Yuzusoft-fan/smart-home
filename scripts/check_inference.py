@@ -74,58 +74,78 @@ def run(page):
         assert response.value.ok and task["model"] == "gpt-4.1-mini" and not task["memory"] and not task["inventory"]
         assert task["mode"] == mode.lower() and not task["history"]
         expect(chat.get_by_text(re.compile("已收到问题"))).to_be_visible()
-    chat.get_by_label("Agent 指令").fill("画个有茶几的客厅，5米乘4米，灯放在茶几上")
+    def positions():
+        return sorted(i["x"] for i in page.request.get("/api/items").json())
+
+    def edit(message):
+        chat.get_by_label("Agent 指令").fill(message)
+        with page.expect_response("**/api/agent/plan") as write:
+            click("发送指令")
+        assert write.value.ok, write.value.text()
+        expect(chat.get_by_role("button", name="撤回上一步")).to_be_enabled()
+        expect(chat.get_by_label("Agent 指令")).to_be_enabled()
+        expect(chat.get_by_role("button", name=re.compile("^确认(移动|导入)"))).to_have_count(0)
+        expect(page.locator("[data-agent-review],[data-preview-count],[data-move-count]")).to_have_count(0)
+
+    def undo(message):
+        chat.get_by_label("Agent 指令").fill(message)
+        with page.expect_response("**/api/plan/history") as write:
+            click("发送指令")
+        assert write.value.status == 204, write.value.text()
+        assert write.value.request.headers.get("x-agent-undo") == "1"
+        expect(chat.get_by_label("Agent 指令")).to_be_enabled()
+
     with page.expect_response("**/api/agent/infer") as ai:
-        click("发送指令")
+        edit("画个有茶几的客厅，5米乘4米，灯放在茶几上")
     assert ai.value.ok and not ai.value.request.post_data_json["draft"]["walls"]
-    expect(chat.get_by_text("小灯放在茶几上")).to_be_visible()
-    expect(chat.get_by_text("房间名称 · 客厅")).to_be_visible()
-    expect(page.locator("main[data-agent-canvas=preview]")).to_have_attribute("data-preview-count", "2")
-    chat.get_by_label("修改成图的要求").fill("茶几右移30厘米")
-    with page.expect_response("**/api/agent/infer") as moved:
-        click("让 AI 调整")
-    objects = moved.value.json()["draft"]["items"]
-    assert [i["x"] for i in objects] == [240, 240]
-    expect(chat.get_by_role("button", name="确认移动")).to_be_visible()
-    expect(page.locator("main[data-agent-canvas=preview]")).to_have_attribute("data-move-count", "2")
-    page.screenshot(path=".cache/chat-draft-move.png")
-    assert not page.request.get("/api/items").json()
-    click("确认移动")
-    expect(chat.get_by_text(re.compile("茶几位置已调整"))).to_be_visible()
-    expect(chat.get_by_text("小灯放在茶几上")).to_be_visible()
+    assert "canvas" not in ai.value.request.post_data_json and positions() == [210, 210]
+    assert len(page.request.get("/api/plan").json()["walls"]) == 4
+    canvas = page.locator("main[data-agent-canvas=editor]")
+    expect(canvas).to_be_visible()
+    stage = canvas.locator(".konvajs-content")
+    box = stage.bounding_box()
+    scale = min((box["width"]-240)/500, (box["height"]-240)/400)
+    # Click the overlapping lamp in the real Konva stage. The selector can reach the table behind it.
+    page.mouse.click(box["x"]+box["width"]/2-40*scale, box["y"]+box["height"]/2-20*scale)
+    expect(chat.get_by_label("选中物品详情")).to_contain_text("客厅")
+    chat.get_by_label("画布物品").select_option(label="茶几 · 客厅")
+    expect(chat.get_by_label("选中物品详情")).to_contain_text("茶几")
     page.screenshot(path=".cache/chat-room.png")
-    assert not page.request.get("/api/plan").json()["walls"]
-    click("取消")
+    toggle.click()
+    toggle.click()
+    expect(chat.get_by_label("共享当前编辑户型")).not_to_be_checked()
+    chat.get_by_label("共享当前编辑户型").check()
+    click("开启全程 AI")
+    with page.expect_response("**/api/agent/infer") as moved:
+        edit("已有茶几向右挪20厘米")
+    task = moved.value.request.post_data_json
+    assert not task["inventory"] and "draft" not in task
+    view = task["canvas"]
+    assert len(view["walls"]) == 4 and view["rooms"][0]["name"] == "客厅"
+    assert [i["name"] for i in view["items"] if i.get("selected")] == ["茶几"]
+    assert all("id" not in i and "attrs" not in i for i in view["items"])
+    assert positions() == [230, 230]
+    page.screenshot(path=".cache/chat-move.png")
+    undo("这个画的不对")
+    assert positions() == [210, 210]
+    undo("撤回上一步")
+    assert not page.request.get("/api/plan").json()["walls"] and not positions()
     toggle.click()
     expect(toggle).not_to_be_checked()
     image = Path("frontend/public/underlays/samples/synthetic/one-bed-45.png")
-    bundle = os.environ.get("AGENT_FIXTURE_DIR")
-    files = [Path(bundle) / "绿版描图测试-白底线稿.png", Path(bundle) / "网页导入-25件物品.json"] if bundle else [image]
-    chat.get_by_label("添加图纸或 JSON").set_input_files(files)
-    expect(chat.get_by_role("button", name="确认导入")).to_be_visible()
-    canvas = page.locator('main[data-agent-canvas=preview]')
-    expect(canvas).to_be_visible()
-    click("模型外发预览")
+    chat.get_by_label("选择模型识图文件").set_input_files(image)
     expect(chat.get_by_label("附上这张户型缩略图")).not_to_be_checked()
     click("返回编辑")
-    click("模型外发预览")
+    assert not positions()
+    chat.get_by_label("选择模型识图文件").set_input_files(image)
     chat.get_by_label("附上这张户型缩略图").check()
-    response = submit()
-    assert response.request.post_data_json["imageConsent"]
-    expect(chat.get_by_text(re.compile("已经核对缩略图"))).to_be_visible()
-    expect(canvas).to_be_visible()
-    if bundle:
-        chat.get_by_label("修改成图的要求").fill("调整桌子")
-        click("模型外发预览")
-        expect(chat.get_by_label("附上这张户型缩略图")).not_to_be_checked()
-        second = submit()
-        assert "image" not in second.request.post_data_json and second.json()["draft"]["items"][0]["x"] == 150
-        click("确认移动")
-        expect(chat.get_by_text(re.compile("桌子调整完毕"))).to_be_visible()
-        expect(canvas).to_have_attribute("data-preview-count", "25")
-    click("取消")
-    expect(canvas).to_have_count(0)
-    assert not page.request.get("/api/plan").json()["walls"] and not page.request.get("/api/items").json()
+    with page.expect_response("**/api/agent/plan") as vision:
+        response = submit()
+    assert response.request.post_data_json["imageConsent"] and vision.value.ok
+    expect(chat.get_by_label("Agent 指令")).to_be_enabled()
+    assert positions() == [210, 210]
+    undo("这次画错了")
+    assert not positions()
     page.set_viewport_size({"width": 390, "height": 844})
     click("Dot")
     chat.get_by_label("Dot 指令").fill("出门前记得带钥匙，每天八点半叫我")
@@ -148,64 +168,29 @@ def run(page):
     page.reload()
     chat = open_chat(page, "Agent")
     expect(toggle).not_to_be_checked()
-    chat.get_by_label("Agent 指令").fill("画一个20平方米的客厅，茶几上放台灯")
-    click("发送指令")
-    expect(chat.get_by_text("台灯放在茶几上")).to_be_visible()
-    chat.get_by_label("修改成图的要求").fill("茶几向左移30厘米")
-    click("预览移动")
-    expect(chat.get_by_role("button", name="确认导入")).to_have_count(0)
-    click("取消移动")
-    expect(chat.get_by_text(re.compile("已取消本次移动"))).to_be_visible()
-    with page.expect_response("**/api/agent/plan") as written:
-        click("确认导入")
-    assert written.value.ok
-    page.reload()
-    chat = open_chat(page, "Agent")
+    edit("画一个20平方米的客厅，茶几上放台灯")
+    before = positions()
+    assert len(before)==2
+    chat.get_by_label("画布物品").select_option(label="茶几 · 客厅")
+    edit("把它往右移动30厘米")
+    assert positions()==[x+30 for x in before]
+    bounds = chat.get_by_label("Agent 指令").bounding_box()
+    assert bounds["y"] + bounds["height"] <= 844
+    page.screenshot(path=".cache/chat-mobile-edit.png")
+    undo("移错了")
+    assert positions()==before
     chat.get_by_label("Agent 指令").fill("新建一个3米乘4米的书房，书桌上放台灯")
     click("发送指令")
-    expect(chat.get_by_text("独立草稿 · 仅预览")).to_be_visible()
-    expect(chat.get_by_role("button", name="确认导入")).to_have_count(0)
-    with page.expect_download() as file:
-        click("下载草稿 JSON")
-    standalone = json.loads(file.value.path().read_text(encoding="utf8"))
-    assert standalone["rooms"][0]["name"] == "书房" and len(standalone["items"]) == 2
-    assert "token" not in standalone and standalone["walls"][0]["bx"] == 300
-    click("取消")
-    assert len(page.request.get("/api/items").json()) == 2
-    assert any(r.get("name") == "客厅" for r in page.request.get("/api/plan").json()["rooms"])
-    def positions():
-        return [i["x"] for i in page.request.get("/api/items").json()]
-    assert positions() == [250, 250]
-    for commit in (False, True):
-        chat.get_by_label("Agent 指令").fill("把茶几向右移动 60 厘米")
-        click("发送指令")
-        expect(chat.get_by_role("button", name="确认移动")).to_be_visible()
-        expect(canvas).to_have_attribute("data-move-count", "2")
-        assert positions() == [250, 250]
-        page.screenshot(path=".cache/chat-move-mobile.png")
-        if commit:
-            with page.expect_response("**/api/agent/plan") as moved:
-                click("确认移动")
-            assert moved.value.ok and positions() == [310, 310]
-        else:
-            click("取消移动")
-            expect(canvas).to_have_count(0)
-            assert positions() == [250, 250]
-    page.set_viewport_size({"width": 1366, "height": 860})
+    expect(chat.get_by_text(re.compile("已有户型不会被替换"))).to_be_visible()
+    assert positions()==before
+    # Reload never reuses the previous page's undo authority.
     page.reload()
-    chat = open_chat(page, "Agent")
-    toggle.click()
-    chat.get_by_label("允许发送可见设备").check()
-    click("开启全程 AI")
-    chat.get_by_label("Agent 指令").fill("已有茶几向右挪20厘米")
-    with page.expect_response("**/api/agent/infer") as move_task:
-        click("发送指令")
-    assert move_task.value.ok and move_task.value.json()["tool"] == "move"
-    expect(canvas).to_have_attribute("data-move-count", "2")
-    page.screenshot(path=".cache/chat-move.png")
-    assert positions() == [310, 310]
-    click("取消移动")
-    print("direct chat, isolated history, vision, Dot reminder, drawing, download, move preview, cancellation, confirmation and existing plan protection passed")
+    chat=open_chat(page, "Agent")
+    chat.get_by_label("Agent 指令").fill("这个画得不对")
+    click("发送指令")
+    expect(chat.get_by_text(re.compile("本页没有可撤回"))).to_be_visible()
+    assert positions()==before
+    print("direct model, live geometry consent, real canvas hit, local and model moves, chained undo, Dot and existing plan protection passed")
 
 
 if __name__ == "__main__":

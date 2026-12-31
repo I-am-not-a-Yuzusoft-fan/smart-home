@@ -1,6 +1,6 @@
 import { randomId } from '../lib/randomId.ts'
 import { toast } from 'sonner'
-export type PlanHistory = { undo: number; redo: number; dirty: boolean }
+export type PlanHistory = { agentUndo?: boolean; undo: number; redo: number; dirty: boolean }
 export const emptyHistory: PlanHistory = { undo: 0, redo: 0, dirty: false }
 
 type EditPage = {
@@ -23,6 +23,13 @@ export function startPlanSession(changed: EditPage['changed'], problem: EditPage
   return () => { if (page === current) page = undefined }
 }
 
+// A slow model must not apply its answer to a later manual edit on the same page.
+export function capturePlanGuard() {
+  const owner = page
+  const revision = owner?.revision
+  return () => !!owner && !!revision && owner === page && !owner.blocked && owner.revision === revision
+}
+
 const layoutWrite = /^\/api\/(?:walls|openings|rooms|items)(?:\/[^/]+)?$|^\/api\/plan(?:\/(?:underlay|history|selection))?$|^\/api\/items\/[^/]+\/mijia\/bind$/
 const transient = [502, 503, 504]
 
@@ -35,7 +42,11 @@ export function fetchApi(path: string, init: RequestInit) {
 
   // Only this page's layout requests wait for each other. Device control,
   // logout and other work must remain responsive during a large import.
+  const guarded = path === '/api/agent/plan' ||
+    (path === '/api/plan/history' && new Headers(init.headers).has('X-Agent-Undo'))
+  const expectedRevision = tracked.revision
   const result = tracked.pending.then(() => {
+    if (guarded && tracked.revision !== expectedRevision) throw new Error('此页户型已变化，已中止 Agent 操作。')
     if (tracked !== page) throw new Error('户型页面已关闭，已取消排队的操作。')
     if (tracked.blocked && !read) throw new Error('请重新读取户型后再编辑。')
     return send(path, init, read, tracked)

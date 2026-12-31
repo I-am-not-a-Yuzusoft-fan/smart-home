@@ -21,19 +21,26 @@ import (
 // Consent covers this request only, including at most one tool observation
 // or layout repair. The model never receives a session, DB ID or write token.
 type inferenceInput struct {
-	Mode         string     `json:"mode"`
-	Personal     *bool      `json:"personal,omitempty"`
-	Provider     string     `json:"provider"`
-	Model        string     `json:"model"`
-	Prompt       string     `json:"prompt"`
-	Consent      bool       `json:"consent"`
-	Inventory    bool       `json:"inventory"`
-	Memory       bool       `json:"memory"`
-	History      []string   `json:"history"`
-	Draft        *agentPlan `json:"draft"`
-	Image        string     `json:"image"`
-	ImageConsent bool       `json:"imageConsent"`
+	Canvas       *gen.EditorCanvas `json:"canvas,omitempty"`
+	Mode         string            `json:"mode"`
+	Personal     *bool             `json:"personal,omitempty"`
+	Provider     string            `json:"provider"`
+	Model        string            `json:"model"`
+	Prompt       string            `json:"prompt"`
+	Consent      bool              `json:"consent"`
+	Inventory    bool              `json:"inventory"`
+	Memory       bool              `json:"memory"`
+	History      []string          `json:"history"`
+	Draft        *agentPlan        `json:"draft"`
+	Image        string            `json:"image"`
+	ImageConsent bool              `json:"imageConsent"`
 }
+
+// Sharing the editor grants a layout-only item index for moves, never a state lookup.
+func (in inferenceInput) moveInventory() bool {
+	return in.Mode == "agent" && in.Canvas != nil && in.Canvas.Items != nil && len(*in.Canvas.Items) > 0
+}
+
 type inferenceJob struct {
 	in             inferenceInput
 	account        Account
@@ -49,7 +56,7 @@ func strictJSON(r io.Reader, dst any) bool {
 
 func (s *Server) infer(w http.ResponseWriter, r *http.Request) {
 	var in inferenceInput
-	if !strictJSON(http.MaxBytesReader(w, r.Body, 256<<10), &in) || len(in.Image) > 180<<10 || len(in.History) > 4 || strings.TrimSpace(in.Prompt) == "" || utf8.RuneCountInString(in.Prompt) > 500 || (in.Mode != "agent" && in.Mode != "dot") {
+	if !strictJSON(http.MaxBytesReader(w, r.Body, 256<<10), &in) || !validCanvas(in.Canvas) || len(in.Image) > 180<<10 || len(in.History) > 4 || strings.TrimSpace(in.Prompt) == "" || utf8.RuneCountInString(in.Prompt) > 500 || (in.Mode != "agent" && in.Mode != "dot") {
 		writeError(w, 400, gen.VALIDATIONFAILED, "任务格式或附件大小无效。")
 		return
 	}
@@ -67,6 +74,7 @@ func (s *Server) infer(w http.ResponseWriter, r *http.Request) {
 	s.agent(func(a *agentRequest) (any, error) {
 		t := a.tools
 		if !t.Enabled || a.account.Panel || a.account.Policy.Restricted || in.Mode == "dot" && !t.Dot ||
+			in.Canvas != nil && (a.account.Role != "admin" || !t.Trace || in.Canvas.Items != nil && !t.Inventory) ||
 			in.Inventory && !t.Inventory || in.Memory && (!t.Memory || in.Mode != "dot") ||
 			(in.Draft != nil || in.Image != "") && (in.Mode != "agent" || !t.Trace || a.account.Role != "admin") ||
 			in.Image != "" && in.Draft == nil {
@@ -86,13 +94,13 @@ func (s *Server) infer(w http.ResponseWriter, r *http.Request) {
 			}
 			j.layoutRevision = version
 		}
-		if in.Inventory || in.Memory {
+		if in.Inventory || in.moveInventory() || in.Memory {
 			value, err := a.dashboard()
 			if err != nil {
 				return nil, err
 			}
 			j.data = value.(agentDashboard)
-			if !in.Inventory {
+			if !in.Inventory && !in.moveInventory() {
 				j.data.Items = nil
 			}
 			if len(j.data.Items) > 100 {
