@@ -181,3 +181,58 @@ func TestDotRoutineHomecoming(t *testing.T) {
 		t.Fatalf("expected one command per step, got %d: %v %s", ok, err, a.call(t, "GET", "/api/agent", "", 200))
 	}
 }
+func TestDotSceneListForPublisherOnly(t *testing.T) {
+	a, b := agentSetup(t, "latest"), agentSetup(t, "latest")
+	second := a
+	second.user = uuid.New()
+	second.login(t, "admin")
+	member := a
+	member.user = uuid.New()
+	member.login(t, "member")
+	id := a.lamp(t)
+	a.call(t, "GET", schedules, "", 403)
+	for _, who := range []*agentClient{&a, &b, &second, &member} {
+		who.call(t, "PUT", "/api/agent/tools", dotRoutineGrant, 200)
+	}
+	preview, publish := routineBodies(id)
+	a.call(t, "POST", schedules, publish(dotToken(t, a.call(t, "POST", schedules, preview, 200))), 200)
+	for _, who := range []agentClient{b, second} {
+		if strings.Contains(who.call(t, "GET", "/api/agent/tick", "", 200), "scheduled") {
+			t.Fatal("a profile without tasks must keep the original tick contract")
+		}
+		if strings.Contains(who.call(t, "GET", schedules, "", 200), "回家") {
+			t.Fatal("cross-account routine")
+		}
+	}
+	member.call(t, "GET", schedules, "", 403)
+	if tick := a.call(t, "GET", "/api/agent/tick", "", 200); !strings.Contains(tick, `"scheduled":true`) || strings.Contains(tick, "回家") {
+		t.Fatal("tick should only expose the presence of tasks")
+	}
+	got := a.call(t, "GET", schedules, "", 200)
+	if !strings.Contains(got, "回家") || strings.Contains(got, `"memo"`) || strings.Contains(got, `"entries"`) || strings.Contains(got, `"tools"`) {
+		t.Fatal("unexpected scene response", got)
+	}
+	a.call(t, "PUT", "/api/agent/tools", `{"enabled":true}`, 200)
+	a.call(t, "GET", schedules, "", 403)
+}
+
+func TestDotScheduleRequiresReviewAfterReleasePause(t *testing.T) {
+	a := agentSetup(t, "latest")
+	id := a.lamp(t)
+	grant := `{"enabled":true,"dot":true,"inventory":true,"schedule":true}`
+	a.call(t, "PUT", "/api/agent/tools", grant, 200)
+	preview, publish := routineBodies(id)
+	a.call(t, "POST", schedules, publish(dotToken(t, a.call(t, "POST", schedules, preview, 200))), 200)
+	// Reproduce 0019's release fence without changing any other home's guard.
+	a.fixture(t, `UPDATE agent_profile SET revision=revision+1,tools=jsonb_set(tools,'{enabled}','false'),learn_from=NULL,pending_id=NULL,pending_until=NULL,pending_digest=NULL WHERE owner_id=$1`, a.user)
+	a.call(t, "GET", "/api/agent", "", 200)
+	a.call(t, "PUT", "/api/agent/tools", grant, 200)
+	routineDue(t, a)
+	if err := a.server.RunDotSchedules(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	status := a.call(t, "GET", schedules, "", 200)
+	if !strings.Contains(status, `"paused":true`) || strings.Contains(status, `"status":"ok"`) {
+		t.Fatal("重新开启工具时，旧任务未经确认就恢复了")
+	}
+}

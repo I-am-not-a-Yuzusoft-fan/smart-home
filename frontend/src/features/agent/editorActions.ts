@@ -3,9 +3,10 @@ import { capturePlanGuard } from '../../api/planSession.ts'
 import { randomId } from '../../lib/randomId.ts'
 import { useLiveStore } from '../../store/liveState.ts'
 import type { AssistantScope } from './AgentProvider.tsx'
-import { agentClient, type Draft, type RoomSpec } from './client.ts'
+import { agentClient, checkedReceipt, type Draft, type RoomSpec } from './client.ts'
 import { verifyModelMove } from './movement.ts'
 import { prepareFiles } from './prepareFiles.ts'
+import { correlateWalls, edges } from './vision.ts'
 import type { InferenceInput } from './inference.ts'
 
 export type CanvasEdit = {
@@ -24,6 +25,7 @@ export type CanvasEdit = {
     | 'selection'
     | 'renameRoom'
     | 'clearRoomName'
+    | 'deleteRoom'
     | 'control'
   item?: number
   wall?: number
@@ -59,7 +61,7 @@ export type CanvasEdit = {
   segments?: Draft['walls']
 }
 export type EditorReview = { kind: 'delete' | 'control'; details: string; apply: () => Promise<string> }
-export type Attachment = { files: File[] } | { vision: InferenceInput }
+export type Attachment = { files: File[] } | { vision: InferenceInput; original?: File }
 const at = <T>(values: T[], n?: number) => {
   const value = values[(n ?? 0) - 1]
   if (!value || !Number.isInteger(n)) throw Error('画布上没有对应的对象，未执行。')
@@ -114,12 +116,15 @@ function control(s: AssistantScope, e: CanvasEdit, check: () => void): EditorRev
       const live = useLiveStore.getState()
       if (!live.connected || live.states[key]?.ts !== before?.ts || live.states[key]?.value !== before?.value)
         throw Error('设备连接或状态已变化，请重新下达指令。')
-      await sendItemCommand(
+      if (before?.source === 'timeout') throw Error('设备读数已超时，请同步后重新核对。')
+      const requestId = randomId()
+      const result = await sendItemCommand(
         item.id,
-        { requestId: randomId(), capabilityKey: cap.key, value, expectedUpdatedAt: before?.ts },
+        { requestId, capabilityKey: cap.key, value, expectedUpdatedAt: before?.ts },
         true,
+        s.user,
       )
-      return '设备已执行 · ' + target
+      return '设备已执行 · ' + checkedReceipt(result, requestId, value) + ' · ' + target
     },
   }
 }
@@ -196,7 +201,22 @@ export function editorSession(s: AssistantScope, signal: AbortSignal, full: bool
       const result = await client.infer(revision, input.vision, signal)
       if (result.tool === 'reply') return result.text
       if (result.tool !== 'layout') throw Error('模型没有返回户型方案。')
-      return commitPlan(revision, result.draft)
+      const draft = result.draft
+      let notice = '模型估算，尺寸和门窗请在画布中核对。'
+      // The original File is used only by the local worker. Never replace
+      // an intentional redesign, a named room or an existing furnishing plan.
+      if (input.original && !draft.append && draft.walls.length && !draft.rooms?.length && !draft.items?.length) {
+        const { width } = edges(draft.walls)
+        const local = await prepareFiles([input.original], '总宽' + width + '厘米', s.version, signal).catch(() => undefined)
+        check()
+        const alignment = local?.visual && correlateWalls(draft.walls, local.visual)
+        if (alignment === 'correct' && local?.visual) {
+          const fixed = { ...draft, walls: local.visual.walls }
+          return '原图墙线已校正，沿用模型估算总宽 ' + width + ' 厘米。请核对门窗。' + (await commitPlan(revision, fixed))
+        }
+        notice = alignment === 'match' ? '原图墙线一致，实际尺寸请核对。' : '原图墙线未能充分核实，按模型估算绘制。请核对隔墙和门窗。'
+      }
+      return notice + (await commitPlan(revision, draft))
     }
     const task = await prepareFiles(input.files, prompt, s.version, signal)
     if (!full && task.draft.items?.length && !tools.import) throw Error('请在工具权限中启用导入房间与物品。')
@@ -360,6 +380,23 @@ export function editorSession(s: AssistantScope, signal: AbortSignal, full: bool
         return mutate('/api/rooms/' + encodeURIComponent(room().hash), 'PATCH', { name, kind }, '房间已命名为 ' + name)
       case 'clearRoomName':
         return review('房间名「' + room().name + '」', '/api/rooms/' + encodeURIComponent(room().hash))
+      case 'deleteRoom': {
+        const target = room()
+        const exclusive = new Set(target.removableWallIds)
+        if (!exclusive.size) throw Error('这个房间没有可单独拆除的墙。请指定要拆的墙，或只清除房间名称。')
+        const walls = plan.walls.flatMap((w, i) => (exclusive.has(w.id) ? [i + 1] : []))
+        if (walls.length !== exclusive.size) throw Error('房间边界已变化，请刷新户型。')
+        const label = target.name ? '「' + target.name + '」' : '第 ' + e.roomIndex + ' 个房间'
+        return review(
+          label +
+            '的 ' +
+            walls.length +
+            ' 面独立墙及房间设置。保留共用墙和独立家具。' +
+            walls.map(wallDescription).join('、'),
+          '/api/plan/selection',
+          { action: 'delete', version: s.version, itemIds: [], wallIds: [...exclusive] },
+        )
+      }
       case 'selection': {
         const selectedItems = (e.items ?? []).map((n) => item(n))
         const selectedWalls = (e.walls ?? []).map((n) => wall(n))

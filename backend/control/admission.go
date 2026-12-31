@@ -93,9 +93,9 @@ func (h *Handler) permit(ctx context.Context, tx pgx.Tx, c Command, d commandIte
 	if err != nil {
 		return err
 	}
-	if c.ExpectedUpdatedAt != nil {
+	if c.ExpectedUpdatedAt != nil || c.ExpectUnreported {
 		var current bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM capability_state WHERE item_id=$1 AND capability_key=$2 AND updated_at=$3)`, c.ItemID, c.CapabilityKey, *c.ExpectedUpdatedAt).Scan(&current); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT CASE WHEN $4 THEN NOT EXISTS(SELECT 1 FROM capability_state WHERE item_id=$1 AND capability_key=$2) ELSE EXISTS(SELECT 1 FROM capability_state WHERE item_id=$1 AND capability_key=$2 AND updated_at=$3) END`, c.ItemID, c.CapabilityKey, c.ExpectedUpdatedAt, c.ExpectUnreported).Scan(&current); err != nil {
 			return err
 		}
 		if !current {

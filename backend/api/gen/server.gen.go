@@ -997,6 +997,9 @@ type ButlerModelStatus struct {
 	Provider   string               `json:"provider"`
 	Providers  *[]ButlerModelStatus `json:"providers,omitempty"`
 	Vision     bool                 `json:"vision"`
+
+	// VisionModels 当前供应商允许单次识图外发的模型版本。切换模型后按所选版本重新判断。
+	VisionModels *[]string `json:"visionModels,omitempty"`
 }
 
 // Capability 能力项是类型级定义，不是实例值。值域校验读这里，不写数据库 CHECK。
@@ -1087,6 +1090,9 @@ type CommandResult struct {
 	RequestId openapi_types.UUID  `json:"requestId"`
 	Status    CommandResultStatus `json:"status"`
 	Value     interface{}         `json:"value"`
+
+	// Verified 助手核对提交回执和当前状态后的来源，simulator 表示仿真，device 表示驱动回读，demo 表示演示。
+	Verified *string `json:"verified,omitempty"`
 }
 
 // CommandResultStatus defines model for CommandResult.Status.
@@ -1521,6 +1527,9 @@ type Room struct {
 
 	// Name 用户起的名字；还没起名时为空
 	Name *string `json:"name,omitempty"`
+
+	// RemovableWallIds 只围合本房间的墙体，排除与相邻房间共用的墙体
+	RemovableWallIds *[]openapi_types.UUID `json:"removableWallIds,omitempty"`
 
 	// Ring 闭合多边形的顶点，首尾不重复
 	Ring []PlanPoint `json:"ring"`

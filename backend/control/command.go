@@ -24,17 +24,18 @@ var (
 )
 
 type Command struct {
-	RequestID         uuid.UUID
-	ItemID            uuid.UUID
-	CapabilityKey     string
-	Value             any
-	Source            string // 默认 "manual"；策略/场景自动下发传 "automation"
+	RequestID     uuid.UUID
+	ItemID        uuid.UUID
+	CapabilityKey string
+	Value         any
+	Source        string // 默认 "manual"；策略/场景自动下发传 "automation"
 	// UserConfirmedAI 仅由服务端可信的 AI 预览确认执行流程设置（禁止客户端声明）。
 	// 保留 Source="automation" 与 CreatedBy 审计记录，仅允许覆盖同一用户本人的普通手动接管窗口，
 	// 仍严格遵守其他家庭成员接管、显式占用保护、设备安全限流、静音时段与高危校验。
 	UserConfirmedAI   bool `json:"-"`
 	CreatedBy         uuid.UUID
 	ExpectedUpdatedAt *time.Time
+	ExpectUnreported  bool      `json:"-"` // A confirmed initial write must still be the first reading.
 	DepartureRoom     string    `json:"-"` // room shown while reviewing an optional departure action
 	SimulatorOnly     bool      // internal only. Never infer this from the HTTP request.
 	RunID             uuid.UUID // internally generated, never bound directly from an HTTP request
@@ -233,7 +234,10 @@ type Authorizer func(ctx context.Context, actorID, itemID uuid.UUID, capability 
 
 func (h *Handler) SetAuthorizer(auth Authorizer) { h.authorize = auth }
 
-type capabilitySpec struct {
+// CapabilitySpec is the writable device schema used for preview and dispatch.
+type CapabilitySpec struct {
+	Name    string   `json:"name,omitempty"`
+	Unit    string   `json:"unit,omitempty"`
 	Key     string   `json:"key"`
 	Type    string   `json:"type"`
 	Min     *float64 `json:"min"`
@@ -241,8 +245,14 @@ type capabilitySpec struct {
 	Step    *float64 `json:"step"`
 	Options []struct {
 		Value string `json:"value"`
+		Label string `json:"label,omitempty"`
 	} `json:"options"`
 	Writable bool `json:"writable"`
+}
+
+func (c *CapabilitySpec) Accepts(value any) bool {
+	_, _, ok := validateValue(value, c)
+	return c.Writable && ok
 }
 
 type commandItem struct {
@@ -251,7 +261,7 @@ type commandItem struct {
 	roomHash        pgtype.Text
 	attrs           json.RawMessage
 	updatedAt       time.Time
-	capability      capabilitySpec
+	capability      CapabilitySpec
 }
 
 // The household comes from the server session. Never trust a householdId in
@@ -278,7 +288,7 @@ func (h *Handler) lookupDevice(ctx context.Context, actor, item uuid.UUID, key s
 	if kind != "device" {
 		return d, &CommandError{"VALIDATION_FAILED", "家具没有设备能力"}
 	}
-	var specs []capabilitySpec
+	var specs []CapabilitySpec
 	if err = json.Unmarshal(raw, &specs); err != nil {
 		return d, err
 	}
@@ -424,7 +434,7 @@ func pgTextPtr(v *string) pgtype.Text {
 func pgTime(v time.Time) pgtype.Timestamptz { return pgtype.Timestamptz{Time: v, Valid: true} }
 func pgInt32(v int32) pgtype.Int4           { return pgtype.Int4{Int32: v, Valid: true} }
 
-func validateValue(value any, capability *capabilitySpec) (string, string, bool) {
+func validateValue(value any, capability *CapabilitySpec) (string, string, bool) {
 	switch capability.Type {
 	case "bool":
 		_, ok := value.(bool)

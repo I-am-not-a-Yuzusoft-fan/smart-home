@@ -86,26 +86,64 @@ export function recognize(raster: Raster, widthCm: number) {
   }
   const best = proposals.sort((a, b) => b.score - a.score)[0]
   if (!best) throw Error('未识别到可靠闭环。请检查总宽、裁剪干扰，或用聊天中的「精细描图」手动校准。')
-  return best
+  const support = proposals.filter(p => compareGeometry(p.walls, best.walls) && sameOpenings(p.walls, best.walls)).length
+  return { ...best, support }
 }
 
 // Compare both directions to detect a missing partition as well as a wrong aspect ratio.
 export function compareGeometry(a: DraftWall[], b: DraftWall[]) {
-  const matches = (left: DraftWall[], right: DraftWall[]) => {
-    const box = edges(left),
-      other = edges(right)
-    return left.every((w) =>
-      [0, 0.25, 0.5, 0.75, 1].every((f) => {
-        const x = w.ax + (w.bx - w.ax) * f - box.left + other.left
-        const y = w.ay + (w.by - w.ay) * f - box.top + other.top
-        return right.some(
-          (o) =>
-            (o.ax === o.bx) === (w.ax === w.bx) && o.ax - 8 <= x && x <= o.bx + 8 && o.ay - 8 <= y && y <= o.by + 8,
-        )
-      }),
-    )
+  return coverage(a, b) === 1 && coverage(b, a) === 1
+}
+
+// Weight by wall length, not segment count. Splitting a wall at a T junction
+// must not give a longer run any extra influence over the result.
+function coverage(left: DraftWall[], right: DraftWall[]) {
+  const box = edges(left), other = edges(right)
+  let total = 0, matched = 0
+  for (const w of left) {
+    const length = w.bx - w.ax + w.by - w.ay
+    for (const f of [0, 0.25, 0.5, 0.75, 1]) {
+      const x = w.ax + (w.bx - w.ax) * f - box.left + other.left
+      const y = w.ay + (w.by - w.ay) * f - box.top + other.top
+      total += length
+      if (right.some(o => (o.ax === o.bx) === (w.ax === w.bx) &&
+        o.ax - 8 <= x && x <= o.bx + 8 && o.ay - 8 <= y && y <= o.by + 8)) matched += length
+    }
   }
-  return matches(a, b) && matches(b, a)
+  return total ? matched / total : 0
+}
+
+// Compare the two absolute jamb positions, not a literal wall signature.
+// Different thresholds can shift endpoints or split the same wall. Each
+// opening must have one distinct counterpart of the same type and orientation.
+function sameOpenings(a: DraftWall[], b: DraftWall[]) {
+  const openings = (walls: DraftWall[]) => walls.flatMap(w => w.openings.map(o => {
+    const horizontal = w.ay === w.by
+    const start = (horizontal ? w.ax : w.ay) + o.offset
+    return { kind: o.kind, horizontal, line: horizontal ? w.ay : w.ax, start, end: start + o.width }
+  }))
+  const remaining = openings(a)
+  for (const o of openings(b)) {
+    const matches = remaining.filter(p => p.kind === o.kind && p.horizontal === o.horizontal &&
+      Math.abs(p.line - o.line) <= 3 && Math.abs(p.start - o.start) <= 3 && Math.abs(p.end - o.end) <= 3)
+    if (matches.length !== 1) return false
+    remaining.splice(remaining.indexOf(matches[0]), 1)
+  }
+  return !remaining.length
+}
+
+// Only for a faithful redraw, with no items or room identifiers to reassign.
+// A model and a pixel trace are both fallible. Require cross-threshold
+// agreement, a matching envelope, and most of the same walls in BOTH plans.
+export function correlateWalls(model: DraftWall[], pixels: Pick<Visual, 'walls' | 'support' | 'repairs' | 'hints'>) {
+  const local = pixels.walls
+  if (pixels.support < 2 || pixels.repairs > 2 || pixels.hints > 2 || checkDraft(local)) return 'unclear'
+  const a = edges(model), b = edges(local)
+  if (Math.abs(a.width - b.width) > 6 || Math.abs(a.height - b.height) > Math.max(6, a.height * 0.03)) return 'unclear'
+  if (coverage(model, local) < 0.75 || coverage(local, model) < 0.75) return 'unclear'
+  const count = (walls: DraftWall[], kind: string) => walls.flatMap(w => w.openings).filter(o => o.kind === kind).length
+  if (['door', 'window'].some(kind => count(local, kind) !== count(model, kind))) return 'unclear'
+  return compareGeometry(model, local) && sameOpenings(model, local) ? 'match' : 'correct'
 }
 
 // Image-only scales are estimates. Work in the worker, never send the source

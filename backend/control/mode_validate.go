@@ -153,12 +153,12 @@ func ValidateModeDefinition(ctx context.Context, pool *pgxpool.Pool, raw json.Ra
 
 	type target struct {
 		kind string
-		caps map[string]capabilitySpec
+		caps map[string]CapabilitySpec
 	}
 	checked := make(map[uuid.UUID]target)
 	refCount := 0
-	getTarget := func(id uuid.UUID, key, label string, comfort bool) (target, capabilitySpec, error) {
-		var empty capabilitySpec
+	getTarget := func(id uuid.UUID, key, label string, comfort bool) (target, CapabilitySpec, error) {
+		var empty CapabilitySpec
 		refCount++
 		if refCount > 256 {
 			return target{}, empty, fmt.Errorf("%w: 场景设备引用总数超过 256 条", ErrModeValidation)
@@ -168,7 +168,7 @@ func ValidateModeDefinition(ctx context.Context, pool *pgxpool.Pool, raw json.Ra
 		}
 		t, ok := checked[id]
 		if !ok {
-			var specs []capabilitySpec
+			var specs []CapabilitySpec
 			err := pool.QueryRow(ctx, `SELECT i.type_key,t.capabilities FROM item i JOIN item_type t ON i.type_key=t.key
      WHERE i.id=$1 AND i.household_id=$2 AND t.kind='device'`, id, store.HouseholdFrom(ctx)).Scan(&t.kind, &specs)
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -177,7 +177,7 @@ func ValidateModeDefinition(ctx context.Context, pool *pgxpool.Pool, raw json.Ra
 			if err != nil {
 				return target{}, empty, err
 			}
-			t.caps = make(map[string]capabilitySpec, len(specs))
+			t.caps = make(map[string]CapabilitySpec, len(specs))
 			for _, sp := range specs {
 				t.caps[sp.Key] = sp
 			}

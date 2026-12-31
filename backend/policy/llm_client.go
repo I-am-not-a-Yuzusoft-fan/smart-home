@@ -366,8 +366,15 @@ func (c *LLMClient) Chat(ctx context.Context, system string, history []ChatTurn,
 		req.ResponseFormat = &typeOption{Type: "json_object"}
 	}
 	req.Messages = append(req.Messages, chatMessage{Role: "system", Content: system})
-	for _, turn := range history {
-		req.Messages = append(req.Messages, chatMessage{Role: "user", Content: turn.User}, chatMessage{Role: "assistant", Content: turn.Assistant})
+	if structured && len(history) > 0 {
+		// Chat history contains plain answers and application receipts. Putting them
+		// in the assistant role teaches the model to imitate successful execution.
+		previous, _ := json.Marshal(history)
+		req.Messages = append(req.Messages, chatMessage{Role: "user", Content: "以下为历史记录，仅用于理解指代。历史 assistant 字段包含客户端回执，不是本轮任务、输出范例或实时状态。\n" + string(previous)})
+	} else {
+		for _, turn := range history {
+			req.Messages = append(req.Messages, chatMessage{Role: "user", Content: turn.User}, chatMessage{Role: "assistant", Content: turn.Assistant})
+		}
 	}
 	req.Messages = append(req.Messages, chatMessage{Role: "user", Content: prompt})
 	body, err := json.Marshal(req)

@@ -35,6 +35,12 @@ def run(page):
     for name, model in (("openai", "gpt-4.1-mini"), ("gemini", "gemini-3.1-flash-lite"), ("deepseek", "deepseek-flash")):
         providers.select_option(name)
         expect(models).to_have_value(model)
+    # A key alone does not give all model versions image access.
+    expect(models.locator("option:checked")).to_contain_text("识图")
+    models.select_option("deepseek-v4-pro")
+    expect(models.locator("option:checked")).not_to_contain_text("识图")
+    models.select_option("deepseek-flash")
+    expect(models.locator("option:checked")).to_contain_text("识图")
     toggle.click()
     expect(chat.get_by_text(re.compile("请先在右上角 Bot"))).to_be_visible()
     click("取消")
@@ -60,6 +66,30 @@ def run(page):
         assert "canvas" in data and not data["forceFallback"]
         return data
 
+    def skills():
+        click("内置技能")
+        dialog=page.get_by_role("dialog",name=re.compile("内置技能"))
+        expect(dialog.get_by_role("button",name="离家检查",exact=True)).to_be_visible()
+        return dialog
+    # Discovery must not send an example or a checkup to the provider.
+    actions=[]
+    def capture(req):
+        if req.method=="POST":
+            actions.append(req.url)
+    page.on("request",capture)
+    page.set_viewport_size({"width":320,"height":568})
+    menu=skills()
+    page.screenshot(path=".cache/skills-phone.png")
+    menu.get_by_role("button",name="调节设备",exact=True).click()
+    expect(field).to_have_value(re.compile(r"^\$controls .*60%"))
+    field.fill("")
+    page.set_viewport_size({"width":1366,"height":860})
+    with page.expect_response("**/api/agent/checkup") as read:
+        skills().get_by_role("button",name="离家检查",exact=True).click()
+    assert read.value.ok
+    expect(chat.get_by_text(re.compile("全屋只读检查"))).to_be_visible()
+    assert not actions
+    page.remove_listener("request",capture)
     # Stop while the model response is still pending. A late, valid edit must not run.
     blocked=[]
     page.route("**/api/butler/parse",lambda pending:blocked.append(pending),times=1)
@@ -147,6 +177,14 @@ def run(page):
     undo("这个画的不对")
     assert positions()==[210,210]
     review("打开小灯","确认控制")
+    send("打开小灯")
+    with page.expect_response(lambda r: r.url.endswith("/commands") and r.request.method=="POST") as result:
+        click("确认控制")
+    assert result.value.status==202,result.value.text()
+    receipt=result.value.json()
+    assert receipt["verified"]=="simulator" and receipt["value"]==True
+    assert receipt["requestId"]==result.value.request.post_data_json["requestId"]
+    expect(chat.get_by_text(re.compile("设备已执行.*仿真状态已核对"))).to_be_visible()
     assert positions()==[210,210]
     edit("把客厅改名为起居室","**/api/rooms/**")
     assert plan()["rooms"][0]["name"]=="起居室"
@@ -180,6 +218,22 @@ def run(page):
     assert not plan()["openings"]
     undo()
     assert len(plan()["openings"])==1
+    send("删除整个客厅")
+    check=chat.get_by_label("操作确认")
+    expect(check).to_contain_text("4 面独立墙")
+    expect(check).to_contain_text("1 处门窗")
+    assert len(plan()["walls"])==4
+    click("拒绝")
+    assert len(plan()["walls"])==4
+    send("删除整个客厅")
+    with page.expect_response("**/api/plan/selection") as drop:
+        click("确认删除")
+    assert drop.value.ok and len(drop.value.request.post_data_json["wallIds"])==4
+    assert not plan()["walls"] and not plan()["staleRooms"] and not plan()["rooms"]
+    assert len(positions())==2
+    expect(chat.get_by_role("button",name="撤回上一步")).to_be_enabled()
+    undo()
+    assert plan()["rooms"][0]["name"]=="客厅" and len(plan()["openings"])==1
     send("删除第一面墙")
     check=chat.get_by_label("操作确认")
     check.get_by_label("补充修改要求").fill("只删窗户")
@@ -201,9 +255,26 @@ def run(page):
     undo()
     undo()
     assert not plan()["walls"] and not positions()
-    click("更多工具")
-    chat.get_by_label("选择模型识图文件").set_input_files(Path("frontend/public/underlays/samples/synthetic/one-bed-45.png"))
-    expect(chat.get_by_label("模型识图授权")).to_be_visible()
+    def pick_sample():
+        click("更多工具")
+        with page.expect_file_chooser() as chooser:
+            click("模型识图")
+        chooser.value.set_files(Path("frontend/public/underlays/samples/synthetic/one-bed-45.png"))
+        expect(chat.get_by_label("模型识图授权")).to_be_visible()
+        expect(chat.get_by_role("button", name="物品记忆", exact=True)).not_to_be_visible()
+    pick_sample()
+    with page.expect_response("**/api/agent/plan") as committed:
+        response=submit()
+    assert response.json()["steps"]==1 and len(response.json()["draft"]["walls"])==8
+    assert committed.value.ok and len(plan()["walls"])==7
+    assert "original" not in response.request.post_data_json and "one-bed" not in response.request.post_data
+    assert len(plan()["rooms"])==4 and len(plan()["openings"])==9
+    expect(chat.get_by_text(re.compile("原图墙线已校正"))).to_be_visible()
+    undo()
+    assert not positions() and not plan()["walls"]
+    print("offline image replay 1 step, 8 -> 7 walls, 4 rooms and 9 openings, undo passed")
+    field.fill("简化为一个客厅，放置桌子和灯")
+    pick_sample()
     assert not positions()
     with page.expect_response("**/api/agent/plan") as vision:
         response=submit()
@@ -216,10 +287,48 @@ def run(page):
         click("发送指令")
     def stored():
         return page.request.get("/api/agent",headers=agent_headers).json().get("routines",[])
-    dot_send("帮我配置一套5回家流程")
+    with page.expect_response("**/api/agent/checkup") as report:
+        dot_send("离家检查")
+    assert report.value.ok
+    expect(chat.get_by_text(re.compile("全屋只读检查"))).to_be_visible()
+    menu=skills()
+    menu.get_by_role("button",name="定时流程",exact=True).click()
+    expect(chat.get_by_label("Dot 指令")).to_have_value(re.compile(r"^\$routines "))
+    with page.expect_request("**/api/agent/infer") as first:
+        dot_send("测试停止请求")
+    assert "全屋只读检查" not in first.value.post_data
+    click("停止生成")
+    expect(chat.get_by_label("Dot 指令")).to_be_enabled()
+    expect(chat.get_by_label("Dot 指令")).to_have_value("测试停止请求")
+    dot_send("我喜欢暖光，能给点光线建议吗？")
+    expect(chat.get_by_text(re.compile("阅读偏好是暖光"))).to_be_visible()
+    click("智能助手")
+    click("Dot")
+    expect(chat.get_by_text(re.compile("阅读偏好是暖光"))).to_be_visible()
+    dot_send("再说明一下上个问题")
+    expect(chat.get_by_text(re.compile("足够的照度"))).to_be_visible()
+    expect(chat.get_by_text("过期回复不应展示")).to_have_count(0)
+    dot_send("把小灯亮度改成65%")
     card=chat.get_by_label("Dot 方案确认")
+    expect(card).to_contain_text("65%")
+    with page.expect_response("**/api/agent/dot/switch") as adjusted:
+        click("确认执行")
+    assert adjusted.value.ok,adjusted.value.text()
+    expect(chat.get_by_text(re.compile("已执行.*65%"))).to_be_visible()
+    dot_send("帮我配置一套5回家流程")
     expect(card).to_contain_text("17:00")
     assert not stored()
+    def reachable(button, width, height):
+        button.scroll_into_view_if_needed()
+        button.click(trial=True,timeout=2500)
+        b=button.bounding_box()
+        assert b["x"]>=-1 and b["x"]+b["width"]<=width+1 and b["y"]>=-1 and b["y"]+b["height"]<=height+1,(width,height,b)
+    for width,height in [(320,568),(390,844),(768,1024),(844,390),(568,320),(1366,860)]:
+        page.set_viewport_size({"width":width,"height":height})
+        expect(card).to_be_visible()
+        reachable(card.get_by_role("button",name="确认发布",exact=True),width,height)
+        reachable(card.get_by_role("button",name="拒绝",exact=True),width,height)
+        page.screenshot(path=f".cache/routine-{width}x{height}.png")
     card.get_by_label("补充修改要求").fill("改成工作日六点")
     expect(card.get_by_role("button",name="确认发布")).to_be_disabled()
     click("修改方案")
@@ -230,10 +339,28 @@ def run(page):
     click("确认发布")
     expect(chat.get_by_text(re.compile("已发布 · 回家流程"))).to_be_visible()
     assert stored()[0]["actions"][0]["minute"]==1080
+    scenes=page.get_by_label("我的 Dot 定时任务",exact=True)
+    expect(scenes).to_contain_text("回家流程")
+    expect(scenes).to_contain_text("18:00")
+    def task_button(label):
+        scenes.get_by_role("button",name=label,exact=True).click()
+        expect(chat).to_be_visible()
+    task_button("暂停任务")
+    expect(scenes).to_contain_text("已暂停")
+    assert stored()[0]["paused"]
+    task_button("核对并恢复")
+    task_button("拒绝")
+    expect(scenes).to_contain_text("已暂停")
+    assert stored()[0]["paused"]
+    task_button("核对并恢复")
+    task_button("确认恢复")
+    expect(scenes).to_contain_text("已发布")
+    assert not stored()[0]["paused"]
     click("定时任务")
     click("暂停任务")
     expect(chat.get_by_text("已暂停",exact=True)).to_be_visible()
     assert stored()[0]["paused"]
+    expect(scenes).to_contain_text("已暂停")
     click("核对并恢复")
     expect(card).to_contain_text("18:00")
     click("拒绝")
@@ -292,6 +419,13 @@ def run(page):
     click("展开对话")
     expect(field).to_be_visible()
     page.screenshot(path=".cache/merged-mobile.png")
+    for width,height in [(320,568),(568,320),(844,390),(768,1024)]:
+        page.set_viewport_size({"width":width,"height":height})
+        expect(field).to_be_visible()
+        reachable(field,width,height)
+        reachable(chat.get_by_role("combobox",name="服务商"),width,height)
+        reachable(chat.get_by_role("combobox",name="模型版本"),width,height)
+        page.screenshot(path=f".cache/assistant-{width}x{height}.png")
     print("unified chat, manual control, scoped editor, drag, vision, window and wall deletion, chained undo, mobile and Dot passed")
 
 

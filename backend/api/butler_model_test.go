@@ -30,7 +30,29 @@ func TestPersonalButlerModel(t *testing.T) {
 	}
 	request("PUT", `{"model":"deepseek-flash"}`, 400)
 	request("PUT", `{"model":"bad","apiKey":"test-secret-key"}`, 400)
+	checkVision := func(want bool) {
+		t.Helper()
+		var got struct {
+			Model     string
+			Vision    bool
+			Providers []struct {
+				Provider     string
+				Vision       bool
+				VisionModels []string
+			}
+		}
+		if json.Unmarshal([]byte(request("GET", "", 200)), &got) != nil || got.Vision != want {
+			t.Fatal("wrong active model vision capability")
+		}
+		for _, p := range got.Providers {
+			if p.Provider == "deepseek" && p.Vision == want && strings.Join(p.VisionModels, ",") == "deepseek-flash" {
+				return
+			}
+		}
+		t.Fatal("missing per-version vision metadata")
+	}
 	request("PUT", `{"model":"deepseek-flash","apiKey":"test-secret-key"}`, 200)
+	checkVision(true)
 	files, _ := os.ReadDir(dir)
 	if len(files) != 1 {
 		t.Fatal("expected one personal file")
@@ -59,6 +81,7 @@ func TestPersonalButlerModel(t *testing.T) {
 		t.Fatal("missing model")
 	}
 	request("PUT", `{"model":"deepseek-v4-pro"}`, 200)
+	checkVision(false)
 	cfg, err = reopened.read(path)
 	if err != nil || cfg.APIKey != "test-secret-key" || cfg.Model != "deepseek-v4-pro" {
 		t.Fatal("update failed")

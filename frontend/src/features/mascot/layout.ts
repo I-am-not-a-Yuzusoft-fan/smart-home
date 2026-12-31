@@ -27,11 +27,18 @@ export function mascotLayout(viewport: Size, live2d: boolean, position: Point | 
   // 小窗口放不下时允许弹窗与角色部分重叠，保证关闭按钮和输入框在屏内。
   const sideOffset = Math.min(gap, beside ? horizontal - panelWidth : vertical - panelHeight)
 
+  // On short screens let the editor chat overlap the avatar. Reserving its
+  // full height would leave only the confirmation buttons above the fold.
+  const landscape = viewport.width >= 510 && viewport.height <= 465
+  const chatWidth = Math.min(landscape ? 680 : 400, viewport.width - edge * 2)
+  const chatHeight = Math.min(520, viewport.height - edge * 2)
+  const chatOffset = Math.min(gap, beside ? horizontal - chatWidth : vertical - edge - chatHeight)
+
   const bubbleWidth = Math.min(220, viewport.width - edge * 2)
   const bubbleLeft = Math.max(edge, Math.min(x + width - bubbleWidth, viewport.width - bubbleWidth - edge))
   return {
     avatar: { left: x, top: y, width, height },
-    panel: { side, sideOffset, collisionPadding: edge, width: panelWidth, height: panelHeight },
+    panel: { side, sideOffset, chatOffset, chatWidth, collisionPadding: edge, width: panelWidth, height: panelHeight },
     bubble: {
       left: bubbleLeft - x,
       width: bubbleWidth,

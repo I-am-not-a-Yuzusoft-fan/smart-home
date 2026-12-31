@@ -4,27 +4,32 @@ import { Button } from '../../components/ui/button.tsx'
 import type { Actions } from './AgentPanel.tsx'
 import type { Workspace } from './AgentProvider.tsx'
 import {
+  isHomeCheck,
   dueCount,
   errorText,
   field,
   itemName,
   minuteText,
   onText,
+  settingFields,
+  describeSetting,
+  checkedReceipt,
   type SwitchPreview,
   type JournalChange,
   type AgentItem,
   type Dashboard,
 } from './client.ts'
-import type { ChatRoute } from '../mascot/ChatModels.tsx'
+import type { ChatRoute, DotLine } from '../mascot/ChatModels.tsx'
 import { editorContext } from './editorContext.ts'
 import InferenceReview from './InferenceReview.tsx'
 import { inferInput, type Inquiry, type InferenceInput } from './inference.ts'
 import { interpret, type ToolIntent } from './intent.ts'
+import SkillPicker from './SkillPicker'
 import DecisionActions from './DecisionActions'
 import { RoutineList, RoutineSummary } from './RoutinePanel'
 import type { RoutineDraft, RoutinePreview } from './client'
 import { localRoutine, refineRoutine, describeRoutine, draftOf, reminderOnly, wantsRoutine } from './routines'
-import AgentMemory from './AgentMemory.tsx'
+import AgentMemory, { readText } from './AgentMemory.tsx'
 import AgentReminders from './AgentReminders.tsx'
 
 type Card =
@@ -34,23 +39,24 @@ type Card =
   | { kind: 'note'; item: AgentItem; note: string }
 
 type View = 'routines' | 'chat' | 'trace' | 'memory' | 'reminders' | 'entries'
-type Line = { user?: boolean; text: string }
-type Props = { route?: ChatRoute; actions: Actions; workspace: Workspace }
+type Props = { route?: ChatRoute; actions: Actions; workspace: Workspace; onClose: () => void }
 
-export default function ToolChat({ actions, workspace, route }: Props) {
+export default function ToolChat({ actions, workspace, route, onClose }: Props) {
   const mode = 'dot'
   const { client, data, busy, run, accept } = actions
   const { tools, revision: rev } = data
 
-  const context = useRef<{ session: number; lines: string[] }>({ session: 0, lines: [] })
   const [question, setQuestion] = useState<Inquiry>()
   const [view, setView] = useState<View>('chat')
   const [text, setText] = useState('')
-  const [messages, setMessages] = useState<Line[]>([])
+  const [localMessages, setMessages] = useState<DotLine[]>([])
+  const messages = route?.dot?.messages ?? localMessages
   const [pending, setPending] = useState<{ rev: number; card: Card }>()
   const [expired, setExpired] = useState(false)
   const scroll = useRef<HTMLDivElement>(null)
+  const decision = useRef<HTMLDivElement>(null)
   const request = useRef<AbortController | null>(null)
+  const [planning, setPlanning] = useState<AbortController>()
   const submitted = useRef<string | undefined>(undefined)
   const enabled = tools.enabled && tools.dot
   const due = dueCount(data) - (data.notices?.length ?? 0)
@@ -70,7 +76,11 @@ export default function ToolChat({ actions, workspace, route }: Props) {
   )
   useEffect(() => {
     const el = scroll.current
-    if (el) el.scrollTop = el.scrollHeight
+    if (!el) return
+    if (decision.current) {
+      const top = decision.current.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop
+      el.scrollTop = Math.max(0, top - 8)
+    } else el.scrollTop = el.scrollHeight
   }, [messages, pending, view])
   useEffect(() => {
     setExpired(false)
@@ -85,7 +95,27 @@ export default function ToolChat({ actions, workspace, route }: Props) {
       if (submitted.current !== ticket.token) void client.cancel(rev, ticket.token).catch(() => {})
     }
   }, [ticket, client, rev])
-  const line = (s: string, user = false) => setMessages((old) => [...old.slice(-29), { user, text: s }])
+  const line = (s: string, user = false) => {
+    if (route?.dot) route.dot.append({ text: s, user })
+    else setMessages((old) => [...old.slice(-29), { user, text: s }])
+  }
+  async function checkHome(signal: AbortSignal) {
+    const report = await client.checkup(signal)
+    if (signal.aborted) return
+    if (report.revision !== rev) return line('授权已更新，请重新核对后再检查。')
+    const entry: DotLine = {text: report.text, privateRevision: rev}
+    if (route?.dot) route.dot.append(entry)
+    else setMessages((old) => [...old.slice(-29), entry])
+  }
+  function localCheck(prompt: string) {
+    if (busy || card) return
+    const controller = new AbortController()
+    request.current?.abort()
+    request.current = controller
+    setText('')
+    line(prompt, true)
+    void run(() => checkHome(controller.signal))
+  }
   function review(next: Card) {
     setView('chat')
 
@@ -117,7 +147,7 @@ export default function ToolChat({ actions, workspace, route }: Props) {
       card.kind === 'routine'
         ? describeRoutine(card.result.routine)
         : card.kind === 'switch'
-          ? itemName(card.result.item) + onText(card.result.on)
+          ? itemName(card.result.item) + ' ' + describeSetting(card.result)
           : card.kind === 'note'
             ? card.note
             : card.summary
@@ -147,11 +177,18 @@ export default function ToolChat({ actions, workspace, route }: Props) {
           card.result.routine.physical === true,
         )
         setPending(undefined)
-        sync(next, '已发布 · ' + describeRoutine(card.result.routine) + '。可在「定时任务」暂停或修改。')
+        sync(
+          next,
+          '已发布 · ' + describeRoutine(card.result.routine) + '。可在「场景模式」查看和暂停，在 Dot「定时任务」修改。',
+        )
+        if (window.innerWidth >= 1280) workspace.openSchedules?.()
       } else if (card.kind === 'switch') {
-        await client.switch(rev, card.result)
+        const response = await client.switch(rev, card.result)
         setPending(undefined)
-        line(itemName(card.result.item) + ' · 已' + onText(card.result.on))
+        const proof = checkedReceipt(response, card.result.token, card.result.on ?? card.result.value)
+        const receipt = [itemName(card.result.item), '已执行', proof, describeSetting(card.result)].join(' · ')
+        line(receipt)
+        route?.dot?.remember('确认结果 ' + receipt)
         accept(await client.dashboard())
       } else if (card.kind === 'note') {
         const next = await client.save(rev, card.item.id, { ...card.item.memo, note: card.note })
@@ -187,7 +224,7 @@ export default function ToolChat({ actions, workspace, route }: Props) {
       case 'note':
         return review(action)
       case 'switch': {
-        const result = await client.propose(rev, action.item.id, action.on)
+        const result = await client.propose(rev, action.item.id, action)
         if (controller.signal.aborted) {
           await client.cancel(rev, result.token)
           return
@@ -196,7 +233,7 @@ export default function ToolChat({ actions, workspace, route }: Props) {
       }
       case 'inspect': {
         const info = await client.insights(action.item.id)
-        const readings = info.readings.map((r) => r.key + ' ' + String(r.value)).join('，')
+        const readings = info.readings.map((r) => readText(r, data.zone)).join('\n')
         return line(
           [
             itemName(action.item),
@@ -212,6 +249,10 @@ export default function ToolChat({ actions, workspace, route }: Props) {
     }
   }
 
+  const openScene = () => {
+    workspace.openSchedules?.()
+    if (window.innerWidth < 1280) onClose()
+  }
   const currentCanvas = () =>
     workspace.user.role === 'admin' && tools.trace && workspace.canEdit
       ? editorContext(workspace, tools.inventory)
@@ -230,7 +271,7 @@ export default function ToolChat({ actions, workspace, route }: Props) {
   }
   function directMessage(prompt: string, revising?: string, editingId?: string) {
     if (!enabled || busy || (card && !revising) || !prompt || !route?.direct || !route.target?.configured) return
-    const history = context.current.session === route.session ? context.current.lines : []
+    const history = route.dot?.history ?? []
     submitTask(
       inferInput(
         { mode, prompt, history, target: route.target, canvas: route.canvas ? currentCanvas() : undefined },
@@ -248,17 +289,33 @@ export default function ToolChat({ actions, workspace, route }: Props) {
     request.current = controller
     run(async () => {
       try {
-        const proposal = await client.infer(rev, input, controller.signal)
+        setPlanning(controller)
+        const proposal = await client.infer(rev, input, controller.signal).finally(() => setPlanning(undefined))
         if (controller.signal.aborted) return
         setQuestion(undefined)
         setText('')
         line(display ?? input.prompt, true)
+        if (proposal.evidence) {
+          const { room, name, readings } = proposal.evidence
+          const title = ['已查询', room, name].filter(Boolean).join(' · ')
+          const record = readings.map((r) => readText(r, data.zone)).join('\n')
+          const entry: DotLine = { text: title + '\n' + (record || '暂无可核实的读数。'), privateRevision: rev }
+          if (route?.dot) route.dot.append(entry)
+          else setMessages((old) => [...old.slice(-29), entry])
+        }
+        if (proposal.tool === 'check_home') return await checkHome(controller.signal)
+        if (proposal.tool === 'list_routines') {
+          const latest = await client.dashboard()
+          if (!controller.signal.aborted) {
+            accept(latest)
+            setView('routines')
+          }
+          return
+        }
         const source = input.model + ' · ' + proposal.steps + ' 轮'
         if (session) {
-          const prior = context.current.session === session ? context.current.lines : []
-          const pair = ['用户 ' + input.prompt.slice(0, 495)]
-          if (proposal.tool === 'reply') pair.push('助手 ' + proposal.text.slice(0, 495))
-          context.current = { session, lines: [...prior, ...pair].slice(-4) }
+          const summary = proposal.tool === 'reply' ? proposal.text : '已提出方案，是否执行以确认结果为准'
+          route?.dot?.remember('用户 ' + input.prompt.slice(0, 220) + '\n助手 ' + summary.slice(0, 265))
         }
         if (proposal.tool === 'reply') {
           line(source + '\n' + proposal.text)
@@ -287,7 +344,7 @@ export default function ToolChat({ actions, workspace, route }: Props) {
           proposal.tool === 'note'
             ? { kind: 'note', item, note: proposal.text }
             : proposal.tool === 'switch'
-              ? { kind: 'switch', item, on: proposal.on }
+              ? { kind: 'switch', item, ...settingFields(proposal) }
               : { kind: 'inspect', item }
         await propose(action, input.prompt, controller)
       } catch (e) {
@@ -342,7 +399,9 @@ export default function ToolChat({ actions, workspace, route }: Props) {
     })
   }
   const jump = (v: View) => {
-    if (!busy && !card) setView(v)
+    if (busy || card) return
+    setView(v)
+    if (v === 'routines') void run(async () => accept(await client.dashboard()))
   }
   const outbound = question && (
     <InferenceReview
@@ -351,6 +410,7 @@ export default function ToolChat({ actions, workspace, route }: Props) {
       question={question}
       data={data}
       busy={busy}
+      onStop={planning ? () => planning.abort() : undefined}
       onCancel={() => setQuestion(undefined)}
       onSubmit={submitTask}
     />
@@ -379,6 +439,11 @@ export default function ToolChat({ actions, workspace, route }: Props) {
           <span className="ml-auto text-xs text-text-muted">{data.now.slice(11, 16)} · 住宅时间</span>
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-4 text-sm">
+          {view === 'routines' && !!data.routines?.length && workspace.openSchedules && (
+            <Button type="button" size="xs" variant="soft" className="mb-2" onClick={openScene} disabled={busy}>
+              查看场景模式
+            </Button>
+          )}
           {view === 'routines' && (
             <RoutineList
               routines={data.routines ?? []}
@@ -424,18 +489,26 @@ export default function ToolChat({ actions, workspace, route }: Props) {
   if (tools.inventory) options.push(['memory', '物品记忆'])
   return (
     <>
-      <div className="flex shrink-0 flex-wrap gap-1 px-3 pt-2">
-        {options.map(([key, title]) => (
-          <Button size="xs" variant="ghost" disabled={!!card || busy} key={key} onClick={() => jump(key)}>
-            {title}
-          </Button>
-        ))}
-      </div>
+      {!card && (
+        <div className="flex shrink-0 flex-wrap gap-1 px-3 pt-2">
+          {options.map(([key, title]) => (
+            <Button size="xs" variant="ghost" disabled={busy} key={key} onClick={() => jump(key)}>
+              {title}
+            </Button>
+          ))}
+        </div>
+      )}
       <div
         ref={scroll}
         className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-3 py-3 text-sm"
         aria-live="polite"
       >
+        {(!tools.inventory || !tools.control) && (
+          <p className="rounded-lg border border-border-default bg-bg-app px-3 py-2 text-xs leading-5 text-text-secondary">
+            即时设备控制未开启。请在上方「工具权限」勾选{!tools.inventory ? '「读取物品与状态」和' : ''}「Dot
+            设备控制」并保存。
+          </p>
+        )}
         {(data.notices ?? []).map((n) => {
           const item = data.items.find((i) => i.id === n.itemId)
           const id = n.itemId + n.text
@@ -507,7 +580,7 @@ export default function ToolChat({ actions, workspace, route }: Props) {
             ))}
           </div>
         )}
-        {messages.map((m, n) => (
+        {messages.filter(m => m.privateRevision === undefined || m.privateRevision === rev).map((m, n) => (
           <div
             key={n}
             className={
@@ -519,7 +592,11 @@ export default function ToolChat({ actions, workspace, route }: Props) {
           </div>
         ))}
         {card && (
-          <div aria-label="Dot 方案确认" className="space-y-2 rounded-xl border border-accent-border bg-bg-app p-3">
+          <div
+            ref={decision}
+            aria-label="Dot 方案确认"
+            className="space-y-2 rounded-xl border border-accent-border bg-bg-app p-3"
+          >
             {card.kind === 'routine' ? (
               <>
                 <RoutineSummary routine={card.result.routine} />
@@ -534,9 +611,7 @@ export default function ToolChat({ actions, workspace, route }: Props) {
             ) : card.kind === 'switch' ? (
               <>
                 <p>{itemName(card.result.item)}</p>
-                <strong className="text-accent">
-                  {onText(card.result.item.on)} → {onText(card.result.on)}
-                </strong>
+                <strong className="text-accent">{describeSetting(card.result)}</strong>
                 <p className="text-xs">
                   {card.result.physical ? '将操作真实米家台灯，请确认现场情况。' : '仅操作这台模拟设备。'}本次确认 60
                   秒内有效。
@@ -590,18 +665,32 @@ export default function ToolChat({ actions, workspace, route }: Props) {
           e.preventDefault()
           if (/^(查看|管理|我的)?定时任务$/.test(text.trim()) && canPlan) {
             setText('')
-            return setView('routines')
+            return jump('routines')
           }
+          if (isHomeCheck(text)) return localCheck(text.trim())
           if (route?.direct) directMessage(text.trim())
           else send(text)
         }}
       >
         {!card && (
           <div className="flex items-center justify-between gap-1 text-xs text-text-secondary">
-            <span>{route?.direct ? '全程 AI' : '本地处理'}</span>
-            <Button type="button" size="xs" disabled={busy || !text.trim()} onClick={() => ask(text.trim())}>
-              {route?.direct ? '附加内容预览' : '模型外发预览'}
-            </Button>
+            {planning ? (
+              <>
+                <span role="status">Dot 正在思考…</span>
+                <Button type="button" size="xs" onClick={() => planning.abort()}>
+                  停止生成
+                </Button>
+              </>
+            ) : (
+              <>
+                <SkillPicker mode="dot" client={client} disabled={busy} direct={!!route?.direct}
+                  onChoose={setText} check={() => localCheck('离家检查')} />
+                <span className="truncate">{route?.direct ? '全程 AI' : '本地处理'}</span>
+                <Button type="button" size="xs" disabled={busy || !text.trim()} onClick={() => ask(text.trim())}>
+                  {route?.direct ? '附加内容预览' : '模型外发预览'}
+                </Button>
+              </>
+            )}
           </div>
         )}
         <div className="flex gap-1.5">

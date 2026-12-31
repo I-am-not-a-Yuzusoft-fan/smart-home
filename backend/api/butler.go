@@ -277,7 +277,8 @@ type butlerParseRequest struct {
 // 直聊单独分流。普通指令逐句授权，澄清与受限账号仅在本服务解析。
 func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 	var req butlerParseRequest
-	if !decodeJSONBody(w, r, &req) {
+	// A canvas may be 40 KiB. Four chat turns and the current prompt also share this budget.
+	if !decodeBoundedJSON(w, r, &req, 128<<10) {
 		return
 	}
 	utterance := strings.TrimSpace(req.Utterance)
@@ -687,7 +688,7 @@ func (s *Server) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 			})
 			continue
 		}
-		res, err := s.commands.Handle(r.Context(), control.Command{
+		res, err := s.dispatchChecked(r.Context(), control.Command{
 			RequestID:         uuid.New(),
 			Source:            "automation",
 			UserConfirmedAI:   true,
@@ -744,21 +745,21 @@ func (s *Server) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 		resp.Status = "ok"
 		resp.Emotion = policy.EmotionShy
 		if okCount == 1 {
-			resp.Reply = "已完成执行，状态已同步到户型画布。"
+			resp.Reply = "已执行并核对返回值与设备状态。"
 		} else {
-			resp.Reply = fmt.Sprintf("已成功执行全部 %d 条设备指令。", okCount)
+			resp.Reply = fmt.Sprintf("已执行并核对全部 %d 条设备指令。", okCount)
 		}
 	case okCount > 0:
 		resp.Status = "partial"
 		resp.Emotion = policy.EmotionConfused
-		resp.Reply = fmt.Sprintf("共执行 %d 条，其中 %d 条成功、%d 条被拒绝。", len(req.Actions), okCount, len(req.Actions)-okCount)
+		resp.Reply = fmt.Sprintf("共执行 %d 条，其中 %d 条已核对、%d 条失败或结果待核实。", len(req.Actions), okCount, len(req.Actions)-okCount)
 	default:
 		resp.Status = "rejected"
 		resp.Emotion = policy.EmotionDispleased
 		if len(results) == 1 && results[0].Error != "" {
-			resp.Reply = "指令执行失败：" + results[0].Error
+			resp.Reply = "未能确认成功：" + results[0].Error
 		} else {
-			resp.Reply = "本次指令未通过控制层校验，已全部拦截。"
+			resp.Reply = "未能核实任何指令成功，请核对状态和操作记录。"
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)

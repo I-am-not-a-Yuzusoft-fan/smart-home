@@ -3,6 +3,11 @@ import { request, type SessionUser } from '../../api/client.ts'
 import type { DraftWall } from './trace.ts'
 
 export type AgentUser = SessionUser
+export type SkillEntry = {name:string; title:string; description:string; example:string; tools:string[]}
+export type HomeCheck = {revision:number; checked:number; unknown:number; on:number; manual:number; text:string}
+export function isHomeCheck(text: string) {
+  return /^(?:请|帮我|麻烦)?(?:做(?:个|一次)?)?(?:离家(?:前)?检查|睡前检查|全屋检查|检查(?:一下)?全屋(?:设备|安全|状态)?|\/check|\$home-check)(?:一下)?[。!！]?$/i.test(text.trim().replace(/\s/g, ''))
+}
 export type RoutineAction={itemId:string; minute:number;on:boolean}
 export type RoutineDraft={title:string;repeat:'once'|'daily'|'weekdays'|'weekends';date?:string;actions:RoutineAction[]}
 export type Routine=RoutineDraft & {id:string;physical?:boolean;zone:string;start:string;paused:boolean;targets:{name:string;type:string;room:string}[];lastDate?:string;lastSlot:number;completed:number;status?:'running'|'ok'|'missed'|'blocked'}
@@ -24,7 +29,7 @@ export type Dashboard = {
   entries?: Entry[]
   revision: number; tools: Tools; zone: string; now: string; learningSince?: string; items: AgentItem[]
 }
-export type Tick = { poll: boolean; revision: number; due: number }
+export type Tick = { poll: boolean; revision: number; due: number; scheduled?: boolean }
 export type Reading = { key: string; value: boolean | number; at: string; source: string }
 export type Insights = {
   windowStart: string; windowEnd: string; samples: number; missingBaseline: boolean
@@ -85,7 +90,24 @@ export type PlanPreview = Ticket & {
   roomAssignedCount?: number
   conflicts?: string[]
 }
-export type SwitchPreview = LightPreview & { physical: boolean; on: boolean }
+export function checkedReceipt(result: import('../../api/client').CommandResult, id: string, wanted: unknown) {
+  if (result?.requestId !== id || result.status !== 'ok' || result.value !== wanted ||
+    (result.verified !== 'device' && result.verified !== 'simulator'))
+    throw Error('操作结果待核实。请先查看当前设备状态，勿重复下发。')
+  return result.verified === 'device' ? '设备回读一致' : '仿真状态已核对'
+}
+export type DeviceSetting = { on: boolean; capability?: never; value?: never } | { capability: string; value: number | string; on?: null }
+export type SwitchPreview = LightPreview & DeviceSetting & {
+  physical: boolean; name: string; before: boolean | string | number | null; unit?: string;
+  options?: {label:string;value:string}[] | null
+}
+export function settingFields(setting:DeviceSetting): DeviceSetting {
+  return typeof setting.on === 'boolean' ? {on:setting.on} : {capability:setting.capability, value:setting.value}
+}
+export function describeSetting(p: SwitchPreview) {
+  const show = (v: SwitchPreview['before']) => v == null ? '状态未知' : typeof v === 'boolean' ? onText(v) : (p.options?.find(o => o.value === v)?.label ?? String(v)) + (p.unit || '')
+  return [p.name, show(p.before), '→', show(p.on ?? p.value ?? null)].filter(Boolean).join(' ')
+}
 export type ImportItem = {name:string; typeKey:string; x:number; y:number; rotation:number; roomName?:string; roomHash?:string}
 export type RoomHint = {hash:string; name:string; kind:string}
 export type PlacedItem = ImportItem & {wall?: number; fixed:boolean; reason?:string}
@@ -109,13 +131,16 @@ export function agentClient({ id: userID, householdId, accessRevision }: AgentUs
   return {
     infer: (rev:number, input:InferenceInput, signal:AbortSignal) => call<Proposal>('/infer','POST',rev,input,signal),
     dashboard: () => call<Dashboard>(''),
+    skills: (signal: AbortSignal) => call<{agent: SkillEntry[]; dot: SkillEntry[]; revision:number}>('/skills','GET',undefined,undefined,signal),
+    checkup: (signal: AbortSignal) => call<HomeCheck>('/checkup','GET',undefined,undefined,signal),
     tick: () => call<Tick>('/tick'),
+    routines: (signal: AbortSignal) => call<Pick<Dashboard, 'revision' | 'routines'>>('/dot/routines', 'GET', undefined, undefined, signal),
     planRoutine:(rev:number,draft:RoutineDraft,id?:string)=>call<RoutinePreview>('/dot/routines','POST',rev,{op:'preview',draft,id}),
     publishRoutine:(rev:number,draft:RoutineDraft,token:string,id?:string,confirmPhysical=false)=>call<Dashboard>('/dot/routines','POST',rev,{op:'publish',draft,token,id,confirmPhysical}),
     manageRoutine:(rev:number,op:'pause'|'remove',id:string)=>call<Dashboard>('/dot/routines','POST',rev,{op,id}),
     journal: (rev:number, change:JournalChange) => call<Dashboard>('/dot','POST',rev,change),
-    propose: (rev:number, itemId:string, on:boolean) => call<SwitchPreview>('/dot/switch','POST',rev,{itemId,on}),
-    switch: (rev:number, p:SwitchPreview) => call<{status:string}>('/dot/switch','POST',rev,{itemId:p.item.id,on:p.on,token:p.token}),
+    propose: (rev:number, itemId:string, setting:DeviceSetting) => call<SwitchPreview>('/dot/switch','POST',rev,{itemId,...settingFields(setting)}),
+    switch: (rev:number, p:SwitchPreview) => call<import('../../api/client').CommandResult>('/dot/switch','POST',rev,{itemId:p.item.id,...settingFields(p),token:p.token}),
     insights: (id: string) => call<Insights>('/insights/' + encodeURIComponent(id)),
     tools: (rev: number, tools: Tools) => call<Dashboard>('/tools', 'PUT', rev, tools),
     forget: (rev: number) => call<Dashboard>('', 'DELETE', rev),

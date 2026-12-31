@@ -1,3 +1,4 @@
+import SceneRoutines from './SceneRoutines.tsx'
 import { randomId } from '../../lib/randomId.ts'
 import {
   AlertCircle,
@@ -319,6 +320,8 @@ export default function ModesPanel({ scope, user, items: propItems, itemTypes: p
         </div>
       ) : null}
 
+      {userRole === 'admin' && <SceneRoutines />}
+
       {/* 场景卡片列表 */}
       {loading ? (
         <div className="space-y-2">
@@ -329,7 +332,7 @@ export default function ModesPanel({ scope, user, items: propItems, itemTypes: p
       ) : modes.length === 0 ? (
         <div className="flex flex-col items-center justify-center rounded-[var(--radius-md)] border border-dashed border-border-strong bg-bg-subtle/40 px-4 py-7 text-center">
           <Sparkles className="mb-2 h-6 w-6 text-text-muted" />
-          <p className="text-xs font-medium text-text-primary">暂无场景模式</p>
+          <p className="text-xs font-medium text-text-primary">暂无手动场景</p>
           <p className="mt-1 text-[11px] text-text-muted">
             创建你的第一个一键联动场景，如回家、观影或睡眠模式
           </p>

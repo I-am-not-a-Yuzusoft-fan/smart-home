@@ -185,3 +185,32 @@ func TestAgentDotHoldOwnership(t *testing.T) {
 	a.fixture(t, `UPDATE control_guard SET hold_owner=NULL,hold_until=NULL WHERE item_id=$1`, id)
 	act(200)
 }
+
+func TestAgentDotFreshDeviceAndValue(t *testing.T) {
+	a := agentSetup(t, "latest")
+	id := uuid.New()
+	a.fixture(t, "INSERT INTO item(id,type_key,name,household_id) VALUES($1,'desk_lamp','书灯',$2)", id, a.home)
+	a.call(t, "PUT", "/api/agent/tools", dotGrant, 200)
+	path := dotPath + "/switch"
+	request := func(fields string) string { return fmt.Sprintf(`{"itemId":"%s",%s}`, id, fields) }
+	preview := func(body string) string {
+		return `{"token":"` + dotToken(t, a.call(t, "POST", path, body, 200)) + `",` + body[1:]
+	}
+	on := request(`"on":true`)
+	a.call(t, "POST", path, preview(on), 200)
+	a.call(t, "POST", path, on, 400)
+	brightness := request(`"capability":"brightness","value":60`)
+	for _, bad := range []string{`"capability":"brightness","value":110`, `"capability":"brightness","value":"60"`, `"capability":"brightness","value":60,"on":true`, `"capability":"on","value":true`, `"capability":"missing","value":5`} {
+		a.call(t, "POST", path, request(bad), 400)
+	}
+	stale := preview(brightness)
+	a.fixture(t, "INSERT INTO capability_state(item_id,capability_key,value,source,updated_at) VALUES($1,'brightness','30','manual',now())", id)
+	a.call(t, "POST", path, stale, 409)
+	ok := preview(brightness)
+	a.call(t, "POST", path, strings.Replace(ok, `"value":60`, `"value":80`, 1), 409)
+	a.call(t, "POST", path, ok, 200)
+	var value int
+	if err := a.pool.QueryRow(context.Background(), "SELECT value::int FROM capability_state WHERE item_id=$1 AND capability_key='brightness'", id).Scan(&value); err != nil || value != 60 {
+		t.Fatalf("unexpected brightness %v (%v)", value, err)
+	}
+}

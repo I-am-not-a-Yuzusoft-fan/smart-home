@@ -63,6 +63,7 @@ export default function MascotLayer({ userId, storageScope, restricted, reserveR
 
   const emit = useCallback((ev: MascotEvent) => {
     dispatch(ev)
+    if (ev.type === 'BUTLER_FINISHED') return
     if (bubbleTimerRef.current) window.clearTimeout(bubbleTimerRef.current)
     if (idleTimerRef.current) window.clearTimeout(idleTimerRef.current)
     if (ev.type !== 'CLEAR_BUBBLE' && ev.type !== 'RESET_IDLE' && ev.type !== 'BUTLER_THINKING') {

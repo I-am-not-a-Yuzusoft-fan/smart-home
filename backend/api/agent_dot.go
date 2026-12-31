@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"time"
 	"unicode"
@@ -117,60 +118,110 @@ func (a *agentRequest) dotEdit() (any, error) {
 	return a.save()
 }
 
+// Project only supported controls for a particular device, independent of
+// any model-provided capability names. Recheck actor and binding on dispatch.
+func dotCapabilities(i agentItem, virtual, physical bool) []control.CapabilitySpec {
+	if i.Status != "normal" || i.Kind != "device" || watchAppliance(i) {
+		return nil
+	}
+	if i.TypeKey == "mijia_desk_lamp" {
+		if !physical {
+			return nil
+		}
+	} else if !virtual || !(routineType(i.TypeKey) || i.TypeKey == "ac" || i.TypeKey == "smart_tv") {
+		return nil
+	}
+	out := i.controls[:0]
+	for _, c := range i.controls {
+		if !c.Writable || i.TypeKey == "mijia_desk_lamp" && c.Key != "on" {
+			continue
+		}
+		switch c.Key {
+		case "on", "brightness", "color_temp", "position", "volume", "level", "speed", "mode", "fan_speed", "target_temp":
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+type deviceSetting struct {
+	On         *bool  `json:"on,omitempty"`
+	Capability string `json:"capability,omitempty"`
+	Value      any    `json:"value,omitempty"`
+}
+
+func (req deviceSetting) resolve(i agentItem) (control.CapabilitySpec, any, error) {
+	key, value := req.Capability, req.Value
+	if req.On != nil && key == "" && value == nil {
+		key, value = "on", *req.On
+	} else if req.On != nil || key == "" || key == "on" || value == nil {
+		return control.CapabilitySpec{}, nil, agentInvalid("请只指定一项设备操作。")
+	}
+	if len(i.controls) == 0 {
+		return control.CapabilitySpec{}, nil, agentDenied()
+	}
+	for _, c := range i.controls {
+		if c.Key == key && c.Accepts(value) {
+			return c, value, nil
+		}
+	}
+	return control.CapabilitySpec{}, nil, agentInvalid("设备不支持这项设置或数值超出范围。")
+}
+
 type dotIntent struct {
 	Item              uuid.UUID
 	Title, Room, Type string
-	Target, Physical  bool
-	Reading, Edited   time.Time
+	Capability        control.CapabilitySpec
+	Before, Target    any
+	Physical          bool
+	Reading           *time.Time
+	Edited            time.Time
 }
 
-// A prompt can only propose a single power switch. Every confirmation resolves
-// the item again, in the same home, without ever returning binding attributes.
 func (a *agentRequest) dotSwitch() (any, error) {
 	if !a.tools.Enabled || !a.tools.Dot || !a.tools.Control || !a.tools.Inventory {
 		return nil, agentDenied()
 	}
 	var in struct {
-		Item  uuid.UUID  `json:"itemId"`
-		On    *bool      `json:"on"`
+		Item uuid.UUID `json:"itemId"`
+		deviceSetting
 		Token *uuid.UUID `json:"token"`
 	}
 	if err := a.decode(&in); err != nil {
 		return nil, err
 	}
-	if in.On == nil {
-		return nil, agentInvalid("需要明确的开关目标。")
-	}
 	i, err := a.item(in.Item)
 	if err != nil {
 		return nil, err
 	}
-	if i.Status != "normal" || !store.CanControlItem(a.ctx, i.ID, "on", *in.On) {
-		return nil, agentDenied()
-	}
-	if i.On == nil || i.Updated == nil || *i.On == *in.On {
-		return nil, agentInvalid("状态未知或设备已处于目标状态，请重新核对。")
-	}
-	intent := dotIntent{Item: i.ID, Title: i.Name, Room: i.Room, Type: i.TypeKey, Target: *in.On, Reading: *i.Updated}
-	var virtual, bound bool
-	err = a.tx.QueryRow(a.ctx, `SELECT i.updated_at,coalesce(t.driver='simulator' AND NOT (i.attrs?'binding'),false),
- coalesce(t.driver='mijia-lan' AND i.attrs#>>'{binding,householdId}'=i.household_id::text AND physical_target_key(i.type_key,i.attrs) IS NOT NULL,false)
- FROM item i JOIN item_type t ON i.type_key=t.key WHERE i.id=$1 AND i.household_id=$2 FOR SHARE OF i`, i.ID, a.home).Scan(&intent.Edited, &virtual, &bound)
+	spec, value, err := in.resolve(i)
 	if err != nil {
 		return nil, err
 	}
-	switch i.TypeKey {
-	case "mijia_desk_lamp":
-		if !a.cloud || !a.tools.Physical || !bound {
-			return nil, agentDenied()
-		}
-		intent.Physical = true
-	case "lamp", "desk_lamp", "ceiling_light", "light_strip", "fan", "purifier":
-		if !virtual {
-			return nil, agentDenied()
-		}
-	default:
+	if !store.CanControlItem(a.ctx, i.ID, spec.Key, value) {
 		return nil, agentDenied()
+	}
+	intent := dotIntent{Item: i.ID, Title: i.Name, Room: i.Room, Type: i.TypeKey, Capability: spec, Target: value, Physical: i.TypeKey == "mijia_desk_lamp"}
+	var raw []byte
+	err = a.tx.QueryRow(a.ctx, `SELECT i.updated_at,cs.updated_at,CASE WHEN cs.source<>'timeout' THEN cs.value END
+ FROM item i LEFT JOIN capability_state cs ON cs.item_id=i.id AND cs.capability_key=$3
+ WHERE i.id=$1 AND i.household_id=$2 AND i.type_key=$4 FOR SHARE OF i`, i.ID, a.home, spec.Key, i.TypeKey).Scan(&intent.Edited, &intent.Reading, &raw)
+	if err != nil {
+		return nil, err
+	}
+	// Only a new simulated device may have no reading. An invalid or timed-out
+	// reading must never be mistaken for a fresh device.
+	if intent.Reading == nil {
+		if intent.Physical {
+			return nil, agentInvalid("请先同步真机状态，再确认控制。")
+		}
+	} else {
+		if json.Unmarshal(raw, &intent.Before) != nil || !spec.Accepts(intent.Before) {
+			return nil, agentInvalid("设备读数无效或已超时，请重新同步。")
+		}
+		if intent.Before == value {
+			return nil, agentInvalid("设备已处于目标状态，无需重复执行。")
+		}
 	}
 	var token uuid.UUID
 	if in.Token != nil {
@@ -184,10 +235,10 @@ func (a *agentRequest) dotSwitch() (any, error) {
 		return nil, err
 	}
 	if in.Token == nil {
-		return map[string]any{"token": ticket.Token, "expires": ticket.Expires, "item": i, "physical": intent.Physical, "on": intent.Target}, nil
+		return map[string]any{"token": ticket.Token, "expires": ticket.Expires, "item": i, "physical": intent.Physical, "on": in.On, "capability": in.Capability, "value": in.Value, "before": intent.Before, "name": spec.Name, "unit": spec.Unit, "options": spec.Options}, nil
 	}
 	a.dotAction = &intent
-	a.command = &control.Command{ExpectedUpdatedAt: i.Updated, SimulatorOnly: !intent.Physical, RequestID: token, ItemID: i.ID, CapabilityKey: "on", Value: intent.Target, Source: "automation", CreatedBy: a.user, UserConfirmedAI: true}
+	a.command = &control.Command{ExpectedUpdatedAt: intent.Reading, ExpectUnreported: intent.Reading == nil, SimulatorOnly: !intent.Physical, RequestID: token, ItemID: i.ID, CapabilityKey: spec.Key, Value: intent.Target, Source: "automation", CreatedBy: a.user, UserConfirmedAI: true}
 	return map[string]string{"status": "ok"}, nil
 }
 

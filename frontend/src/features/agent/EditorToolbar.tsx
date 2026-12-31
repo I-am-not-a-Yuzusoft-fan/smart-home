@@ -19,7 +19,7 @@ export default function EditorToolbar({ scope: s, route, input, disabled, send, 
   const [menu, setMenu] = useState(false)
   const chooser = useRef<HTMLInputElement>(null)
   const scanner = useRef<HTMLInputElement>(null)
-  const [image, setImage] = useState<string>()
+  const [image, setImage] = useState<{ jpeg: string; original: File }>()
   const selected = s.selected
   const type = s.types.find((t) => t.key === selected?.typeKey)
   const wallIndex = s.plan.walls.findIndex((w) => w.id === s.selectedWall)
@@ -54,7 +54,7 @@ export default function EditorToolbar({ scope: s, route, input, disabled, send, 
             e.target.value = ''
             if (file)
               void thumbnail(file)
-                .then(setImage)
+                .then((jpeg) => setImage({ jpeg, original: file }))
                 .catch((err) => toast.error(err.message))
           }}
         />
@@ -180,11 +180,11 @@ export default function EditorToolbar({ scope: s, route, input, disabled, send, 
             <X size={16} />
           </button>
           <strong>发送给 {route.target.model}</strong>
-          <p>仅发送下方缩略图和文字。识别通过后会直接绘制，可撤回。</p>
+          <p>仅发送下方缩略图和文字。{!input.trim() && "原图留在本机核对墙线。"}识别通过后会直接绘制，可撤回。</p>
           <img
             className="max-h-48 w-full object-contain"
             alt="即将发送的缩略图"
-            src={'data:image/jpeg;base64,' + image}
+            src={'data:image/jpeg;base64,' + image.jpeg}
           />
           <p>{prompt}</p>
           <button
@@ -196,7 +196,7 @@ export default function EditorToolbar({ scope: s, route, input, disabled, send, 
                 {
                   mode: 'agent',
                   prompt,
-                  image,
+                  image: image.jpeg,
                   history: [],
                   target: route.target!,
                   draft: { automatic: true, version: s.version, walls: [] },
@@ -204,7 +204,7 @@ export default function EditorToolbar({ scope: s, route, input, disabled, send, 
                 { image: true },
               )
               setImage(undefined)
-              send(prompt, { vision })
+              send(prompt, { vision, original: input.trim() ? undefined : image.original })
             }}
           >
             确认外发

@@ -11,7 +11,11 @@ type Props = {
 export default function TraceCanvas({ raster, points, walls, selected, scale, onPoint, onSelect,
   masks, masking, anchor, marks }: Props) {
   const canvas = useRef<HTMLCanvasElement>(null)
-  const [pointer, setPointer] = useState<Point>()
+  // Focus scrolling can move the mouse out of the SVG between End and
+  // Enter. A keyboard-selected corner must survive passive pointer events.
+  const [keyboardPoint, setKeyboardPoint] = useState<Point>()
+  const [hover, setHover] = useState<Point>()
+  const pointer = keyboardPoint ?? hover
   useLayoutEffect(() => {
     const image = new ImageData(new Uint8ClampedArray(raster.data), raster.width, raster.height)
     canvas.current?.getContext('2d')?.putImageData(image, 0, 0)
@@ -37,23 +41,26 @@ export default function TraceCanvas({ raster, points, walls, selected, scale, on
     <svg viewBox={['0 0', width, height].join(' ')} role="img" tabIndex={walls ? undefined : 0}
       aria-label={walls ? '自动描图预览' : masking ? '点选遮盖区的两个对角' : '点击图上两点校准'}
       className={'absolute inset-0 h-full w-full ' + (walls ? '' : 'cursor-crosshair')}
-      onPointerMove={e => { if (anchor) setPointer(position(e)) }}
-      onPointerLeave={() => setPointer(undefined)}
+      onPointerMove={e => { if (anchor) setHover(position(e)) }}
+      onPointerLeave={() => setHover(undefined)}
       onKeyDown={e => {
         if (walls) return
         const p = pointer || { x: Math.round(width / 2), y: Math.round(height / 2) }
         const step = e.shiftKey ? 10 : 1
         const dx = e.key === 'ArrowRight' ? step : e.key === 'ArrowLeft' ? -step : 0
         const dy = e.key === 'ArrowDown' ? step : e.key === 'ArrowUp' ? -step : 0
-        if (e.key === 'Home') setPointer({ x: 0, y: 0 })
-        else if (e.key === 'End') setPointer({ x: width, y: height })
-        else if (e.key === 'Enter' || e.key === ' ') onPoint(p)
-        else if (dx || dy) setPointer({ x: Math.min(width, Math.max(0, p.x + dx)), y: Math.min(height, Math.max(0, p.y + dy)) })
+        if (e.key === 'Home') setKeyboardPoint({ x: 0, y: 0 })
+        else if (e.key === 'End') setKeyboardPoint({ x: width, y: height })
+        else if (e.key === 'Enter' || e.key === ' ') {
+          onPoint(p)
+          if (anchor) { setKeyboardPoint(undefined); setHover(undefined) }
+        }
+        else if (dx || dy) setKeyboardPoint({ x: Math.min(width, Math.max(0, p.x + dx)), y: Math.min(height, Math.max(0, p.y + dy)) })
         else return
         e.preventDefault()
         e.stopPropagation()
       }}
-      onClick={e => { if (!walls) { setPointer(undefined); onPoint(position(e)) } }}>
+      onClick={e => { if (!walls) { setKeyboardPoint(undefined); setHover(undefined); onPoint(position(e)) } }}>
       {masks.map((m, i) => <rect key={i} {...m} fill="none" stroke="#0f766e" strokeWidth={pixel} strokeDasharray={4 * pixel} />)}
       {masking && pending && <rect {...pending} fill="white" fillOpacity="0.8" stroke="#0f766e" strokeWidth={2 * pixel} />}
       {masking && anchor && <circle cx={anchor.x} cy={anchor.y} r={4 * pixel} fill="#0f766e" />}

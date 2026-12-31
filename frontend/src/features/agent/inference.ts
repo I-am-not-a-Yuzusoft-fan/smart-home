@@ -34,13 +34,15 @@ export function inferInput(
   }
 }
 export type InferenceInput = ReturnType<typeof inferInput>
-export type Proposal = { steps: number } & (
+export type Proposal = { steps: number; evidence?: { name: string; room?: string; readings: import('./client.ts').Reading[] } } & (
   | { tool: 'routine'; routine: import('./client.ts').RoutineDraft; text?:string }
   | { tool: 'reply'; text: string }
+  | { tool: 'check_home' }
+  | { tool: 'list_routines' }
   | { tool: 'layout'; draft: Draft; text?: string }
   | { tool: 'remember'; text: string }
   | { tool: 'remind'; text: string; minute: number; date?: string }
-  | { tool: 'switch'; itemId: string; on: boolean }
+  | ({ tool: 'switch'; itemId: string } & import('./client.ts').DeviceSetting)
   | { tool: 'inspect'; itemId: string }
   | { tool: 'move'; move: import('./client.ts').MoveRequest }
   | { tool: 'note'; itemId: string; text: string }

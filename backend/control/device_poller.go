@@ -46,7 +46,7 @@ type pollItem struct {
 	Driver    string
 	Attrs     json.RawMessage
 	UpdatedAt time.Time
-	Specs     []capabilitySpec
+	Specs     []CapabilitySpec
 }
 
 // Poll bounds the number of outstanding driver calls. Claims live in the

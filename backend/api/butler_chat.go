@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/api/gen"
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/homeharness"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/policy"
 )
 
@@ -49,37 +50,67 @@ func (s *Server) directChat(w http.ResponseWriter, r *http.Request, acct Account
 		return
 	}
 	system := chatSystem
+	tools := []string{"reply", "control"}
 	if req.FullEditor {
+		tools = append(tools, "edit", "readings")
+	}
+	turn := homeharness.New(tools, req.Utterance)
+	editing := turn.Allows("edit") || turn.Allows("control")
+	if req.FullEditor && editing {
 		system = "你是用户的 AI 助手，既能自然聊天、参考最近的对话，也可以根据本轮画布调用编辑和设备工具。明确的请求应给出可执行的工具参数，由客户端校验和执行。不要仅描述操作步骤。使用用户的语言，不要编造设备状态或声称已执行。"
 	}
-	if req.Canvas != nil {
+	if req.Canvas != nil && !req.FullEditor {
 		b, _ := json.Marshal(req.Canvas)
 		system += "\n" + canvasInstructions + "\ncanvas=" + string(b)
 	}
 	refs := map[string]policy.DeviceSnapshot{}
+	var editorItems map[int]policy.DeviceSnapshot
 	if req.ShareDevices {
 		devices, err := s.getButlerWhitelist(ctx)
 		if err != nil {
 			writeError(w, 500, gen.INTERNAL, "无法读取可见设备，未发送。")
 			return
 		}
-		aliases := make([]map[string]string, 0, len(devices))
-		for _, d := range devices {
-			if d.TypeKey == "smart_lock" || d.TypeKey == "smart_plug" {
-				continue
-			}
-			ref := fmt.Sprintf("d%d", len(aliases)+1)
-			refs[ref] = d
-			aliases = append(aliases, map[string]string{"ref": ref, "name": d.Name, "type": d.TypeName, "room": d.RoomName})
-		}
-		data, _ := json.Marshal(aliases)
-		if len(data) > 32<<10 {
-			writeError(w, 400, gen.VALIDATIONFAILED, "可见设备清单过长，请关闭设备共享后重试。")
-			return
-		}
-		system += chatWithTools + string(data)
 		if req.FullEditor {
-			system += "\n" + editorInstructions
+			var projected []byte
+			projected, editorItems, err = s.projectEditor(ctx, req.Canvas, devices, turn)
+			if err != nil || len(projected) > 64<<10 {
+				writeError(w, 400, gen.VALIDATIONFAILED, "画布信息过长，请简化后重试。")
+				return
+			}
+			system += "\n" + canvasInstructions + "\ncanvas=" + string(projected) + "\n"
+			if editing {
+				system += editorGuide
+				if turn.Allows("edit") {
+					system += geometryGuide
+				}
+				if turn.Allows("control") {
+					system += deviceGuide
+				}
+			} else {
+				system += "本轮仅回答问题，不要提出编辑或控制。"
+			}
+			system += answerGuide + turn.Instructions()
+		} else {
+			aliases := make([]map[string]string, 0, len(devices))
+			for _, d := range devices {
+				if d.TypeKey == "smart_lock" || d.TypeKey == "smart_plug" {
+					continue
+				}
+				ref := fmt.Sprintf("d%d", len(aliases)+1)
+				refs[ref] = d
+				aliases = append(aliases, map[string]string{"ref": ref, "name": d.Name, "type": d.TypeName, "room": d.RoomName})
+			}
+			data, _ := json.Marshal(aliases)
+			if len(data) > 32<<10 {
+				writeError(w, 400, gen.VALIDATIONFAILED, "可见设备清单过长，请关闭设备共享后重试。")
+				return
+			}
+			if turn.Allows("control") {
+				system += chatWithTools + string(data) + turn.Instructions()
+			} else {
+				system += "\n本轮只允许返回 {\"reply\":\"回答\"}，不允许执行任何操作。"
+			}
 		}
 	}
 	sid, _ := ctx.Value(sessionKey{}).(string)
@@ -112,8 +143,17 @@ func (s *Server) directChat(w http.ResponseWriter, r *http.Request, acct Account
 			writeError(w, 502, gen.INTERNAL, "模型回复格式无效，未执行操作。")
 			return
 		}
+		deviceOp := out.Edit != nil && out.Edit.Op == "control" || out.Action != ""
+		if (deviceOp && !turn.Allows("control")) || (out.Edit != nil && out.Edit.Op != "control" && !turn.Allows("edit")) {
+			writeError(w, 422, gen.VALIDATIONFAILED, "模型提议超出所选技能范围，未执行任何操作。")
+			return
+		}
+		if deviceOp && nonImmediateControl(req.Utterance) {
+			writeError(w, 422, gen.VALIDATIONFAILED, "没有执行即时控制。定时任务和提醒请在 Dot 中设置。")
+			return
+		}
 		if out.Edit != nil {
-			if !req.FullEditor || out.Ref != "" || out.Action != "" || out.Reply != "" || out.Value != nil || !out.Edit.valid(req.Canvas, req.Utterance) {
+			if !req.FullEditor || out.Ref != "" || out.Action != "" || out.Reply != "" || out.Value != nil || !out.Edit.valid(req.Canvas, req.Utterance) || out.Edit.Op == "control" && !supportsEdit(editorItems[out.Edit.Item], out.Edit) {
 				writeError(w, 422, gen.VALIDATIONFAILED, "指令与画布对象或操作不匹配，请明确目标和动作。未执行。")
 				return
 			}
@@ -125,7 +165,7 @@ func (s *Server) directChat(w http.ResponseWriter, r *http.Request, acct Account
 			}{result, out.Edit})
 			return
 		}
-		result.Reply = strings.TrimSpace(out.Reply)
+		result.Reply = chatAnswer(req.Utterance, out.Reply)
 		if out.Ref != "" || out.Action != "" || out.Value != nil {
 			device, ok := refs[out.Ref]
 			if !ok || out.Reply != "" || out.Action == "" || out.Action == "delete" || out.Action == "lock" || out.Action == "unlock" {

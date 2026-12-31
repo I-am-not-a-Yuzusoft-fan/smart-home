@@ -1,5 +1,5 @@
 import { it, expect } from 'vitest'
-import { localRoutine, refineRoutine } from './routines'
+import { localRoutine, refineRoutine, wantsRoutine } from './routines'
 import type { Dashboard, RoutineDraft } from './client'
 const data = {
   now: '2026-04-07T16:00:00+08:00',
@@ -54,4 +54,30 @@ it('明天早晨按住宅日期执行一次', () => {
   expect(d.date).toBe('2026-04-08')
   expect(d.repeat).toBe('once')
   expect(d.actions[0].minute).toBe(420)
+})
+it('带时间的控制不会退成即时开关', () => {
+  for (const text of ['17:00关灯', '九点打开风扇', '5 分钟后关灯', '今晚八点调低亮度', '15分钟后把加湿器关闭'])
+    expect(wantsRoutine(text)).toBe(true)
+  for (const text of ['打开客厅主灯', '每天九点提醒我关灯', '现在把台灯亮度调成65%', '灯光柔和一点', '把亮度调高一点'])
+    expect(wantsRoutine(text)).toBe(false)
+  expect((localRoutine('17:00关闭客厅主灯', data) as RoutineDraft).date).toBe('2026-04-07')
+  const short = localRoutine('请帮我五分钟后关闭客厅主灯', data) as RoutineDraft
+  expect(short.actions).toEqual([{ itemId: '0', minute: 965, on: false }])
+  expect(short.repeat).toBe('once')
+  expect(short.date).toBe('2026-04-07')
+  const late = localRoutine('十小时后关灯', data) as RoutineDraft
+  expect(late.date).toBe('2026-04-08')
+  expect(late.actions[0].minute).toBe(120)
+  expect(typeof localRoutine('0分钟后关灯', data)).toBe('string')
+  expect(typeof localRoutine('明天9点把主灯亮度调成50%', data)).toBe('string')
+})
+it('不把无法表达的每周计划改成仅执行一次', () => {
+  for (const prompt of ['每周一九点关灯', '星期二开灯', '每周三下午六点打开推窗器', '每星期四八点关灯']) {
+    expect(wantsRoutine(prompt)).toBe(true)
+    expect(localRoutine(prompt, data)).toMatch(/每周/)
+  }
+  const d = localRoutine('每天9:00关灯', data) as RoutineDraft
+  expect(refineRoutine(d, '改成每周五', data)).toMatch(/每周/)
+  expect((localRoutine('周一到周五9点关灯', data) as RoutineDraft).repeat).toBe('weekdays')
+  expect((localRoutine('每周末九点关灯', data) as RoutineDraft).repeat).toBe('weekends')
 })

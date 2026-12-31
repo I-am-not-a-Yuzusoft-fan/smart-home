@@ -179,11 +179,14 @@ def trace(page, panel, writes):
     assert before > 2000
     button("遮盖地址或无关区域").click()
     select = panel.get_by_role("img", name="点选遮盖区的两个对角")
+    select.hover()
     select.press("End")
+    page.mouse.move(1, 1)  # leaving the drawing must not reset the keyboard corner
     expect(select.locator("circle").last).to_have_attribute("cx", str(p["width_px"]))
     select.press("Enter")
     expect(panel.get_by_text(re.compile("再点选对角"))).to_be_visible()
     select.press("Home")
+    select.hover()
     expect(select.locator("circle").last).to_have_attribute("cx", "0")
     select.press("Enter")
     expect(image).to_be_visible()

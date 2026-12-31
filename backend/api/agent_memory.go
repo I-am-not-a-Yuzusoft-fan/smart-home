@@ -9,6 +9,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/control"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 )
 
@@ -20,6 +21,7 @@ type agentMemo struct {
 }
 
 type agentItem struct {
+	controls    []control.CapabilitySpec
 	Schedulable bool        `json:"schedulable,omitempty"`
 	ID          uuid.UUID   `json:"id"`
 	Name        string      `json:"name"`
@@ -89,13 +91,13 @@ func (a *agentRequest) catalog(id *uuid.UUID) ([]agentItem, error) {
                COALESCE(i.status,'normal'),COALESCE(t.driver='simulator',false) AND NOT COALESCE(i.attrs ? 'binding',false),`+dotBoundLamp+`,
                CASE WHEN cs.source<>'timeout' AND jsonb_typeof(cs.value)='boolean' THEN cs.value::boolean END,cs.updated_at,
                COALESCE(m.note,''),m.remind_minute,m.target_on,COALESCE(m.muted,false),
-               COALESCE(m.done_date=$4::text::date,false),m.snooze_until
+               COALESCE(m.done_date=$4::text::date,false),m.snooze_until, CASE WHEN $5 THEN t.capabilities END
         FROM item i JOIN item_type t ON t.key=i.type_key
         LEFT JOIN room_name r ON r.household_id=i.household_id AND r.polygon_hash=i.room_hash
         LEFT JOIN capability_state cs ON cs.item_id=i.id AND cs.capability_key='on'
         LEFT JOIN agent_memo m ON m.owner_id=$1 AND m.household_id=i.household_id AND m.item_id=i.id
         WHERE i.household_id=$2 AND ($3::uuid IS NULL OR i.id=$3)
-        ORDER BY i.name,i.id`, a.user, a.home, id, a.now.Format(time.DateOnly))
+        ORDER BY i.name,i.id`, a.user, a.home, id, a.now.Format(time.DateOnly), a.tools.Dot && a.tools.Control)
 	if err != nil {
 		return nil, err
 	}
@@ -106,12 +108,13 @@ func (a *agentRequest) catalog(id *uuid.UUID) ([]agentItem, error) {
 		var simulated, bound bool
 		var snoozed *time.Time
 		if err := rows.Scan(&i.ID, &i.Name, &i.Room, &i.RoomHash, &i.X, &i.Y, &i.TypeKey, &i.Kind, &i.TypeName, &i.Status, &simulated, &bound,
-			&i.On, &i.Updated, &i.Memo.Note, &i.Memo.Minute, &i.Memo.Target, &i.Memo.Muted, &i.Done, &snoozed); err != nil {
+			&i.On, &i.Updated, &i.Memo.Note, &i.Memo.Minute, &i.Memo.Target, &i.Memo.Muted, &i.Done, &snoozed, &i.controls); err != nil {
 			return nil, err
 		}
 		if !store.CanViewItem(a.ctx, i.ID) {
 			continue
 		}
+		i.controls = dotCapabilities(i, simulated, bound && a.cloud && a.tools.Physical)
 		i.Schedulable = i.Status == "normal" && i.Kind == "device" && !watchAppliance(i) && (simulated && routineType(i.TypeKey) || bound && a.cloud && a.tools.Control && a.tools.Physical)
 		switch i.TypeKey {
 		case "ceiling_light", "lamp", "desk_lamp", "light_strip":

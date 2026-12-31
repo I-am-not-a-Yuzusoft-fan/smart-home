@@ -171,8 +171,21 @@ func (r dotRoutine) includes(day time.Time) bool {
 	return r.Repeat == "daily" || r.Repeat == "weekdays" && !weekend || r.Repeat == "weekends" && weekend || r.Repeat == "once" && r.Date == day.Format(time.DateOnly)
 }
 
+func (a *agentRequest) canManageRoutines() bool {
+	return a.tools.Enabled && a.tools.Dot && a.tools.Inventory && a.account.Role == "admin" && !a.account.Panel
+}
+
+// The scene sidebar reads the same private jobs as Dot, never the journal,
+// inventory or another account's automations. No second schedule is created.
+func (a *agentRequest) routineList() (any, error) {
+	if !a.canManageRoutines() {
+		return nil, agentDenied()
+	}
+	return map[string]any{"revision": a.revision, "routines": a.routines}, nil
+}
+
 func (a *agentRequest) routine() (any, error) {
-	if !a.tools.Enabled || !a.tools.Dot || !a.tools.Inventory || a.account.Role != "admin" || a.account.Panel {
+	if !a.canManageRoutines() {
 		return nil, agentDenied()
 	}
 	var in struct {

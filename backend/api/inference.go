@@ -191,6 +191,7 @@ func (s *Server) runInference(w http.ResponseWriter, r *http.Request, accounts *
 		return
 	}
 	var feedback any
+	var evidence *modelObservation
 	for step := 1; step <= 2; step++ {
 		llm, e := s.selectedModel(r, j.in.Provider, j.in.Model, j.in.Personal)
 		if e != nil || !llm.Configured() || llm.Provider() != j.in.Provider || llm.Model() != j.in.Model || !agentEnabled() {
@@ -213,7 +214,7 @@ func (s *Server) runInference(w http.ResponseWriter, r *http.Request, accounts *
 		if !s.externalBudget(w, r) {
 			return
 		}
-		raw, err := llm.CompleteJSON(ctx, plannerInstructions, string(task), image)
+		raw, err := llm.CompleteJSON(ctx, j.instructions(), string(task), image)
 		if err != nil {
 			writeError(w, 502, gen.INTERNAL, "模型不可用或未返回有效 JSON。没有执行操作，可改用本地处理。")
 			return
@@ -231,8 +232,33 @@ func (s *Server) runInference(w http.ResponseWriter, r *http.Request, accounts *
 			}
 			if observation == nil {
 				proposal.Steps = step
+				proposal.Evidence = evidence
 				writeJSON(w, 200, proposal)
 				return
+			}
+			if proposal.Tool == "read" && step == 1 {
+				fields, ok := observation.(map[string]any)
+				readings, readErr := s.readForModel(ctx, *j.account.HouseholdID, proposal.ItemID)
+				if readErr != nil || !ok {
+					writeError(w, 503, gen.INTERNAL, "暂时无法读取设备状态，请稍后再试。")
+					return
+				}
+				values := map[string]json.RawMessage{}
+				at := map[string]time.Time{}
+				sources := map[string]string{}
+				for _, reading := range readings {
+					values[reading.Key] = reading.Value
+					at[reading.Key] = reading.At.In(j.data.Now.Location())
+					sources[reading.Key] = reading.Source
+				}
+				for _, item := range j.data.Items {
+					if item.ID.String() == proposal.ItemID {
+						evidence = &modelObservation{Name: item.Name, Room: item.Room, Readings: readings}
+						break
+					}
+				}
+				fields["readings"], fields["observedAt"], fields["sources"] = values, at, sources
+				fields["on"] = values["on"]
 			}
 			feedback = observation
 			continue

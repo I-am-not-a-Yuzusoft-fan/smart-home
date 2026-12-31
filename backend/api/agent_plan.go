@@ -201,13 +201,12 @@ func (a *agentRequest) checkPlan(version int64, appendItems bool) (int64, error)
 	}
 	var used bool
 	err = a.tx.QueryRow(a.ctx, `SELECT EXISTS(SELECT 1 FROM wall WHERE household_id=$1)
-        OR EXISTS(SELECT 1 FROM item WHERE household_id=$1)
-        OR EXISTS(SELECT 1 FROM room_name WHERE household_id=$1)`, a.home).Scan(&used)
+        OR EXISTS(SELECT 1 FROM item WHERE household_id=$1)`, a.home).Scan(&used)
 	if err != nil {
 		return 0, err
 	}
 	if used {
-		return 0, &agentError{409, "CONFLICT", "仅允许应用到没有墙、物品和房间名称的新户型。现有布局不会被替换。"}
+		return 0, &agentError{409, "CONFLICT", "仅允许应用到没有墙和物品的新户型。现有布局不会被替换。"}
 	}
 	return revision, nil
 }
@@ -345,6 +344,10 @@ func (a *agentRequest) applyPlan() (any, error) {
 	// The revision claim, ticket, walls and every opening share one transaction.
 	// The import never replaces existing geometry or furniture.
 	var batch pgx.Batch
+	if !body.Append {
+		// checkPlan locked and verified an empty layout. Do not write during preview.
+		batch.Queue(`DELETE FROM room_name WHERE household_id=$1`, a.home)
+	}
 	corners := map[[2]int]uuid.UUID{}
 	node := func(x, y int) uuid.UUID {
 		key := [2]int{x, y}

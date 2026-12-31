@@ -41,6 +41,7 @@ func (s *Server) Router() http.Handler {
 	r.Use(s.protect)
 	if agentEnabled() {
 		r.Use(s.limitAgentReads)
+		r.Use(s.dotWakeEndpoint)
 	}
 	r.Use(s.guardDeployment)
 	r.Use(requireCsrfHeader)

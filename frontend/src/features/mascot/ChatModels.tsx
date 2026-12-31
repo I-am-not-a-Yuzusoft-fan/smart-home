@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Check, Cloud, Cpu, KeyRound } from 'lucide-react'
-import { getButlerModel, providerLabels, type ButlerModelStatus, type ModelProvider } from '../../api/client.ts'
+import { getButlerModel, providerLabels, selectModelVersion, type ButlerModelStatus, type ModelProvider } from '../../api/client.ts'
 
 export const catalog = {
   deepseek: ['deepseek-flash', 'deepseek-v4-pro'],
@@ -11,7 +11,14 @@ export type KeyProvider = keyof typeof catalog
 export const keyProviders = Object.keys(catalog) as KeyProvider[]
 export const modelChangeEvent = 'butler-keys-updated'
 
+export type DotLine = { user?: boolean; text: string; privateRevision?: number }
+type DotTranscript = { messages: DotLine[]; history: string[] }
+type Approval = { canvas: boolean; devices: boolean; session: number; dot?: DotTranscript }
 export type ChatRoute = {
+  dot?: DotTranscript & {
+    append: (line: DotLine) => void
+    remember: (text: string) => void
+  }
   target?: ButlerModelStatus
   direct: boolean
   canvas?: boolean
@@ -29,7 +36,7 @@ export function useChatModels(account?: string) {
   const [selection, setSelection] = useState<Selection>()
   const [failed, setFailed] = useState(false)
   const [revision, reload] = useState(0)
-  const [approval, setApproval] = useState<{ canvas: boolean; devices: boolean; session: number }>()
+  const [approval, setApproval] = useState<Approval>()
   const [review, setReview] = useState(false)
   useEffect(() => {
     let current = true
@@ -67,7 +74,7 @@ export function useChatModels(account?: string) {
     }
   }, [account, revision])
   const option = choices.find((o) => o.provider === selection?.provider)
-  const target = option && selection ? { ...option, model: selection.model } : undefined
+  const target = option && selection ? selectModelVersion(option, selection.model) : undefined
   function select(next: Selection) {
     if (!account) return
     const choice = { provider: next.provider, model: next.model }
@@ -82,7 +89,24 @@ export function useChatModels(account?: string) {
       setReview(true)
     }
   }
+  // Only text survives a tab switch. Approvals, tokens and open proposals
+  // stay in the tool view and are cancelled as soon as that view closes.
+  function updateDot(update: (prev: DotTranscript) => DotTranscript) {
+    setApproval((old) =>
+      old && old.session === approval?.session
+        ? { ...old, dot: update(old.dot ?? { messages: [], history: [] }) }
+        : old,
+    )
+  }
   const route: ChatRoute = {
+    dot: approval
+      ? {
+          messages: approval.dot?.messages ?? [],
+          history: approval.dot?.history ?? [],
+          append: (line) => updateDot((d) => ({ ...d, messages: [...d.messages.slice(-29), line] })),
+          remember: (text) => updateDot((d) => ({ ...d, history: [...d.history.slice(-3), text.slice(0, 500)] })),
+        }
+      : undefined,
     target,
     direct: !!approval,
     canvas: !!approval?.canvas,
@@ -137,8 +161,8 @@ export function ChatModels({
     )
   const label = providerLabels[target.provider]
   return (
-    <div className="shrink-0 border-b border-border-default px-3 py-2">
-      <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.65fr)_auto] gap-1.5">
+    <div data-chat-models="" className="shrink-0 border-b border-border-default px-3 py-2 max-[359px]:px-2">
+      <div className="grid grid-cols-[minmax(88px,1fr)_minmax(0,1.65fr)_auto] gap-1.5">
         <select
           className={control}
           aria-label="服务商"
@@ -160,14 +184,14 @@ export function ChatModels({
         <select
           className={control}
           aria-label="模型版本"
-          title={target.model}
+          title={target.model + (target.vision ? " · 支持识图" : " · 仅文字与几何")}
           disabled={disabled || review}
           value={target.model}
           onChange={(e) => select({ ...target, model: e.target.value })}
         >
           {versions(target).map((m) => (
             <option key={m} value={m}>
-              {m}
+              {m}{selectModelVersion(target, m).vision ? " · 识图" : ""}
             </option>
           ))}
         </select>
@@ -183,7 +207,7 @@ export function ChatModels({
             } else setReview(true)
           }}
           title={direct ? '关闭全程 AI，恢复本地处理' : '开启全程 AI，直接与所选模型对话'}
-          className="flex h-8 items-center gap-1 rounded-lg border border-border-default bg-bg-subtle px-2 text-xs font-medium text-text-secondary hover:text-accent aria-checked:border-accent aria-checked:bg-accent-soft aria-checked:text-accent disabled:opacity-60"
+          className="flex h-8 items-center gap-1 max-[359px]:[&>svg]:hidden rounded-lg border border-border-default bg-bg-subtle px-2 text-xs font-medium text-text-secondary hover:text-accent aria-checked:border-accent aria-checked:bg-accent-soft aria-checked:text-accent disabled:opacity-60"
         >
           {direct ? <Check size={13} /> : <Cloud size={13} />}全程 AI
         </button>
@@ -206,7 +230,7 @@ export function ChatModels({
                 <div className="rounded-lg border border-accent-border bg-accent-soft p-2 text-text-primary">
                   <strong>授权编辑本家庭的完整画布</strong>
                   <p>
-                    共享房间、墙体、门窗、家具、坐标、选中项和可用设备功能。绘制、摆放和修改直接保存，可在本页撤回。
+                    共享房间、墙体、门窗、家具、坐标、选中项、设备功能与可见设备的开关、亮度、色温、风速、音量、目标温度和开合读数。绘制、摆放和修改直接保存，可在本页撤回。
                   </p>
                 </div>
               )}

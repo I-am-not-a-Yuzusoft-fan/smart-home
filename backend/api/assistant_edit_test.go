@@ -115,3 +115,34 @@ func TestUnifiedModelProposals(t *testing.T) {
 		t.Fatal("parse changed inventory")
 	}
 }
+func TestUnifiedEditorSharesOneNumberingAndActualReadings(t *testing.T) {
+	a := agentSetup(t, "latest")
+	id := a.lamp(t)
+	const msg = `{"utterance":"打开阅读灯","direct":true,"fullEditor":true,"shareDevices":true,"expectedModel":"gpt-4.1-mini","expectedProvider":"openai","expectedPersonal":false,"allowExternalLLM":true,"canvas":{"rooms":[],"walls":[],"items":[{"name":"茶几","type":"茶几","key":"table","x":20,"y":40,"rotation":0},{"name":"阅读灯","type":"灯","key":"lamp","x":20,"y":40,"rotation":0}]}}`
+	reply := `{"edit":{"op":"control","item":2,"capability":"on","value":true}}`
+	a.withModel(t, func(raw string) string {
+		var model struct{ Messages []struct{ Content string } }
+		if json.Unmarshal([]byte(raw), &model) != nil || len(model.Messages) < 2 || strings.Contains(raw, id.String()) {
+			t.Fatal("invalid projection")
+		}
+		_, data, _ := strings.Cut(model.Messages[0].Content, "\ncanvas=")
+		var c struct {
+			Items []struct {
+				Index    int
+				Name     string
+				Readings map[string]any
+			}
+		}
+		if json.NewDecoder(strings.NewReader(data)).Decode(&c) != nil || len(c.Items) != 2 || c.Items[1].Index != 2 || c.Items[1].Readings["on"] != false || c.Items[0].Readings != nil || strings.Contains(data, `"ref":"d1"`) {
+			t.Error("device numbering or readings do not match the editor")
+		}
+		return reply
+	})
+	a.call(t, "POST", "/api/butler/parse", msg, 200)
+	reply = `{"edit":{"op":"control","item":1,"capability":"on","value":true}}`
+	a.call(t, "POST", "/api/butler/parse", msg, 422)
+	reply = `{"reply":"阅读灯已打开。"}`
+	if got := a.call(t, "POST", "/api/butler/parse", msg, 200); strings.Contains(got, "阅读灯已打开") || !strings.Contains(got, "未执行") {
+		t.Fatal("model claimed success without command")
+	}
+}

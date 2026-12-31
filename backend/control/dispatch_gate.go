@@ -62,10 +62,12 @@ func (h *Handler) checkDispatch(ctx context.Context, c Command, d commandItem, c
             AND r.status='running' AND (r.deadline_at IS NULL OR r.deadline_at>clock_timestamp())
             AND r.definition_snapshot->'_controlTargets'->>(i.id::text)=$6
           FOR SHARE OF r NOWAIT))
+        AND (NOT $10::boolean OR NOT EXISTS(
+          SELECT 1 FROM capability_state s WHERE s.item_id=i.id AND s.capability_key=$9))
         AND ($8::timestamptz IS NULL OR EXISTS(
           SELECT 1 FROM capability_state s WHERE s.item_id=i.id AND s.capability_key=$9 AND s.updated_at=$8))
     )`, c.ItemID, store.HouseholdFrom(ctx), claim.owner, c.CreatedBy, (h.timeout + finishTimeout).Milliseconds(),
-		d.stamp, runID, c.ExpectedUpdatedAt, c.CapabilityKey).Scan(&valid)
+		d.stamp, runID, c.ExpectedUpdatedAt, c.CapabilityKey, c.ExpectUnreported).Scan(&valid)
 	if ctx.Err() != nil || err != nil {
 		return &CommandError{"CONFLICT", "无法复核设备或场景，未下发"}
 	}

@@ -113,16 +113,16 @@ function Editor({ data, client, change, busy, item }: Actions & { item: AgentIte
 }
 
 const labels: Record<string, [string, string]> = {
-  on: ['电源', ''], brightness: ['亮度', '%'], volume: ['音量', '%'], target_temp: ['目标温度', ' ℃'],
+  on: ['电源', ''], speed: ['风速', ''], brightness: ['亮度', '%'], volume: ['音量', '%'], target_temp: ['目标温度', ' ℃'],
   position: ['开合度', '%'], color_temp: ['色温', ' K'], temperature: ['温度', ' ℃'], humidity: ['湿度', '%'],
   illuminance: ['照度', ' lx'], occupied: ['有人', ''], open: ['打开', ''], locked: ['上锁', ''],
   device_temperature: ['设备温度', ' ℃'], overheated: ['设备报告过热', ''], power_w: ['功率', ' W'],
 }
 
-function readText(r: Reading, zone: string) {
+export function readText(r: Reading, zone: string) {
   const [label, unit] = labels[r.key] ?? [r.key, '']
   const value = typeof r.value === 'number' ? r.value + unit : r.key === 'on' ? onText(r.value) : r.value ? '是' : '否'
-  const source = r.source === 'manual' ? '手动' : r.source === 'automation' ? '自动化' : r.source === 'timeout' ? '超时' : '设备'
+  const source = r.source === 'manual' ? '手动' : r.source === 'automation' ? '自动化' : r.source === 'timeout' ? '超时' : r.source === 'simulator' ? '仿真' : r.source === 'record' ? '记录' : '设备回读'
   return [label + ' ' + value, source, timeText(r.at, zone)].join(' · ')
 }
 

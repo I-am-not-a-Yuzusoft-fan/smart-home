@@ -11,6 +11,9 @@ describe('MascotDirector state machine', () => {
     expect(s1.mood).toBe('困惑')
     expect(s1.speaking).toBe(true)
 
+    expect(reduceMascot(s1, {type:'BUTLER_FINISHED'})).toMatchObject({speaking:false,bubble:null})
+    const alert = reduceMascot(s1, {type:'WS_DISCONNECTED'})
+    expect(reduceMascot(alert, {type:'BUTLER_FINISHED'})).toBe(alert)
     const s2 = reduceMascot(s1, { type: 'BUTLER_REPLY', mood: '惊讶', bubble: '高危批量操作需二次确认' })
     expect(s2.mood).toBe('惊讶')
     expect(s2.speaking).toBe(false)

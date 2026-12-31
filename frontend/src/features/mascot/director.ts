@@ -11,6 +11,7 @@ export type MascotState = {
 
 export type MascotEvent =
   | { type: 'BUTLER_THINKING' }
+  | { type: 'BUTLER_FINISHED' }
   | { type: 'BUTLER_REPLY'; mood: MascotMood; bubble: string }
   | { type: 'COMMAND_OK'; summary?: string }
   | { type: 'COMMAND_REJECTED'; reason?: string }
@@ -35,6 +36,10 @@ export function createInitialMascotState(): MascotState {
  */
 export function reduceMascot(state: MascotState, event: MascotEvent): MascotState {
   switch (event.type) {
+    case 'BUTLER_FINISHED':
+      // An import, undo, cancellation or pending review may return without a
+      // normal chat response. Preserve any later reply or connection alert.
+      return state.speaking ? { ...state, mood: '中性', speaking: false, bubble: null } : state
     case 'BUTLER_THINKING':
       return {
         ...state,

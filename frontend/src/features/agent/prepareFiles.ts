@@ -61,5 +61,5 @@ export async function prepareFiles(files: File[], prompt: string, version: numbe
     task.draft.items = visual.objects
     task.summary += ' 根据轮廓识别到 ' + visual.objects.length + ' 件候选家具，请核对类型和位置。'
   }
-  return task
+  return { ...task, visual }
 }

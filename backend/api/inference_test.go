@@ -68,18 +68,31 @@ func TestInferenceReadThenPropose(t *testing.T) {
 		if calls == 1 {
 			return `{"tool":"read","index":1}`
 		}
-		if !strings.Contains(payload, "observation") {
-			t.Error("no tool result")
+		var request struct{ Messages []struct{ Content string } }
+		if err := json.Unmarshal([]byte(payload), &request); err != nil || len(request.Messages) < 2 {
+			t.Fatal("bad provider envelope")
+		}
+		content := request.Messages[1].Content
+		if calls == 2 {
+			if !strings.Contains(content, `"observation"`) || !strings.Contains(content, `"on":false`) {
+				t.Error("no tool result in observation")
+			}
+		} else if strings.Contains(content, `"observation"`) || strings.Contains(content, `"inventory"`) || strings.Contains(request.Messages[0].Content, `"tool":"switch"`) {
+			t.Error("request without inventory still exposed observations or switch protocol")
 		}
 		return `{"tool":"switch","index":1,"on":true}`
 	})
 	a.call(t, "PUT", "/api/agent/tools", `{"enabled":true,"dot":true,"inventory":true,"control":true}`, 200)
 	input := strings.Replace(dotTask, `"consent"`, `"inventory":true,"consent"`, 1)
+	input = strings.Replace(input, "明晚提醒我去上课", "请打开阅读灯", 1)
 	got := a.call(t, "POST", infer, input, 200)
 	if calls != 2 || !strings.Contains(got, id.String()) || strings.Contains(got, "token") {
 		t.Fatal("wrong tool proposal")
 	}
 	a.call(t, "POST", infer, dotTask, 403)
+	if calls != 3 {
+		t.Fatal("unexpected retry or missing restricted proposal")
+	}
 }
 func TestInferenceRevocationDuringSlowCall(t *testing.T) {
 	a := agentSetup(t, "latest")
@@ -224,4 +237,63 @@ func TestInferenceMicroIsolation(t *testing.T) {
 		t.Fatalf("unexpected calls/peak: %d/%d", calls.Load(), peak.Load())
 	}
 	t.Logf("3 households, 12 accounts, 24 tasks with 20 ms fixture: peak %d, elapsed %v", peak.Load(), time.Since(start))
+}
+func TestDotReadSharesOnlyRequestedScalarState(t *testing.T) {
+	a := agentSetup(t, "latest")
+	id := a.lamp(t)
+	a.fixture(t, `INSERT INTO capability_state(item_id,capability_key,value,source,updated_at)
+ VALUES($1,'brightness','63','manual',now()),($1,'color_temp','4101','timeout',now()),($1,'private','"private-reading"','manual',now())`, id)
+	a.call(t, "PUT", "/api/agent/tools", `{"enabled":true,"dot":true,"inventory":true}`, 200)
+	calls := 0
+	a.withModel(t, func(body string) string {
+		calls++
+		var request struct{ Messages []struct{ Content string } }
+		if err := json.Unmarshal([]byte(body), &request); err != nil || len(request.Messages) < 2 {
+			t.Fatal("invalid payload")
+		}
+		data := request.Messages[1].Content
+		if strings.Contains(data, "private-reading") || strings.Contains(data, "4101") || strings.Contains(data, id.String()) {
+			t.Error("private, expired or identifying state disclosed")
+		}
+		if calls == 1 {
+			if strings.Contains(data, `"brightness":63`) {
+				t.Error("broadcast before tool read")
+			}
+			return `{"tool":"read","index":1}`
+		}
+		if !strings.Contains(data, `"brightness":63`) || !strings.Contains(data, `"on":false`) {
+			t.Error("missing brightness or switch")
+		}
+		return `{"tool":"reply","text":"阅读灯当前关闭，亮度 63%。"}`
+	})
+	in := strings.Replace(dotTask, `"consent"`, `"inventory":true,"consent"`, 1)
+	in = strings.Replace(in, "明晚提醒我去上课", "阅读灯现在是什么状态，亮度多少？", 1)
+	if got := a.call(t, "POST", infer, in, 200); calls != 2 || !strings.Contains(got, "63%") {
+		t.Fatal("missing observed reply")
+	}
+}
+func TestDotRefusesInstantSwitchForDeferredRequest(t *testing.T) {
+	a := agentSetup(t, "latest")
+	a.lamp(t)
+	a.withModel(t, func(string) string { return `{"tool":"switch","index":1,"on":true}` })
+	a.call(t, "PUT", "/api/agent/tools", `{"enabled":true,"dot":true,"inventory":true,"control":true}`, 200)
+	input := strings.Replace(dotTask, `"consent"`, `"inventory":true,"consent"`, 1)
+	for _, prompt := range []string{"17:00打开阅读灯", "五分钟后开灯", "帮我每天9:00关灯", "明晚提醒我去关灯", "不要开阅读灯", "晚上八点打开灯", "如果回家时开灯会亮吗？"} {
+		got := a.call(t, "POST", infer, strings.Replace(input, "明晚提醒我去上课", prompt, 1), 200)
+		if !strings.Contains(got, `"tool":"reply"`) || strings.Contains(got, "itemId") {
+			t.Errorf("%s 被替换为即时设备控制", prompt)
+		}
+	}
+}
+
+func TestInferenceNormalizesPlainReversedWallsWithoutSecondCall(t *testing.T) {
+	a := agentSetup(t, "latest")
+	calls := 0
+	a.withModel(t, func(string) string { calls++; return misalignedVisionPlan })
+	a.call(t, "PUT", "/api/agent/tools", `{"enabled":true,"trace":true}`, 200)
+	input := strings.Replace(dotTask, `"mode":"dot"`, `"mode":"agent","draft":{"automatic":true,"version":1,"walls":[]}`, 1)
+	got := a.call(t, "POST", infer, input, 200)
+	if calls != 1 || !strings.Contains(got, `"ax":0,"ay":240,"bx":330,"by":240`) {
+		t.Fatal("reverse endpoints cost an extra model call or were lost")
+	}
 }

@@ -10,6 +10,7 @@ export default function InferenceReview({
   data,
   busy,
   onCancel,
+  onStop,
   onSubmit,
 }: {
   target?: ButlerModelStatus
@@ -17,6 +18,7 @@ export default function InferenceReview({
   data: Dashboard
   busy: boolean
   onCancel: () => void
+  onStop?: () => void
   onSubmit: (v: InferenceInput) => void
 }) {
   const [share, setShare] = useState<Share>({})
@@ -80,7 +82,7 @@ export default function InferenceReview({
           ))}
         {!draft &&
           data.tools.inventory &&
-          choice('inventory', '附上可见物品的名称、类型、房间，允许查询单件状态、坐标与更新时间')}
+          choice('inventory', '附上可见物品的名称、类型、房间，允许查询单件开关、亮度等状态、坐标与更新时间')}
         {!draft &&
           mode === 'dot' &&
           data.tools.memory &&
@@ -100,8 +102,8 @@ export default function InferenceReview({
         <p>明确要求的绘制和移动会直接应用到编辑器，可聊天撤回。设备控制、记忆和提醒仍需确认。</p>
       </div>
       <div className="grid shrink-0 grid-cols-2 gap-2">
-        <Button size="sm" onClick={onCancel} disabled={busy}>
-          返回编辑
+        <Button size="sm" onClick={onStop ?? onCancel} disabled={busy && !onStop}>
+          {onStop ? '停止生成' : '返回编辑'}
         </Button>
         <Button
           size="sm"

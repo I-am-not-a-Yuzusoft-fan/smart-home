@@ -45,23 +45,6 @@ func upsertCornerTx(ctx context.Context, tx pgx.Tx, hh pgtype.UUID, x, y float64
 	return id, err
 }
 
-// Removing a room contour must immediately invalidate grants. Keep historical
-// room labels for undo, but never transfer device rights to a replacement room.
-func geometryChanged(ctx context.Context, tx pgx.Tx, hh pgtype.UUID) (int64, error) {
-	rings, err := namedRings(ctx, tx)
-	if err != nil {
-		return 0, err
-	}
-	hashes := make([]string, 0, len(rings))
-	for _, ring := range rings {
-		hashes = append(hashes, ring.Hash)
-	}
-	if _, err = tx.Exec(ctx, `UPDATE item SET room_hash=NULL,updated_at=now()
- WHERE household_id=$1 AND room_hash IS NOT NULL AND NOT (room_hash=ANY($2::text[]))`, hh, hashes); err != nil {
-		return 0, err
-	}
-	return bumpPlanVersionTx(ctx, tx, hh)
-}
 func bumpPlanVersionTx(ctx context.Context, tx pgx.Tx, hh pgtype.UUID) (int64, error) {
 	var v int64
 	err := tx.QueryRow(ctx, `
@@ -166,6 +149,9 @@ func (p *PGPlan) CreateWall(ctx context.Context, in WallInput) (bool, error) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := beforeWallChange(ctx, tx, hh); err != nil {
+		return false, err
+	}
 	// 两个端点固定按 (x, y) 顺序 upsert，避免并发画反向墙死锁。
 	firstX, firstY := in.AX, in.AY
 	secondX, secondY := in.BX, in.BY
@@ -228,6 +214,9 @@ func (p *PGPlan) UpdateWall(ctx context.Context, id openapi_types.UUID, in WallI
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := beforeWallChange(ctx, tx, hh); err != nil {
+		return err
+	}
 	var exists pgtype.UUID
 	if err := tx.QueryRow(ctx, `SELECT id FROM wall WHERE id = $1 AND household_id = $2`, pgtype.UUID{Bytes: id, Valid: true}, hh).Scan(&exists); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -321,6 +310,9 @@ func (p *PGPlan) DeleteWall(ctx context.Context, id openapi_types.UUID) (int64, 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := beforeWallChange(ctx, tx, hh); err != nil {
+		return 0, err
+	}
 	tag, err := tx.Exec(ctx, `DELETE FROM wall WHERE id = $1 AND household_id = $2`, pgUUID(id), hh)
 	if err != nil {
 		return 0, err
@@ -329,7 +321,7 @@ func (p *PGPlan) DeleteWall(ctx context.Context, id openapi_types.UUID) (int64, 
 		return 0, err
 	}
 	if tag.RowsAffected() > 0 {
-		if _, err := geometryChanged(ctx, tx, hh); err != nil {
+		if _, err := geometryChanged(ctx, tx, hh, id); err != nil {
 			return 0, fmt.Errorf("递增版本号: %w", err)
 		}
 	}
@@ -372,6 +364,9 @@ func (p *PGPlan) ReplacePlan(ctx context.Context, version int64, walls []WallSna
 		return ErrPlanConflict
 	}
 
+	if err := beforeWallChange(ctx, tx, hh); err != nil {
+		return err
+	}
 	type plannedWall struct {
 		id        *string
 		a, b      pgtype.UUID
@@ -415,11 +410,13 @@ func (p *PGPlan) ReplacePlan(ctx context.Context, version int64, walls []WallSna
 			keep[*w.id] = true
 		}
 	}
+	var removed []openapi_types.UUID
 	for _, id := range existing {
 		key := uuidString(id)
 		if keep[key] {
 			continue
 		}
+		removed = append(removed, apiUUID(id))
 		if _, err := tx.Exec(ctx, `DELETE FROM wall WHERE id = $1 AND household_id = $2`, id, hh); err != nil {
 			return fmt.Errorf("删除多余墙: %w", err)
 		}
@@ -459,7 +456,7 @@ func (p *PGPlan) ReplacePlan(ctx context.Context, version int64, walls []WallSna
 	if err := deleteOrphanCornersTx(ctx, tx, hh); err != nil {
 		return fmt.Errorf("清理孤立端点: %w", err)
 	}
-	if _, err := geometryChanged(ctx, tx, hh); err != nil {
+	if _, err := geometryChanged(ctx, tx, hh, removed...); err != nil {
 		return fmt.Errorf("递增版本号: %w", err)
 	}
 	return tx.Commit(ctx)

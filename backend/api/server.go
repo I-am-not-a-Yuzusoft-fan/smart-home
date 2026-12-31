@@ -53,7 +53,9 @@ var ErrAccountNotFound = errors.New("账号不存在")
 
 // Server 实现契约里的全部 handler。
 type Server struct {
-	edits sync.Map // household ID -> *editSessions
+	edits                      sync.Map // household ID -> *editSessions
+	dotRunMu                   sync.Mutex
+	wakeMinute, wakeActivation int64 // Protected by dotRunMu.
 	gen.Unimplemented
 
 	accounts           AccountStore

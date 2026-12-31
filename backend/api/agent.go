@@ -25,7 +25,7 @@ func agentEnabled() bool {
 }
 
 func agentReadPath(path string) bool {
-	if path == "/api/agent" || path == "/api/agent/tick" {
+	if path == "/api/agent" || path == "/api/agent/tick" || path == "/api/agent/dot/routines" || path == "/api/agent/skills" || path == "/api/agent/checkup" {
 		return true
 	}
 	id, ok := strings.CutPrefix(path, "/api/agent/insights/")
@@ -62,6 +62,8 @@ func (s *Server) registerAgent(r chi.Router) {
 	}
 	r.Get("/api/agent", s.agent((*agentRequest).dashboard))
 	r.Get("/api/agent/tick", s.agent((*agentRequest).tick))
+	r.Get("/api/agent/skills", s.agent((*agentRequest).skills))
+	r.Get("/api/agent/checkup", s.agent((*agentRequest).checkup))
 	r.Get("/api/agent/insights/{id}", s.agent((*agentRequest).insights))
 	r.Post("/api/agent/memory/{id}/respond", s.agent((*agentRequest).respond))
 	r.Post("/api/agent/preview", s.agent((*agentRequest).previewLight))
@@ -71,6 +73,7 @@ func (s *Server) registerAgent(r chi.Router) {
 	r.Post("/api/agent/plan", s.agent((*agentRequest).applyPlan))
 	r.Post("/api/agent/infer", s.infer)
 	r.Post("/api/agent/dot", s.agent((*agentRequest).dotEdit))
+	r.Get("/api/agent/dot/routines", s.agent((*agentRequest).routineList))
 	r.Post("/api/agent/dot/routines", s.agent((*agentRequest).routine))
 	r.Post("/api/agent/dot/switch", s.agent((*agentRequest).dotSwitch))
 	r.Put("/api/agent/tools", s.agent((*agentRequest).setTools))
@@ -222,7 +225,8 @@ func (s *Server) agent(fn func(*agentRequest) (any, error)) http.HandlerFunc {
 				}
 				return nil
 			}
-			if _, err = s.commands.Handle(r.Context(), *a.command); err != nil {
+			receipt, dispatchErr := s.dispatchChecked(r.Context(), *command)
+			if err := dispatchErr; err != nil {
 				var ce *control.CommandError
 				if errors.Is(err, control.ErrForbidden) {
 					writeError(w, 403, gen.FORBIDDEN, "当前权限无法执行，请刷新并核对授权。")
@@ -233,6 +237,7 @@ func (s *Server) agent(fn func(*agentRequest) (any, error)) http.HandlerFunc {
 				}
 				return
 			}
+			result = map[string]any{"status": receipt.Status, "requestId": receipt.RequestID, "value": receipt.Value, "verified": receipt.Verified}
 		}
 		writeJSON(w, 200, result)
 	}
@@ -361,8 +366,10 @@ func (a *agentRequest) setTools() (any, error) {
 		}
 		a.entries = kept
 	}
+	// The release trigger disables the profile but leaves its previous
+	// per-tool flags intact. A fresh opt-in must not republish old jobs.
 	for n := range a.routines {
-		if !tools.Enabled || !tools.Dot || !tools.Inventory || !tools.Schedule || (a.routines[n].Physical && !tools.Physical) {
+		if !a.tools.Enabled || !tools.Enabled || !tools.Dot || !tools.Inventory || !tools.Schedule || (a.routines[n].Physical && !tools.Physical) {
 			a.routines[n].Paused = true
 		}
 	}

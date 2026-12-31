@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { readBundle, widthFrom, combine } from './importDraft.ts'
 import { interpret, schedule } from './intent.ts'
-import { repair, compareGeometry, edges } from './vision.ts'
+import { repair, compareGeometry, edges, correlateWalls } from './vision.ts'
 import type { AgentItem, Dashboard } from './client.ts'
 import { toggleGrant } from './AgentPermissions.tsx'
 
@@ -84,6 +84,7 @@ describe('Agent 导入', () => {
       cutoff: 100,
       repairs: 0,
       hints: 0,
+      support: 2,
     }
     expect(combine(1, data, v).draft.items?.map((p) => p.y)).toEqual([0, 150])
   })
@@ -137,4 +138,23 @@ describe('Dot', () => {
       expect(toggleGrant(grants, grant, false).physical).toBe(false)
     expect(toggleGrant(grants, 'trace', false).import).toBe(false)
   })
+})
+
+it('模型多画隔墙时以重复识别一致的原图修正，不覆盖不可靠结果和不一致的外框', () => {
+  const mistaken = [...rectangle, { ax: 150, ay: 0, bx: 150, by: 150, thickness: 10, openings: [] }]
+  const pixels = { walls: rectangle, support: 2, hints: 0, repairs: 0 }
+  expect(correlateWalls(mistaken, pixels)).toBe('correct')
+  expect(correlateWalls(rectangle, pixels)).toBe('match')
+  expect(correlateWalls(mistaken, { ...pixels, support: 1 })).toBe('unclear')
+  expect(correlateWalls(mistaken, { ...pixels, hints: 5 })).toBe('unclear')
+  const taller = rectangle.map(w => ({...w,ay:w.ay*2,by:w.by*2}))
+  expect(correlateWalls(mistaken, { ...pixels, walls: taller })).toBe('unclear')
+  const many = [50,100,150,200,250].map(ax => ({ ax, ay:0, bx:ax, by:150, thickness:10, openings:[] }))
+  expect(correlateWalls([...rectangle, ...many], pixels)).toBe('unclear')
+  const door = { kind: 'door' as const, offset: 10, width: 80 }
+  const withDoor = mistaken.map((w,i) => i===0 ? {...w,openings:[door]} : w)
+  expect(correlateWalls(withDoor, pixels)).toBe('unclear')
+  const at = (offset: number) => rectangle.map((w,i) => i===0 ? {...w,openings:[{...door,offset}]} : w)
+  expect(correlateWalls(at(12), { ...pixels, walls: at(10) })).toBe('match')
+  expect(correlateWalls(at(30), { ...pixels, walls: at(10) })).toBe('correct')
 })

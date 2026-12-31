@@ -7,8 +7,8 @@ import DecisionActions from './DecisionActions'
 export function RoutineSummary({ routine: r }: { routine: Routine }) {
   return (
     <div className="space-y-2 text-xs">
-      <header className="flex items-center gap-1.5 font-semibold">
-        <Clock3 size={15} />
+      <header className="flex items-center gap-1.5 break-all font-semibold">
+        <Clock3 size={15} className="shrink-0" />
         {r.title}
       </header>
       <p className="text-text-secondary">
@@ -38,12 +38,13 @@ type Props = {
   busy: boolean
   onPause: (r: Routine) => void
   onDelete: (r: Routine) => void
-  onEdit: (r: Routine) => void
+  onEdit?: (r: Routine) => void
+  onRestore?: (r: Routine) => void
   onRefresh: () => void
 }
-export function RoutineList({ routines, busy, onPause, onDelete, onEdit, onRefresh }: Props) {
+export function RoutineList({ routines, busy, onPause, onDelete, onEdit, onRefresh, onRestore }: Props) {
   const [remove, setRemove] = useState<string>()
-  const btn = 'rounded-md border border-border-default px-2 py-1 hover:bg-bg-subtle disabled:opacity-40'
+  const btn = 'min-h-8 rounded-md border border-border-default px-2 py-1 hover:bg-bg-subtle disabled:opacity-40'
   return (
     <div className="space-y-3 text-xs">
       <div className="flex items-center justify-between">
@@ -59,7 +60,11 @@ export function RoutineList({ routines, busy, onPause, onDelete, onEdit, onRefre
         <section className="space-y-2 rounded-lg border border-border-default bg-bg-app p-3" key={r.id}>
           <div className="flex items-center justify-between">
             <span className="font-medium">
-              {r.paused ? '已暂停' : r.repeat === 'once' && r.lastDate ? '单次任务' : '已发布'}
+              {r.paused
+                ? '已暂停'
+                : r.repeat === 'once' && r.status === 'ok' && r.completed === r.actions.length
+                  ? '已完成'
+                  : '已发布'}
             </span>
           </div>
           <RoutineSummary routine={r} />
@@ -92,9 +97,11 @@ export function RoutineList({ routines, busy, onPause, onDelete, onEdit, onRefre
                   暂停任务
                 </button>
               )}
-              <button type="button" className={btn} disabled={busy} onClick={() => onEdit(r)}>
-                {r.paused ? '核对并恢复' : '修改任务'}
-              </button>
+              {onEdit || (r.paused && onRestore) ? (
+                <button type="button" className={btn} disabled={busy} onClick={() => (onEdit ?? onRestore)?.(r)}>
+                  {r.paused ? '核对并恢复' : '修改任务'}
+                </button>
+              ) : null}
               <button type="button" className={btn} disabled={busy} onClick={() => setRemove(r.id)}>
                 删除任务
               </button>

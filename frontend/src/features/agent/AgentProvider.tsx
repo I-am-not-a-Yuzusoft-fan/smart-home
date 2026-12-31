@@ -44,6 +44,7 @@ export type Workspace = {
   selectedWalls?: string[]
   selectedItems?: string[]
   inspect: (id: string) => void
+  openSchedules?: () => void
   onApplied: (uncertain?: boolean, moved?: boolean) => Promise<void>
 }
 type Props = Workspace & { children: ReactNode; enabled: boolean }

@@ -321,9 +321,17 @@ func requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
+	return decodeBoundedJSON(w, r, dst, 64<<10)
+}
+func decodeBoundedJSON(w http.ResponseWriter, r *http.Request, dst any, limit int64) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
+		var overflow *http.MaxBytesError
+		if errors.As(err, &overflow) {
+			writeError(w, http.StatusRequestEntityTooLarge, gen.VALIDATIONFAILED, "请求内容过大，请减少附带内容后再试。")
+			return false
+		}
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, decodeErrorMessage(err))
 		return false
 	}

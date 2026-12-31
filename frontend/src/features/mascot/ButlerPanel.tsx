@@ -1,3 +1,5 @@
+import SkillPicker from '../agent/SkillPicker.tsx'
+import { isHomeCheck } from '../agent/client.ts'
 import DecisionActions from '../agent/DecisionActions.tsx'
 import EditorToolbar from '../agent/EditorToolbar.tsx'
 import { editorSession, type Attachment, type EditorReview } from '../agent/editorActions.ts'
@@ -71,6 +73,7 @@ function getConversationId(scope: string) {
 }
 
 type ChatMessage = {
+  privateRevision?: number
   id: string
   role: 'user' | 'assistant'
   text: string
@@ -144,6 +147,22 @@ export default function ButlerPanel({
   const { route } = models
   const [tool, setTool] = useState<'trace' | 'memory'>()
   const editorOpen = open && !!scope && mode === 'ai'
+  // The popover defers outside-click handling until after the click. A rejected
+  // scene review has already unmounted its button by then, so remember the
+  // original event instead of relying on a detached element's ancestors.
+  const scenePointer = useRef<Event | null>(null)
+  const keepScenesOpen = open && !!scope && !restricted
+  useEffect(() => {
+    if (!keepScenesOpen) return
+    const capture = (event: PointerEvent) => {
+      scenePointer.current = event.target instanceof Element && event.target.closest('[data-dot-routines]') ? event : null
+    }
+    document.addEventListener('pointerdown', capture, true)
+    return () => {
+      scenePointer.current = null
+      document.removeEventListener('pointerdown', capture, true)
+    }
+  }, [keepScenesOpen])
   const controller = useRef<AbortController | null>(null)
   const [reviewEdit, setReviewEdit] = useState<EditorReview & { session: number; prompt: string }>()
   const confirmingEdit = useRef(false)
@@ -252,7 +271,7 @@ export default function ButlerPanel({
 
   useEffect(() => {
     try {
-      sessionStorage.setItem(chatKey(storageScope), JSON.stringify(transcript(messages)))
+      sessionStorage.setItem(chatKey(storageScope), JSON.stringify(transcript(messages.filter(m => m.privateRevision === undefined))))
     } catch {
       // ignore quota errors
     }
@@ -298,7 +317,8 @@ export default function ButlerPanel({
     if (!text || inFlight.current || sending || executingId || (reviewEdit && !revising) || confirmingEdit.current)
       return
     if (models.review) return
-    const direct = route.direct && canUseModel
+    const checkHome = !revising && !attachments && !clarifyItemId && !!scope && isHomeCheck(text)
+    const direct = route.direct && canUseModel && !checkHome
     if (direct && (!route.target?.configured || clarifyItemId || approvedQuestion)) {
       toast.error('请在全程 AI 中重新输入问题。')
       return
@@ -336,6 +356,17 @@ export default function ButlerPanel({
       controller.current?.abort()
       const task = new AbortController()
       controller.current = task
+      if (checkHome && scope) {
+        const report = await scope.client.checkup(task.signal)
+        if (!task.signal.aborted) {
+          setMessages(prev => [...prev, {
+            id: randomId(), role: 'assistant', text: report.text,
+            createdAt: Date.now(), privateRevision: report.revision,
+          }])
+          onMascotEvent({ type: 'BUTLER_REPLY', mood: '中性', bubble: '已完成只读检查，请在聊天中核对。' })
+        }
+        return
+      }
       const full = !!(direct && route.canvas && scope?.user.role === 'admin')
       const editor = scope && scope.user.role === 'admin' ? editorSession(scope, task.signal, full) : undefined
       if (editor && scope && attachments) {
@@ -445,6 +476,7 @@ export default function ButlerPanel({
       ])
       onMascotEvent({ type: 'COMMAND_REJECTED', reason: msg })
     } finally {
+      onMascotEvent({ type: 'BUTLER_FINISHED' })
       waitingModel.current = null
       inFlight.current = false
       setSending(false)
@@ -528,10 +560,13 @@ export default function ButlerPanel({
     <PopoverContent
       aria-label="智能管家对话"
       onInteractOutside={(e) => {
-        if (editorOpen && e.target instanceof Element && e.target.closest('main[data-agent-canvas]')) e.preventDefault()
+        if (scenePointer.current === e.detail.originalEvent ||
+          (e.target instanceof Element && ((editorOpen && e.target.closest('main[data-agent-canvas]')) ||
+            (keepScenesOpen && e.target.closest('[data-dot-routines]'))))) e.preventDefault()
       }}
       side={layout.side}
-      sideOffset={layout.sideOffset}
+      sideOffset={scope && !restricted && !minimized ? layout.chatOffset : layout.sideOffset}
+      data-expanded-chat={scope && !restricted && !minimized ? "" : undefined}
       collisionPadding={layout.collisionPadding}
       updatePositionStrategy="always"
       onOpenAutoFocus={(e) => {
@@ -545,7 +580,7 @@ export default function ButlerPanel({
       style={{
         backdropFilter: 'blur(var(--glass-blur, 14px))',
         translate: offset.x + 'px ' + offset.y + 'px',
-        width: scope ? 'min(400px, calc(100vw - 24px))' : layout.width,
+        width: scope && !restricted && !minimized ? layout.chatWidth : layout.width,
         height: minimized
           ? 'auto'
           : scope
@@ -636,7 +671,7 @@ export default function ButlerPanel({
                 className="flex h-7 items-center gap-1 rounded-md border border-border-default bg-bg-app px-1.5 text-[11px] text-text-secondary hover:bg-bg-subtle"
               >
                 {importing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FolderUp className="h-3.5 w-3.5" />}
-                {importing ? '导入中' : 'Live2D'}
+                <span className="max-[359px]:hidden">{importing ? '导入中' : 'Live2D'}</span>
               </button>
               <input
                 ref={folderInputRef}
@@ -735,7 +770,7 @@ export default function ButlerPanel({
         </nav>
       )}
 
-      <div inert={models.review} className={'flex min-h-0 flex-1 flex-col ' + (models.review ? 'opacity-20' : '')}>
+      <div data-chat-body="" inert={models.review} className={'flex min-h-0 flex-1 flex-col ' + (models.review ? 'opacity-20' : '')}>
         {scope && (mode === 'dot' || tool) ? (
           <Suspense fallback={<p className="p-4 text-sm">正在打开助手…</p>}>
             <AgentPanel
@@ -873,7 +908,7 @@ export default function ButlerPanel({
                     </div>
                   ) : null}
 
-                  {messages.map((msg) => {
+                  {messages.filter(m => m.privateRevision === undefined || m.privateRevision === scope?.tick?.revision).map((msg) => {
                     const pr = msg.parseResult
                     const blocked =
                       pr?.status === 'confirm' && !msg.executed && !msg.cancelled
@@ -1189,6 +1224,7 @@ export default function ButlerPanel({
                 {scope?.user.role === 'admin' && !reviewEdit && (
                   <div className="shrink-0 border-t border-border-default px-2 pt-1">
                     <EditorToolbar
+                      key={[route.session, route.target?.provider, route.target?.model, route.target?.personal].join('/')}
                       scope={scope}
                       route={route}
                       input={input}
@@ -1208,6 +1244,10 @@ export default function ButlerPanel({
                   className="shrink-0 space-y-1.5 border-t border-border-default bg-bg-surface p-2.5"
                 >
                   <div className="flex items-center justify-between gap-1 text-[11px] text-text-secondary">
+                    {scope && !restricted && (
+                      <SkillPicker mode="agent" client={scope.client} disabled={sending || !!executingId || !!pending || models.review}
+                        direct={route.direct} onChoose={setInput} check={() => void sendUtterance('离家检查')} />
+                    )}
                     <span className="truncate">
                       {route.direct
                         ? route.canvas

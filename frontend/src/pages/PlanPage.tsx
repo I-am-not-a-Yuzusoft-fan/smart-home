@@ -2044,6 +2044,11 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       selected={selectedItem}
       canEdit={!editBusy && user.role === 'admin'}
       inspect={(id) => { setWorkspaceMode('edit'); selectFromList(id) }}
+      openSchedules={() => {
+        setRightTab('modes')
+        setRightOpen(true)
+        if (window.innerWidth < 1280) setLeftOpen(false)
+      }}
       canUndo={!!history.agentUndo}
       undoAgent={async () => !!(await restore('undo', true))}
       user={user}

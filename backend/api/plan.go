@@ -231,6 +231,7 @@ func (s *Server) CreateWall(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "保存失败")
 		return
 	}
+	s.invalidateButlerWhitelist()
 	if !created {
 		// 幂等：这面墙本来就在。前端靠这个头提示「这面墙已经存在」并选中它。
 		w.Header().Set("X-Wall-Existing", "1")
@@ -319,6 +320,7 @@ func (s *Server) UpdateWall(w http.ResponseWriter, r *http.Request, wallID opena
 	ctx := r.Context()
 	switch err := s.plan.UpdateWall(ctx, wallID, in); {
 	case err == nil:
+		s.invalidateButlerWhitelist()
 	case errors.Is(err, ErrWallNotFound):
 		writeError(w, http.StatusNotFound, gen.NOTFOUND, "没有这面墙")
 		return
@@ -351,6 +353,7 @@ func (s *Server) DeleteWall(w http.ResponseWriter, r *http.Request, wallID opena
 		writeError(w, http.StatusNotFound, gen.NOTFOUND, "没有这面墙")
 		return
 	}
+	s.invalidateButlerWhitelist()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -486,11 +489,23 @@ func derivePlan(corners []PlanCorner, walls []PlanWall) (control.Result, []opena
 	for _, i := range derived.OpenIndices {
 		open[i] = true
 	}
+	source := make([]int, len(edges))
 	openIDs := make([]openapi_types.UUID, 0)
 	for i, wall := range walls {
+		for n := starts[i]; n < starts[i+1]; n++ {
+			source[n] = i
+		}
 		if !slices.Contains(open[starts[i]:starts[i+1]], false) {
 			openIDs = append(openIDs, wall.ID)
 		}
+	}
+	// Convert arc samples back to indices in the persisted wall list.
+	for i := range derived.Rings {
+		ids := derived.Rings[i].WallIndices
+		for j, idx := range ids {
+			ids[j] = source[idx]
+		}
+		derived.Rings[i].WallIndices = slices.Compact(ids)
 	}
 	return derived, openIDs
 }
@@ -527,13 +542,27 @@ func (s *Server) readPlan(ctx context.Context) (gen.Plan, error) {
 		named[n.Hash] = n
 	}
 
+	// Determine exclusivity on the server. A single persisted wall may be
+	// subdivided between multiple faces, or sampled into several arc segments.
+	owners := make([]int, len(walls))
+	for _, ring := range derived.Rings {
+		for _, idx := range ring.WallIndices {
+			owners[idx]++
+		}
+	}
 	plan.Rooms = make([]gen.Room, 0, len(derived.Rings))
 	for _, ring := range derived.Rings {
 		pts := make([]gen.PlanPoint, 0, len(ring.Points))
 		for _, p := range ring.Points {
 			pts = append(pts, gen.PlanPoint{X: p.X, Y: p.Y})
 		}
-		room := gen.Room{Hash: ring.Hash, Ring: pts, AreaM2: ring.AreaM2}
+		exclusive := make([]openapi_types.UUID, 0, len(ring.WallIndices))
+		for _, idx := range ring.WallIndices {
+			if owners[idx] == 1 {
+				exclusive = append(exclusive, walls[idx].ID)
+			}
+		}
+		room := gen.Room{Hash: ring.Hash, Ring: pts, AreaM2: ring.AreaM2, RemovableWallIds: &exclusive}
 		if n, ok := named[ring.Hash]; ok {
 			name := n.Name
 			room.Name = &name
@@ -588,6 +617,11 @@ func (s *Server) readPlan(ctx context.Context) (gen.Plan, error) {
 	live := make(map[string]struct{}, len(derived.Rings))
 	for _, ring := range derived.Rings {
 		live[ring.Hash] = struct{}{}
+	}
+	// A legacy empty drawing may still contain names. Never offer them as
+	// reusable room settings or let them block a new drawing.
+	if len(walls) == 0 {
+		names = nil
 	}
 	plan.StaleRooms = make([]gen.StaleRoom, 0, len(names))
 	for _, n := range names {
@@ -768,6 +802,7 @@ func (s *Server) ReplacePlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.invalidateButlerWhitelist()
 	plan, err := s.readPlan(r.Context())
 	if err != nil {
 		s.log.Error("替换后读取户型失败", "err", err)

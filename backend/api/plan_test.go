@@ -21,8 +21,9 @@ type planRoom struct {
 		X float64 `json:"x"`
 		Y float64 `json:"y"`
 	} `json:"ring"`
-	Name *string `json:"name"`
-	Kind *string `json:"kind"`
+	Name             *string  `json:"name"`
+	Kind             *string  `json:"kind"`
+	RemovableWallIDs []string `json:"removableWallIds"`
 }
 
 type planBody struct {

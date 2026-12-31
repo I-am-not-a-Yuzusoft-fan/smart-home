@@ -1474,6 +1474,10 @@ components:
       properties:
         provider: { type: string }
         vision: { type: boolean }
+        visionModels:
+          type: array
+          description: 当前供应商允许单次识图外发的模型版本。切换模型后按所选版本重新判断。
+          items: { type: string }
         model: { type: string }
         configured: { type: boolean }
         personal: { type: boolean }
@@ -1543,6 +1547,9 @@ components:
           type: string
           enum: [ok]
         value: {}
+        verified:
+          type: string
+          description: 助手核对提交回执和当前状态后的来源，simulator 表示仿真，device 表示驱动回读，demo 表示演示。
     CommandLog:
       type: object
       required: [id, requestId, status, source, createdAt]
@@ -1918,6 +1925,12 @@ components:
         hash:
           type: string
           description: 多边形顶点规范化后的哈希，房间命名的键
+        removableWallIds:
+          type: array
+          description: 只围合本房间的墙体，排除与相邻房间共用的墙体
+          items:
+            type: string
+            format: uuid
         ring:
           type: array
           description: 闭合多边形的顶点，首尾不重复

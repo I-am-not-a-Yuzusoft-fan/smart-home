@@ -54,7 +54,12 @@ func (a *agentRequest) tick() (any, error) {
 		due += len(value.(agentDashboard).Notices)
 		poll = true
 	}
-	return map[string]any{"poll": poll, "revision": a.revision, "due": due}, nil
+	summary := map[string]any{"poll": poll, "revision": a.revision, "due": due}
+	// Preserve the existing notification shape unless this owner has jobs.
+	if a.canManageRoutines() && len(a.routines) > 0 {
+		summary["scheduled"] = true
+	}
+	return summary, nil
 }
 
 func (a *agentRequest) respond() (any, error) {

@@ -212,6 +212,7 @@ export type PlanPoint = { x: number; y: number }
  */
 export type Room = {
   hash: string
+  removableWallIds?: string[]
   ring: PlanPoint[]
   areaM2: number
   name?: string
@@ -636,6 +637,7 @@ export type CommandInput = {
 }
 
 export type CommandResult = {
+  verified?: 'simulator' | 'device' | 'demo'
   requestId: string
   status: 'ok'
   value: unknown
@@ -655,10 +657,16 @@ export type CommandLog = {
   durationMs?: number
 }
 
-export const sendItemCommand = (itemId: string, input: CommandInput, confirmed = false) =>
+export const sendItemCommand = (itemId: string, input: CommandInput, confirmed = false, editor?: SessionUser) =>
   request<CommandResult>(`/api/items/${encodeURIComponent(itemId)}/commands`, {
     method: 'POST',
-    headers: confirmed ? { 'X-Confirm-Device': itemId } : undefined,
+    headers: confirmed ? {
+      'X-Confirm-Device': itemId,
+      ...(editor ? {
+        'X-Agent-Editor': '1', 'X-Agent-User': editor.id,
+        'X-Agent-Home': editor.householdId ?? '', 'X-Agent-Access': editor.accessRevision ?? '',
+      } : {}),
+    } : undefined,
     body: JSON.stringify(input),
   })
 
@@ -1068,7 +1076,13 @@ export type ButlerHabitReport = {
 
 export type ModelProvider = 'deepseek' | 'openai' | 'gemini' | 'custom'
 export const providerLabels = { deepseek:'DeepSeek', openai:'OpenAI', gemini:'Gemini', custom:'部署者配置的接口' }
-export type ButlerModelStatus = { providers?: ButlerModelStatus[]; model: string; provider:ModelProvider; vision:boolean; configured: boolean; personal: boolean }
+export type ButlerModelStatus = { providers?: ButlerModelStatus[]; model: string; provider:ModelProvider; vision:boolean; visionModels?:string[]; configured: boolean; personal: boolean }
+// A stored provider key can serve both image and text-only model versions.
+// Older servers describe the selected version only. Never assume the rest.
+export function selectModelVersion(option: ButlerModelStatus, model: string): ButlerModelStatus {
+  const vision = option.visionModels?.includes(model) ?? (option.model === model && option.vision)
+  return { ...option, model, vision }
+}
 const modelPath = '/api/butler/model'
 const modelHeaders = (account?:string) => account ? { 'X-Model-User':account } : undefined
 export const getButlerModel = (account?:string) => request<ButlerModelStatus>(modelPath,{headers:modelHeaders(account)})

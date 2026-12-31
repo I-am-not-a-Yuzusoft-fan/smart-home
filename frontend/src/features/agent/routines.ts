@@ -21,12 +21,14 @@ const light = ['lamp', 'ceiling_light', 'desk_lamp', 'light_strip', 'mijia_desk_
 const clock =
   /((?:今晚|明早|下午|上午|早上|中午|凌晨|晚上)?[\d一二两三四五六七八九十零]{1,3}(?:[:：]\d\d|[点时](?:半|\d{1,2}分?)?))/
 function timeOf(s: string, data: Dashboard, home: boolean) {
-  const match = clock.exec(s)?.[1] || /(\d{1,2})(?=回家|到家)/.exec(s)?.[1]?.concat('点')
+  const match = clock.exec(s.replace(/每?周一到周五/g, '工作日'))?.[1] || /(\d{1,2})(?=回家|到家)/.exec(s)?.[1]?.concat('点')
   if (!match) return
   const at = schedule(match + '执行', data)
   if (!at) return
   return home && at.minute < 720 && !/早|上午|凌晨/.test(s) ? at.minute + 720 : at.minute
 }
+const weeklyNotice = '暂不支持指定每周某一天执行。可选择工作日、周末、每天，或按日期仅执行一次。'
+const unsupportedWeek = (s: string) => /每周(?!末)|(?:周|星期|礼拜)[一二三四五六日天1-7]/.test(s.replace(/每?周一到周五/g, ''))
 function frequency(text: string): RoutineDraft['repeat'] | undefined {
   return /工作日|周一到周五/.test(text)
     ? 'weekdays'
@@ -34,35 +36,49 @@ function frequency(text: string): RoutineDraft['repeat'] | undefined {
       ? 'weekends'
       : /每天|每日/.test(text)
         ? 'daily'
-        : /仅一次|明天|今天|明早|今晚/.test(text)
+        : /仅一次|明天|今天|明早|今晚|后天|\d{4}-\d{2}-\d{2}/.test(text)
           ? 'once'
           : undefined
 }
 const localOnceDate = (s: string, minute: number, data: Dashboard) => {
-  const plan = schedule(
-    (/明天|明早/.test(s) ? '明天' : /今天|今晚/.test(s) ? '今天' : '') + minuteText(minute) + '执行',
-    data,
-  )
+  const day =
+    s.match(/\d{4}-\d{2}-\d{2}/)?.[0] ??
+    (/后天/.test(s) ? '后天' : /明天|明早/.test(s) ? '明天' : /今天|今晚/.test(s) ? '今天' : '')
+  const plan = schedule(day + minuteText(minute) + '执行', data)
   return plan && 'date' in plan ? plan.date : undefined
 }
 const isReminder = /提醒|记住|记得|记下|闹钟|叫我|通知我|喊我|建议我/
 export const reminderOnly = (s: string) => isReminder.test(s) && !s.startsWith('修改定时流程')
-export const wantsRoutine = (s: string) =>
-  !isReminder.test(s) &&
-  /每天|每日|工作日|周末|流程|定时|自动|到家|回家|明天|今晚|今天|明早/.test(s) &&
-  /回家|到家|离家|出门|开|关|启动|流程/.test(s)
+const delay = /([\d一二两三四五六七八九十零]+(?:分钟|小时)后)/
+export function wantsRoutine(text: string) {
+  const s = text.normalize('NFKC').replace(/\s/g, '')
+  return (
+    !isReminder.test(s) &&
+    (clock.test(s.replace(/(高|低|大|小|亮|暗|暖|冷|快|慢|强|弱|柔和)一点/g, '$1')) ||
+      delay.test(s) ||
+      /每天|每日|工作日|周末|流程|定时|自动|到家|回家|明天|今晚|今天|明早|后天|每周|星期|礼拜|周[一二三四五六日天1-7]/.test(s)) &&
+    /回家|到家|离家|出门|开|关|启动|流程|调|亮度|温度|风速/.test(s)
+  )
+}
 export function localRoutine(s: string, data: Dashboard): RoutineDraft | string | undefined {
   s = s.normalize('NFKC').replace(/\s/g, '')
   if (!wantsRoutine(s)) return
+  if (unsupportedWeek(s)) return weeklyNotice
   if (/不要|取消|暂停|别|假设|如何|怎么|是否|[?？]/.test(s))
     return '如需修改或暂停，请打开「定时任务」。未发布任何操作。'
   const home = /回家|到家/.test(s),
     away = /离家|出门/.test(s)
-  const parsed = timeOf(s, data, home)
+  if (/亮度|调节|调低|调高|调到|调成|风速|温度|色温|音量|%/.test(s))
+    return '定时任务目前支持开关与窗帘全开全关。请改为指定开关，或设置提醒。'
+  const after = delay.exec(s)
+  const relative = after && schedule(after[1] + '执行', data)
+  if (after && (!relative || frequency(s) || !('date' in relative)))
+    return '请指定一个有效的延迟时间，或直接填写执行日期和时刻。'
+  const parsed = relative?.minute ?? timeOf(s, data, home)
   if (parsed === undefined && (clock.test(s) || /\d+回家/.test(s))) return '请补充有效时间，例如下午五点。'
   const at = parsed ?? (home ? 1020 : away ? 480 : undefined)
   if (at === undefined || at >= 1440) return '请补充生效时间，例如“每天 9:00 关灯”。'
-  const repeat = frequency(s) ?? (home || away ? 'daily' : 'once')
+  const repeat = relative ? 'once' : (frequency(s) ?? (home || away ? 'daily' : 'once'))
   const desired = !away && !/关灯|关闭|关掉/.test(s)
   const eligible = data.items.filter((i) => i.schedulable)
   let actions: RoutineAction[] = []
@@ -99,7 +115,7 @@ export function localRoutine(s: string, data: Dashboard): RoutineDraft | string 
     if (named.length && !home && !away && !named.includes(i) && !/[、，,]/.test(s)) continue
     if (i.room && !s.includes(i.room) && eligible.some((n) => n.room && s.includes(n.room)) && !named.includes(i))
       continue
-    const minute = home && on && i.typeKey === 'humidifier' && at >= 5 ? at - 5 : at
+    const minute = !relative && home && on && i.typeKey === 'humidifier' && at >= 5 ? at - 5 : at
     actions.push({ itemId: i.id, minute, on })
   }
   if (!actions.length)
@@ -109,12 +125,13 @@ export function localRoutine(s: string, data: Dashboard): RoutineDraft | string 
   return {
     title: home ? '回家流程' : away ? '离家流程' : s.replace(/^(帮我|请)/, '').slice(0, 36),
     repeat,
-    date: repeat === 'once' ? localOnceDate(s, at, data) : undefined,
+    date: relative && 'date' in relative ? relative.date : repeat === 'once' ? localOnceDate(s, at, data) : undefined,
     actions,
   }
 }
 export function refineRoutine(from: RoutineDraft, text: string, data: Dashboard): RoutineDraft | string {
   const s = text.normalize('NFKC').replace(/\s/g, '')
+  if (unsupportedWeek(s)) return weeklyNotice
   const at = timeOf(s, data, /到家|回家/.test(from.title))
   const next = frequency(s)
   const omit = /取消|去掉|删除|先不|不要|别|不打开|不开|不需要/.test(s)

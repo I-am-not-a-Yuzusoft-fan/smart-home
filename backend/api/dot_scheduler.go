@@ -125,12 +125,21 @@ func (j routineJob) due(now time.Time) (dotRoutine, []int, bool) {
 }
 
 func (s *Server) RunDotSchedules(ctx context.Context) error {
+	s.dotRunMu.Lock()
+	defer s.dotRunMu.Unlock()
+	return s.runDotSchedules(ctx)
+}
+
+func (s *Server) runDotSchedules(ctx context.Context) error {
 	if !agentEnabled() || s.options.Channel != "latest" || s.commands == nil || s.db() == nil {
 		return nil
 	}
 	active, stamp, err := s.deploymentPeriod(ctx)
 	if err != nil || !active {
 		return err
+	}
+	if original, ok := ctx.Value(activationKey{}).(int64); ok && original != stamp {
+		return agentDenied()
 	}
 	ctx = context.WithValue(ctx, activationKey{}, stamp)
 	rows, err := s.db().Query(ctx, `SELECT p.owner_id,p.household_id,u.access_revision::text,h.time_zone,p.tools->'dotRoutines'
@@ -206,21 +215,21 @@ func (s *Server) runRoutineStep(ctx context.Context, d *dotDispatch) error {
 		return err
 	}
 	var updated *time.Time
-	var same bool
-	err := s.db().QueryRow(ctx, `SELECT updated_at,value=$3::jsonb AND source<>'timeout' FROM capability_state
-		WHERE item_id=$1 AND capability_key=$2`, item, key, want).Scan(&updated, &same)
+	var same, reported bool
+	err := s.db().QueryRow(ctx, `SELECT updated_at,value=$3::jsonb,source<>'timeout' AND jsonb_typeof(value)=jsonb_typeof($3::jsonb) FROM capability_state
+		WHERE item_id=$1 AND capability_key=$2`, item, key, want).Scan(&updated, &same, &reported)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
 	physical := j.task.Targets[d.step].Type == "mijia_desk_lamp"
-	if physical && updated == nil {
+	if updated != nil && !reported || physical && updated == nil {
 		return agentDenied()
 	}
 	if same && !physical {
 		return nil
 	}
-	_, err = s.commands.Handle(ctx, control.Command{CreatedBy: j.user, Source: "automation", SimulatorOnly: !physical,
-		RequestID: uuid.New(), ItemID: item, CapabilityKey: key, Value: want, ExpectedUpdatedAt: updated,
+	_, err = s.dispatchChecked(ctx, control.Command{CreatedBy: j.user, Source: "automation", SimulatorOnly: !physical,
+		RequestID: uuid.New(), ItemID: item, CapabilityKey: key, Value: want, ExpectedUpdatedAt: updated, ExpectUnreported: updated == nil,
 		BeforeDispatch: func(c context.Context) error { return s.Authorize(c, j.user, item, key, want) }})
 	return err
 }

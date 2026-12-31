@@ -416,6 +416,14 @@ def exercise(report):
             require(docker("inspect", "--format", "{{.Image}}", app.id) == report["images"]["stable"],
                     "Version drift between stable replicas and the upgrade fixture")
         report["latestColdStartMs"] = green.ready_ms
+        # Reproduce a missing 0024 on the isolated upgrade fixture while green is inactive.
+        lab.sql("ALTER TABLE room_name RENAME COLUMN boundary_wall_ids TO missing_boundary_ids")
+        try:
+            expect(green, 503, "/api/readyz")
+        finally:
+            lab.sql("ALTER TABLE room_name RENAME COLUMN missing_boundary_ids TO boundary_wall_ids")
+        require(green.wait(False)["active"] is False, "Inactive green was accidentally promoted")
+        report["blockedMissingRoomMigration"] = True
         expect(green, 503, "/api/agent", cookie=cookie)
         expect(blue, 204, "/api/auth/logout", {}, homes[1][1])
         report["stableToLatestMs"] = change(lab, blue, green, cookie)

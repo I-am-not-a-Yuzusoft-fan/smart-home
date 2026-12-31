@@ -16,7 +16,7 @@ import re
 import secrets
 from threading import Barrier
 import time
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from check_release import create, expect
 from micro_lab import Lab, PG_IMAGE, docker, require, require_local
@@ -54,6 +54,14 @@ class Person:
         # These markers differ for all 12 accounts, even within the same home.
         if route == "tick":
             return data == {"poll": True, "revision": self.number + 1, "due": self.due}
+        if route == "skills":
+            tools = {key for skill in data["agent"] for key in skill["tools"]}
+            return (data["revision"] == self.number + 1 and "check_home" in tools
+                    and ("edit" in tools) == (self.user["role"] == "admin") and not data["dot"])
+        if route == "checkup":
+            return (data["revision"] == self.number + 1 and "只读" in data["text"]
+                    and data["checked"] == sum(key == "lamp" for _, key in self.items.values())
+                    and not any(x in data["text"] for x in (self.user["id"], self.lamp, "binding")))
         if route == "insights":
             return (data["commandsOn"] == self.number and data["commandsOff"] == 0
                     and data["commandsPartial"] is False and isinstance(data["readings"], list)
@@ -157,9 +165,10 @@ class Sample:
     valid_json: bool
 
 
-def measure(conn, headers, person, replica, cycle, offset):
-    route = ROUTES[(person.number + offset + cycle) % 3]
+def measure(conn, headers, person, replica, cycle, offset, routes):
+    route = routes[(person.number + offset + cycle) % len(routes)]
     path = {"tick": "/api/agent/tick", "dashboard": "/api/agent",
+            "skills": "/api/agent/skills", "checkup": "/api/agent/checkup",
             "insights": "/api/agent/insights/" + person.lamp}[route]
     start = time.perf_counter()
     try:
@@ -184,14 +193,14 @@ def measure(conn, headers, person, replica, cycle, offset):
     return Sample(replica, cycle, offset, route, res.status, elapsed, no_store, matches, valid_json)
 
 
-def summarize(samples):
+def summarize(samples, replica_count):
     successful = sorted(s.elapsed for s in samples if s.status == 200 and s.no_store and s.matches)
     def pct(p):
         return round(successful[(len(successful)*p + 99)//100 - 1], 3) if successful else None
     return {
         "attempts": len(samples), "successful": len(successful),
         "status": dict(sorted(Counter(s.status for s in samples).items())),
-        "byReplica": [sum(s.replica == index for s in samples) for index in range(2)],
+        "byReplica": [sum(s.replica == index for s in samples) for index in range(replica_count)],
         "transportErrors": sum(not s.status for s in samples),
         "missingNoStore": sum(bool(s.status) and not s.no_store for s in samples),
         "invalidJson": sum(s.status == 200 and not s.valid_json for s in samples),
@@ -200,20 +209,26 @@ def summarize(samples):
     }
 
 
-def load(pair, people, build, cycles):
+def load(pair, people, build, cycles, routes=ROUTES):
     stamps = []
     workers = len(people) * 2
     barrier = Barrier(workers, action=lambda: stamps.append(time.perf_counter()), timeout=40)
 
-    def tab(person, replica):
-        conn = HTTPConnection("127.0.0.1", pair[replica].port, timeout=8)
+    # Single-instance runs still have two independent connections per user.
+    # Account by the actual target container, not by the tab's position.
+    targets = list(dict.fromkeys(app.id for app in pair))
+
+    def tab(person, slot):
+        target = pair[slot]
+        replica = targets.index(target.id)
+        conn = HTTPConnection("127.0.0.1", target.port, timeout=8)
         headers = person.headers(build)
         samples = []
         try:
             barrier.wait()
             for cycle in range(cycles + 1):
-                for offset in range(3):
-                    samples.append(measure(conn, headers, person, replica, cycle, offset))
+                for offset in range(len(routes)):
+                    samples.append(measure(conn, headers, person, replica, cycle, offset, routes))
                 if cycle == 0:
                     barrier.wait()
             barrier.wait()
@@ -222,21 +237,21 @@ def load(pair, people, build, cycles):
             conn.close()
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        jobs = [executor.submit(tab, person, replica) for person in people for replica in range(2)]
+        jobs = [executor.submit(tab, person, slot) for person in people for slot in range(2)]
         samples = [s for job in jobs for s in job.result()]
 
     def phase(rows, duration):
-        result = summarize(rows)
+        result = summarize(rows, len(targets))
         result["elapsedMs"] = round(duration * 1000, 3)
         result["successfulPerSecond"] = round(result["successful"] / duration, 2)
-        result["routes"] = {r: summarize([s for s in rows if s.route == r]) for r in ROUTES}
+        result["routes"] = {r: summarize([s for s in rows if s.route == r], len(targets)) for r in routes}
         result["eachRouteP95Within250ms"] = all(
             m["successful"] and m["successMs"]["p95"] <= 250 for m in result["routes"].values())
         return result
 
     cold = [s for s in samples if s.cycle == 0]
     return {"coldFirstPerTabAndRoute": phase(cold, stamps[1] - stamps[0]),
-            "firstRequestSubset": summarize([s for s in cold if s.offset == 0]),
+            "firstRequestSubset": summarize([s for s in cold if s.offset == 0], len(targets)),
             "warm": phase([s for s in samples if s.cycle], stamps[2] - stamps[1])}
 
 
@@ -246,8 +261,10 @@ def verify_denials(pair, people, members):
         foreign = people[(index + members) % len(people)]
         neighbour = people[index - index % members + (index + 1) % members]
         for app in pair:
-            expect(app, 404, "/api/agent/insights/" + foreign.lamp, cookie=p.cookie, agent=p.user)
-            cross_home += 1
+            target = foreign.lamp if len(people) > members else str(uuid4())
+            expect(app, 404, "/api/agent/insights/" + target, cookie=p.cookie, agent=p.user)
+            if len(people) > members:
+                cross_home += 1
             expect(app, 403, "/api/agent/tick", cookie=p.cookie, agent=neighbour.user)
             mixed_identity += 1
     for base in range(0, len(people), members):
@@ -300,6 +317,8 @@ def restart_burst(pair, people, build):
 
 def check(args, result):
     homes, members, items, cycles = (2, 2, 4, 1) if args.smoke else (3, 4, 20, 21)
+    if args.homes is not None:
+        homes = args.homes
     result.update(mode="smoke" if args.smoke else "full", homes=homes, usersPerHome=members,
                   tabsPerUser=2, workers=homes*members*2, itemsPerHome=items, warmCycles=cycles)
     result["stage"] = "local-images"
@@ -337,6 +356,11 @@ def check(args, result):
         build = builds.pop()
         measured = load(pair, people, build, cycles)
         result["load"] = measured
+        if args.skills:
+            result["stage"] = "skill-discovery-and-checkup"
+            result["skills"] = load(pair, people, build, cycles, routes=("skills", "checkup"))
+            require(all(m["attempts"] == m["successful"] for m in result["skills"].values()),
+                    "Skill metadata or checkup mismatch")
         if args.restart_bursts:
             result["stage"] = "restart-bursts"
             result["restartBursts"] = []
@@ -359,13 +383,19 @@ def check(args, result):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", default="smart-home-local:latest")
+    parser.add_argument("--skills", action="store_true",
+                        help="Additionally load the built-in skill catalog and read-only home check")
     parser.add_argument("--single", action="store_true", help="One application process serving both tabs per person")
     parser.add_argument("--output", default="-", help="Local JSON path or '-' for stdout")
+    parser.add_argument("--homes", type=int, choices=range(1, 4),
+                        help="Full case with 4 people and 20 items per home (default 3 homes)")
     parser.add_argument("--smoke", action="store_true", help="2 homes, 2 users per home, 48 reads only")
     parser.add_argument("--restart-bursts", action="store_true",
                         help="Five concurrent two-process restarts followed by returning users")
     args = parser.parse_args()
-    if args.smoke and args.restart_bursts:
+    if args.smoke and args.homes is not None:
+        parser.error("--smoke is a fixed two-home scenario")
+    if args.restart_bursts and (args.smoke or args.homes in (1, 2)):
         parser.error("--restart-bursts requires the full three-home scenario")
     if args.output != "-":
         path = Path(args.output)

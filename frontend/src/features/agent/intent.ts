@@ -7,7 +7,7 @@ export type ToolIntent =
   | { kind: 'view'; view: 'trace' | 'memory' | 'reminders' | 'entries' }
   | { kind: 'note'; item: AgentItem; note: string }
   | { kind: 'add'; change: Extract<JournalChange, { op: 'add' }> }
-  | { kind: 'switch'; item: AgentItem; on: boolean }
+  | ({ kind: 'switch'; item: AgentItem } & import('./client.ts').DeviceSetting)
   | { kind: 'inspect'; item: AgentItem }
 
 const say = (text: string): ToolIntent => ({ kind: 'say', text })
@@ -41,9 +41,9 @@ export function schedule(text: string, data: Pick<Dashboard, 'now' | 'zone'>) {
     return { date: [f('year'), f('month'), f('day')].join('-'), minute: +f('hour') * 60 + +f('minute') }
   }
   const raw = text.replace(/^(?:请)?(?:帮我|给我)?(?:设置(?:一个)?提醒|提醒我|提醒)[:：]?/, '')
-  const delay = raw.match(/^(\d{1,4})(分钟|小时)后(?:提醒我|提醒)?(.+)$/)
+  const delay = raw.match(/^([\d零一二两三四五六七八九十]{1,4})(分钟|小时)后(?:提醒我|提醒)?(.+)$/)
   if (delay) {
-    const mins = +delay[1] * (delay[2] === '小时' ? 60 : 1)
+    const mins = numberWord(delay[1]) * (delay[2] === '小时' ? 60 : 1)
     if (!mins || mins > 10080) return
     return { ...local(new Date(now.getTime() + mins * 60000)), text: delay[3] }
   }
@@ -88,9 +88,7 @@ export function interpret(mode: 'agent' | 'dot', raw: string, data: Dashboard): 
   }
   if (dot) {
     if (
-      /^(?:看看|列出|查看|显示|我的|今天的|今天)?(?:今日提醒|提醒|有哪些提醒|提醒列表|定时提醒|我的提醒)[？?]?$/.test(
-        s,
-      )
+      /^(?:看看|列出|查看|显示|我的|今天的|今天)?(?:今日提醒|提醒|有哪些提醒|提醒列表|定时提醒|我的提醒)[？?]?$/.test(s)
     )
       return t.reminders ? view('reminders') : denied('每日提醒')
     if (/^(?:查看|我的|显示|列出)?(?:记忆|笔记|便签|记住了什么|私人记忆|我的记忆)[？?]?$/.test(s))
@@ -121,13 +119,25 @@ export function interpret(mode: 'agent' | 'dot', raw: string, data: Dashboard): 
       if (hits.length !== 1) return say('需要唯一的房间和设备名称。请在物品清单中核对，当前没有执行任何操作。')
       const i = hits[0]
       if (i.typeKey === 'mijia_desk_lamp' && !t.physical) return denied('Dot 米家真机控制')
+      const on = cmd[1].includes('开') && !cmd[1].includes('关')
+      if (['smart_window', 'curtain'].includes(i.typeKey))
+        return { kind: 'switch', item: i, capability: 'position', value: on ? 100 : 0 }
       if (
-        !['lamp', 'ceiling_light', 'desk_lamp', 'light_strip', 'purifier', 'fan', 'mijia_desk_lamp'].includes(
-          i.typeKey,
-        )
+        ![
+          'lamp',
+          'ceiling_light',
+          'desk_lamp',
+          'light_strip',
+          'purifier',
+          'fan',
+          'mijia_desk_lamp',
+          'humidifier',
+          'smart_tv',
+          'ac',
+        ].includes(i.typeKey)
       )
-        return say('Dot 只支持授权的灯、风扇和空气净化器开关。')
-      return { kind: 'switch', item: i, on: cmd[1].includes('开') && !cmd[1].includes('关') }
+        return say('这件物品不支持 Dot 开关控制。')
+      return { kind: 'switch', item: i, on }
     }
   }
   if (!t.inventory) return denied('读取物品与状态')

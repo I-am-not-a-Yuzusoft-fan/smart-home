@@ -10,8 +10,7 @@ import AgentPermissions from './AgentPermissions.tsx'
 import ToolChat from './ToolChat.tsx'
 import AgentMemory from './AgentMemory.tsx'
 const Trace = lazy(() => import('./AgentTrace.tsx'))
-import { dashboardSync } from './polling.ts'
-import { dueCount } from './client.ts'
+import { dashboardSync, dashboardTick } from './polling.ts'
 
 type Props = Workspace & {
   route?: ChatRoute
@@ -47,10 +46,8 @@ export default function AgentPanel({ route, onLock, mode, client, tick, onTick, 
     (next: Dashboard, initial = false, notice?: string) => {
       if (!live.current) return
       if (notice) setMessage(notice)
-      const due = dueCount(next)
-      const t = next.tools
       setData(next)
-      onTick({ poll: t.enabled && (t.reminders || (t.dot && t.inventory)), due, revision: next.revision })
+      onTick(dashboardTick(next))
       if (initial) setMessage('')
     },
     [onTick],
@@ -87,13 +84,17 @@ export default function AgentPanel({ route, onLock, mode, client, tick, onTick, 
     if (!data || !tick || busy) return
     const action = dashboardSync(data, tick, attempted.current)
     if (action === 'invalidate') {
+      // Hide the old view immediately and re-read publication / permission changes.
       setData(undefined)
-      setError('该账号的授权或记忆已在其他页面变更，请刷新。')
+      if (attempted.current !== tick) {
+        attempted.current = tick
+        void load()
+      } else setError('授权或任务已更新，请重新读取。')
     } else if (action === 'refresh') {
       attempted.current = tick
       void run(async () => accept(await client.dashboard()))
     }
-  }, [tick, busy, client, data, run, accept])
+  }, [tick, busy, client, data, run, accept, load])
   const change: Actions['change'] = (operation, notice) =>
     run(async () => {
       accept(await operation())
@@ -107,7 +108,7 @@ export default function AgentPanel({ route, onLock, mode, client, tick, onTick, 
       <div className="flex min-h-0 flex-1 flex-col">
         {actions &&
           (mode === 'dot' ? (
-            <ToolChat route={route} actions={actions} workspace={{ ...workspace, user }} />
+            <ToolChat onClose={onClose} route={route} actions={actions} workspace={{ ...workspace, user }} />
           ) : (
             <>
               <Button size="sm" variant="ghost" disabled={busy} onClick={onClose}>

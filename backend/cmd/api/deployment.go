@@ -37,6 +37,11 @@ func (c config) validate() error {
 	if c.simulatorDelay < 0 || c.simulatorFailureRate < 0 || c.simulatorFailureRate > 1 || c.commandTimeout <= 0 || c.commandTimeout > 15*time.Second || c.devicePollInterval < 0 || c.configTTL <= 0 {
 		return errors.New("模拟参数、控制超时、轮询或留存时间配置无效")
 	}
+	if wake := os.Getenv("DOT_WAKE_SECRET"); wake != "" {
+		if !regexp.MustCompile("^[0-9a-f]{64}$").MatchString(wake) || wake == c.sessionSecret || wake == c.deployment.RegistrationCode || c.deployment.Demo || os.Getenv("AGENT_ENABLED") != "true" {
+			return errors.New("定时唤醒只用于已启用 Agent 的正式组，需独立的 32 字节随机密钥（64 位小写十六进制）")
+		}
+	}
 	if c.deployment.Demo {
 		if os.Getenv("K_SERVICE") != "" || c.deployment.Group != "" {
 			return errors.New("云环境或正式组禁用演示模式")

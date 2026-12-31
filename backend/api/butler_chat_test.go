@@ -89,3 +89,22 @@ func TestDirectChatDoesNotRouteLocally(t *testing.T) {
 		t.Fatal("unexpected external call")
 	}
 }
+func TestDirectChatBodyBudget(t *testing.T) {
+	s, _, _, cookie, _ := newButlerTestServer(t)
+	s.SetButler(nil, policy.NewLLMClientWithHTTPClient(policy.OfficialModel("gpt-4.1-mini", "fixture"), &http.Client{Transport: llmRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"收到"}}]}`))}, nil
+	})}))
+	router := s.Router()
+	for _, tc := range []struct{ n, code int }{{1500, 200}, {50000, 413}} {
+		data, _ := json.Marshal(map[string]any{"utterance": "还有呢", "direct": true, "allowExternalLLM": true, "expectedProvider": "openai", "expectedModel": "gpt-4.1-mini", "expectedPersonal": false, "history": []policy.ChatTurn{{User: "生活建议", Assistant: strings.Repeat("字", tc.n)}}})
+		req := httptest.NewRequest("POST", "/api/butler/parse", strings.NewReader(string(data)))
+		req.AddCookie(cookie)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Requested-With", "fetch")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != tc.code {
+			t.Fatalf("%d bytes, want %d, got %d %s", len(data), tc.code, rec.Code, rec.Body.String())
+		}
+	}
+}

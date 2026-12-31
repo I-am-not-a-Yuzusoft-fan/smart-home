@@ -85,6 +85,7 @@ func (s *Server) TransformSelection(w http.ResponseWriter, r *http.Request) {
 	var pgErr *pgconn.PgError
 	switch {
 	case err == nil:
+		s.invalidateButlerWhitelist()
 		writeJSON(w, 200, result)
 	case errors.As(err, &invalid):
 		writeError(w, 400, gen.VALIDATIONFAILED, invalid.Error())
@@ -128,6 +129,11 @@ func (p *PGPlan) transformSelection(ctx context.Context, b gen.TransformSelectio
 		if version != b.Version {
 			return ErrPlanConflict
 		}
+		if len(b.WallIds) > 0 {
+			if err := beforeWallChange(ctx, tx, hh); err != nil {
+				return err
+			}
+		}
 		if b.Action == gen.Delete {
 			for _, id := range b.ItemIds {
 				tag, err := tx.Exec(ctx, "DELETE FROM item WHERE id=$1 AND household_id=$2", id, hh)
@@ -164,7 +170,11 @@ func (p *PGPlan) transformSelection(ctx context.Context, b gen.TransformSelectio
 			}
 		}
 		if len(b.WallIds) > 0 {
-			_, err = geometryChanged(ctx, tx, hh)
+			var removed []uuid.UUID
+			if b.Action == gen.Delete {
+				removed = b.WallIds
+			}
+			_, err = geometryChanged(ctx, tx, hh, removed...)
 		} else {
 			_, err = bumpPlanVersionTx(ctx, tx, hh)
 		}
@@ -255,7 +265,13 @@ func transformWalls(ctx context.Context, tx pgx.Tx, q *storegen.Queries, b gen.T
 }
 
 // 在同一事务中用变换后的墙重新判定已命名房间。新副本不能继承原房间的设备归属。
-func namedRings(ctx context.Context, tx pgx.Tx) ([]control.Ring, error) {
+type planGeometry struct {
+	walls []PlanWall
+	rings []control.Ring
+	open  []uuid.UUID
+}
+
+func planGeometryTx(ctx context.Context, tx pgx.Tx) (*planGeometry, error) {
 	hh := householdPGUUID(ctx)
 	cRows, err := tx.Query(ctx, `SELECT id, x, y FROM corner WHERE household_id = $1 ORDER BY id`, hh)
 	if err != nil {
@@ -305,6 +321,12 @@ func namedRings(ctx context.Context, tx pgx.Tx) ([]control.Ring, error) {
 		return nil, err
 	}
 
+	result, open := derivePlan(corners, walls)
+	return &planGeometry{walls: walls, rings: result.Rings, open: open}, nil
+}
+
+func (g *planGeometry) namedRings(ctx context.Context, tx pgx.Tx) ([]control.Ring, error) {
+	hh := householdPGUUID(ctx)
 	nRows, err := tx.Query(ctx, `SELECT polygon_hash FROM room_name WHERE household_id = $1`, hh)
 	if err != nil {
 		return nil, err
@@ -323,14 +345,21 @@ func namedRings(ctx context.Context, tx pgx.Tx) ([]control.Ring, error) {
 		return nil, err
 	}
 
-	result, _ := derivePlan(corners, walls)
 	var rings []control.Ring
-	for _, r := range result.Rings {
+	for _, r := range g.rings {
 		if named[r.Hash] {
 			rings = append(rings, r)
 		}
 	}
 	return rings, nil
+}
+
+func namedRings(ctx context.Context, tx pgx.Tx) ([]control.Ring, error) {
+	g, err := planGeometryTx(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	return g.namedRings(ctx, tx)
 }
 
 func namedRoomAt(rooms []control.Ring, x, y float64) string {

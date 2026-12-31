@@ -68,7 +68,29 @@ func (s *Server) SendItemCommand(w http.ResponseWriter, r *http.Request, id open
 		cmd.SimulatorOnly = true
 		cmd.DepartureRoom = room
 	}
-	result, err := s.commands.Handle(r.Context(), cmd)
+	var result control.CommandResult
+	var verified *string
+	if r.Header.Get("X-Agent-Editor") == "1" {
+		// A confirmed command from the editor still goes through the normal
+		// access, manual hold, device and lease checks. Never trust a tab that
+		// has changed owner or a stale first reading.
+		if !agentEnabled() || account.Role != "admin" || account.Panel || account.Policy.Restricted || account.HouseholdID == nil ||
+			r.Header.Get("X-Agent-User") != accountID.String() || r.Header.Get("X-Agent-Home") != account.HouseholdID.String() ||
+			account.AccessRevision == "" || r.Header.Get("X-Agent-Access") != account.AccessRevision ||
+			r.Header.Get("X-Confirm-Device") != id.String() || body.DepartureRoom != nil {
+			writeError(w, 403, gen.FORBIDDEN, "请重新登录并核对画布和设备授权。")
+			return
+		}
+		if cmd.ExpectedUpdatedAt == nil {
+			cmd.ExpectUnreported = true
+			cmd.SimulatorOnly = true
+		}
+		var receipt assistantReceipt
+		receipt, err = s.dispatchChecked(r.Context(), cmd)
+		result, verified = receipt.CommandResult, &receipt.Verified
+	} else {
+		result, err = s.commands.Handle(r.Context(), cmd)
+	}
 	if err != nil {
 		var commandErr *control.CommandError
 		if errors.As(err, &commandErr) {
@@ -102,6 +124,7 @@ func (s *Server) SendItemCommand(w http.ResponseWriter, r *http.Request, id open
 		RequestId: openapi_types.UUID(result.RequestID),
 		Status:    gen.CommandResultStatusOk,
 		Value:     result.Value,
+		Verified:  verified,
 	})
 }
 

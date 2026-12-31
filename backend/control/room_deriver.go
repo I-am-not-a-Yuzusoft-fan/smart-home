@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -24,8 +25,10 @@ type Wall struct {
 
 // Ring 是推导出来的一个闭合房间，顶点按顺序排列（首尾不重复）。
 type Ring struct {
-	Points []Point
-	Hash   string
+	// WallIndices retains the source walls even when collinear vertices collapse.
+	WallIndices []int `json:"-"`
+	Points      []Point
+	Hash        string
 	// AreaM2 是房间面积，平方米，保留两位小数（前端直接显示，不再换算）。
 	AreaM2 float64
 }
@@ -78,14 +81,16 @@ func Derive(corners []Point, walls []Wall) Result {
 	edges := nodeEdges(byID, valid)
 	kept := pruneDangling(edges)
 
-	rings, used := deriveFaces(byID, kept)
+	rings := deriveFaces(byID, kept)
 
 	// 一面用户画的墙算不算「围不上」，看它切出来的任意一段有没有进环；
 	// 一段都没进，说明这面墙整体是悬空的（或只是连接两处的桥）。
 	usedOrigin := make([]bool, len(valid))
-	for pair := range used {
-		if o, ok := originOfEdge(kept, pair); ok {
+	for i := range rings {
+		ids := rings[i].WallIndices
+		for j, o := range ids {
 			usedOrigin[o] = true
+			ids[j] = origins[o]
 		}
 	}
 	var open []int
@@ -163,15 +168,6 @@ func projectOnSegment(a, b, c Point) (t float64, ok bool) {
 	return t, true
 }
 
-func originOfEdge(edges []edge, pair [2]string) (int, bool) {
-	for _, e := range edges {
-		if keyPair(e.A, e.B) == pair {
-			return e.origin, true
-		}
-	}
-	return 0, false
-}
-
 // pruneDangling 反复删掉一端只接一条墙的墙，返回剩下的墙与被删掉的数量。
 func pruneDangling(edges []edge) []edge {
 	alive := make([]bool, len(edges))
@@ -223,10 +219,9 @@ type halfEdge struct {
 }
 
 // deriveFaces 返回所有内面（外环按面积符号剔除），并去掉重复面。
-func deriveFaces(byID map[string]Point, edges []edge) ([]Ring, map[[2]string]bool) {
-	used := map[[2]string]bool{}
+func deriveFaces(byID map[string]Point, edges []edge) []Ring {
 	if len(edges) == 0 {
-		return nil, used
+		return nil
 	}
 
 	half := make([]halfEdge, 0, len(edges)*2)
@@ -278,7 +273,7 @@ func deriveFaces(byID map[string]Point, edges []edge) ([]Ring, map[[2]string]boo
 			continue
 		}
 		var pts []Point
-		pairs := make([][2]string, 0, 8)
+		indices := make([]int, 0, 8)
 		cur := start
 		for {
 			if half[cur].used && cur != start {
@@ -286,7 +281,8 @@ func deriveFaces(byID map[string]Point, edges []edge) ([]Ring, map[[2]string]boo
 			}
 			half[cur].used = true
 			pts = append(pts, byID[half[cur].from])
-			pairs = append(pairs, keyPair(half[cur].from, half[cur].to))
+			// Two consecutive half-edges describe one source segment.
+			indices = append(indices, edges[cur/2].origin)
 			cur = half[cur].next
 			if cur == start {
 				break
@@ -314,13 +310,12 @@ func deriveFaces(byID map[string]Point, edges []edge) ([]Ring, map[[2]string]boo
 			continue
 		}
 		seen[hash] = true
-		for _, pair := range pairs {
-			used[pair] = true
-		}
+		slices.Sort(indices)
 		rings = append(rings, Ring{
-			Points: pts,
-			Hash:   hash,
-			AreaM2: math.Round(math.Abs(signed)/2/10000*100) / 100,
+			WallIndices: slices.Compact(indices),
+			Points:      pts,
+			Hash:        hash,
+			AreaM2:      math.Round(math.Abs(signed)/2/10000*100) / 100,
 		})
 	}
 
@@ -331,7 +326,7 @@ func deriveFaces(byID map[string]Point, edges []edge) ([]Ring, map[[2]string]boo
 		}
 		return rings[i].Hash < rings[j].Hash
 	})
-	return rings, used
+	return rings
 }
 
 // collapseCollinear 去掉位于两邻居连线上的中间点。

@@ -14,7 +14,8 @@ func TestModelPlanningContracts(t *testing.T) {
 		model, url string
 		image      bool
 	}{
-		{DefaultLLMModel, "https://api.deepseek.com/chat/completions", false},
+		{DefaultLLMModel, "https://api.deepseek.com/chat/completions", true},
+		{"deepseek-v4-pro", "https://api.deepseek.com/chat/completions", false},
 		{"gpt-4.1-mini", "https://api.openai.com/v1/chat/completions", true},
 		{"gemini-3.1-flash-lite", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", true},
 	} {
@@ -24,7 +25,7 @@ func TestModelPlanningContracts(t *testing.T) {
 				calls++
 				var data map[string]any
 				raw, _ := io.ReadAll(r.Body)
-				if r.URL.String() != tc.url || r.Header.Get("Authorization") != "Bearer local-fixture" || json.Unmarshal(raw, &data) != nil || data["model"] != tc.model || (data["thinking"] != nil) == tc.image || strings.Contains(string(raw), "data:image/jpeg;base64,") != tc.image {
+				if r.URL.String() != tc.url || r.Header.Get("Authorization") != "Bearer local-fixture" || json.Unmarshal(raw, &data) != nil || data["model"] != tc.model || (data["thinking"] != nil) != (ModelProvider(tc.model) == "deepseek") || strings.Contains(string(raw), "data:image/jpeg;base64,") != tc.image {
 					t.Fatal("wrong model contract")
 				}
 				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"{\"tool\":\"reply\"}"}}]}`))}, nil
@@ -68,5 +69,16 @@ func TestInferenceRefusesRedirectAndUnrelatedKeys(t *testing.T) {
 	})})
 	if _, err := client.CompleteJSON(context.Background(), "task", "private", ""); err == nil || calls != 1 {
 		t.Fatal("redirect should not forward prompts")
+	}
+}
+
+func TestModelPlanningPinsVision(t *testing.T) {
+	flash := NewLLMClient(OfficialModel("deepseek-flash", "fake"))
+	pro := flash.SelectVersion("deepseek", "deepseek-v4-pro")
+	if !flash.Vision() || pro == nil || pro.Vision() || !pro.SelectVersion("deepseek", "deepseek-flash").Vision() {
+		t.Fatal("vision must follow model selection, not the stored key")
+	}
+	if NewLLMClient(LLMConfig{Model: "deepseek-flash", APIKey: "fake", BaseURL: "https://custom.invalid"}).Vision() {
+		t.Fatal("custom endpoint must not inherit vision by name")
 	}
 }

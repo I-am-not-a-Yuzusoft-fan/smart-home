@@ -355,7 +355,10 @@ func (s *Server) protect(next http.Handler) http.Handler {
 					writeError(w, 429, gen.FORBIDDEN, "请稍后再试，操作过于频繁")
 					return
 				}
-				r.Body = http.MaxBytesReader(w, r.Body, 4096)
+				// The chat decoder budgets a canvas and bounded history separately.
+				if r.URL.Path != "/api/butler/parse" {
+					r.Body = http.MaxBytesReader(w, r.Body, 4096)
+				}
 			}
 		}
 		next.ServeHTTP(w, r)

@@ -1,21 +1,44 @@
 package policy
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
-// The client can select a model ID, never a host. Only deployment settings
-// may specify a separate OpenAI-compatible endpoint (including a local one).
+// Keep supported versions, provider binding and image consent capabilities
+// in a single catalog. Never infer vision for a custom endpoint by model ID.
+var supportedModels = []struct {
+	model, provider string
+	vision          bool
+}{
+	{DefaultLLMModel, "deepseek", true},
+	{"deepseek-v4-pro", "deepseek", false},
+	{"gpt-4.1-mini", "openai", true},
+	{"gpt-4.1", "openai", true},
+	{"gemini-3.1-flash-lite", "gemini", true},
+	{"gemini-3.5-flash-lite", "gemini", true},
+}
+
 func ModelProvider(model string) string {
-	switch model {
-	case DefaultLLMModel, "deepseek-v4-pro":
-		return "deepseek"
-	case "gpt-4.1-mini", "gpt-4.1":
-		return "openai"
-	case "gemini-3.1-flash-lite", "gemini-3.5-flash-lite":
-		return "gemini"
+	for _, v := range supportedModels {
+		if v.model == model {
+			return v.provider
+		}
 	}
 	return ""
 }
 
+func VisionModels(provider string) []string {
+	models := []string{}
+	for _, v := range supportedModels {
+		if v.provider == provider && v.vision {
+			models = append(models, v.model)
+		}
+	}
+	return models
+}
+
+// Clients can select a model ID, never a host.
 func OfficialModel(model, key string) LLMConfig {
 	c := LLMConfig{Model: model, APIKey: key}
 	switch ModelProvider(model) {
@@ -40,7 +63,7 @@ func (c *LLMClient) Provider() string {
 	return "custom"
 }
 func (c *LLMClient) Vision() bool {
-	return c.Provider() == "openai" || c.Provider() == "gemini"
+	return c != nil && slices.Contains(VisionModels(c.Provider()), c.Model())
 }
 
 // SelectVersion keeps the original transport and key within their provider.

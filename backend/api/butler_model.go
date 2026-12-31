@@ -262,7 +262,8 @@ func (s *Server) selectedModel(r *http.Request, provider, model string, personal
 }
 
 func modelStatus(c *policy.LLMClient, personal bool) gen.ButlerModelStatus {
-	return gen.ButlerModelStatus{Model: c.Model(), Provider: c.Provider(), Configured: c.Configured(), Personal: personal, Vision: c.Vision()}
+	models := policy.VisionModels(c.Provider())
+	return gen.ButlerModelStatus{Model: c.Model(), Provider: c.Provider(), Configured: c.Configured(), Personal: personal, Vision: c.Vision(), VisionModels: &models}
 }
 
 func (s *Server) GetButlerModel(w http.ResponseWriter, r *http.Request) {
@@ -275,9 +276,9 @@ func (s *Server) GetButlerModel(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 500, gen.INTERNAL, "无法读取模型配置，请重新保存或清除")
 			return
 		}
-		opt := gen.ButlerModelStatus{Provider: p, Model: model, Vision: p != "deepseek"}
+		opt := modelStatus(policy.NewLLMClient(policy.OfficialModel(model, "")), false)
 		if cfg != nil {
-			opt.Model, opt.Personal, opt.Configured = cfg.Model, true, true
+			opt = modelStatus(policy.NewLLMClient(policy.OfficialModel(cfg.Model, cfg.APIKey)), true)
 			if !active.Personal {
 				active = opt
 			}

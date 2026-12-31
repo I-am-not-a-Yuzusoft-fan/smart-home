@@ -6,6 +6,7 @@
 !backend/
 !backend/**/
 !backend/**/*.go
+!backend/homeharness/skills/*/SKILL.md
 !backend/go.mod
 !backend/go.sum
 backend/**/*_test.go
