@@ -80,6 +80,9 @@ func TestInferenceBrowser(t *testing.T) {
 				return ""
 			}
 			prompt := chat.Messages[len(chat.Messages)-1].Content
+			if strings.Contains(prompt, "只按以下新要求调整") {
+				return `{"edit":{"op":"deleteOpening","wall":1,"opening":1}}`
+			}
 			findItem := func(name string) int {
 				_, raw, ok := strings.Cut(chat.Messages[0].Content, "\ncanvas=")
 				var c struct {
@@ -141,6 +144,12 @@ func TestInferenceBrowser(t *testing.T) {
 			}
 		case strings.Contains(input, "data:image/jpeg;base64,"):
 			return `{"tool":"layout","room":` + testRoom + `,"text":"已经核对缩略图"}`
+		case strings.Contains(input, "帮我配置一套5回家流程") || strings.Contains(input, "修改定时流程"):
+			repeat, minute := "daily", 1020
+			if strings.Contains(input, "改成工作日六点") {
+				repeat, minute = "weekdays", 1080
+			}
+			return fmt.Sprintf(`{"tool":"routine","routine":{"title":"回家流程","repeat":"%s","actions":[{"index":1,"on":true,"minute":%d}]},"text":"使用现有灯具，时间按下午估算。" }`, repeat, minute)
 		case strings.Contains(input, "出门"):
 			return `{"tool":"remind","text":"带上钥匙","minute":510}`
 		default:

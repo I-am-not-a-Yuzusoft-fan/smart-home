@@ -14,6 +14,7 @@ const plannerInstructions = canvasInstructions + `操作选中物品必须唯一
 {"tool":"reply","text":"中文回答或澄清"}。
 {"tool":"read","index":1} 可先查一件物品状态，收到 observation 后直接给最终方案，最多两轮。inventory 中的序号从 1 开始。inspect 打开设备实测详情，格式同 read。
 {"tool":"move","index":1,"dx":30,"dy":0} 仅当用户要求移动已经导入的物品，按 inventory 序号表示唯一目标。dx、dy 为相对位移厘米，左为负右为正，上为负下为正。把台灯放在桌上可改用 {"tool":"move","index":2,"onto":1}，onto 是支撑桌的序号。移动已有物品不可新建户型。如没有清单请说明开启设备共享及工具读取权限。移动草稿内物品用 layout.moves。
+{"tool":"routine","routine":{"title":"回家","repeat":"daily","actions":[{"minute":1015,"index":1,"on":true},{"minute":1020,"index":2,"on":true}]},"text":"说明时间假设和缺少的设备"} 只供 Dot 生成待确认的定时流程。明确要求自动、定时、每天开关设备或模糊的回家/离家流程时优先用此工具，只有用户要求提醒时才用 remind。模糊的“5回家”可推定17:00并明示。根据现有设备和授权习惯合理选择，例如提前5分钟开加湿器，到家时开灯和电动窗。只使用 inventory 标有 schedulable 的设备，普通窗户不能控制。repeat 为 daily/weekdays/weekends/once，once 必须有 date 为 YYYY-MM-DD。每步 minute 为住宅当天从零点开始的分钟数，按时间排序，最多12步，窗帘和电动推窗器用 on 表示全开或全关。修改草案时返回完整新方案，绝不直接执行或把计划改成即时控制。
 {"tool":"switch","index":1,"on":true} 仅在明确开关请求时提议，不能用作定时任务。
 {"tool":"remember","text":"简短备注"} 保存私人记录。note 另加 index 记录到具体物品。
 {"tool":"remind","text":"事项","minute":1200,"date":"2027-01-01"} 按住宅当地时间换算从零点起的分钟数；仅明确每天重复时省略 date。用 now 计算日期。
@@ -28,6 +29,16 @@ type proposedMove struct {
 	Rotation *float64 `json:"rotation,omitempty"`
 }
 type modelProposal struct {
+	Routine *struct {
+		Title   string `json:"title"`
+		Repeat  string `json:"repeat"`
+		Date    string `json:"date"`
+		Actions []struct {
+			Index  int   `json:"index"`
+			Minute *int  `json:"minute"`
+			On     *bool `json:"on"`
+		} `json:"actions"`
+	} `json:"routine,omitempty"`
 	DX     float64          `json:"dx,omitempty"`
 	DY     float64          `json:"dy,omitempty"`
 	Onto   int              `json:"onto,omitempty"`
@@ -43,15 +54,16 @@ type modelProposal struct {
 	Add    []draftObject    `json:"add"`
 }
 type inferenceResult struct {
-	Move   *moveRequest `json:"move,omitempty"`
-	Tool   string       `json:"tool"`
-	Text   string       `json:"text,omitempty"`
-	ItemID string       `json:"itemId,omitempty"`
-	On     *bool        `json:"on,omitempty"`
-	Minute *int         `json:"minute,omitempty"`
-	Date   string       `json:"date,omitempty"`
-	Draft  *agentPlan   `json:"draft,omitempty"`
-	Steps  int          `json:"steps"`
+	Routine *routineInput `json:"routine,omitempty"`
+	Move    *moveRequest  `json:"move,omitempty"`
+	Tool    string        `json:"tool"`
+	Text    string        `json:"text,omitempty"`
+	ItemID  string        `json:"itemId,omitempty"`
+	On      *bool         `json:"on,omitempty"`
+	Minute  *int          `json:"minute,omitempty"`
+	Date    string        `json:"date,omitempty"`
+	Draft   *agentPlan    `json:"draft,omitempty"`
+	Steps   int           `json:"steps"`
 }
 
 func (j *inferenceJob) tools() []string {
@@ -78,6 +90,9 @@ func (j *inferenceJob) tools() []string {
 			if d.Tools.Reminders {
 				tools = append(tools, "remind")
 			}
+		}
+		if j.in.Inventory && j.account.Role == "admin" && d.Tools.Inventory && d.Tools.Dot {
+			tools = append(tools, "routine")
 		}
 		if j.in.Inventory && d.Tools.Control {
 			tools = append(tools, "switch")
@@ -108,6 +123,9 @@ func (j *inferenceJob) payload(observation any) ([]byte, error) {
 		entries := make([]map[string]any, 0, len(d.Items))
 		for i, v := range d.Items {
 			entry := map[string]any{"index": i + 1, "name": v.Name, "type": v.TypeName, "room": v.Room}
+			if in.Mode == "dot" && j.account.Role == "admin" && v.Schedulable {
+				entry["schedulable"] = true
+			}
 			if in.Memory {
 				entry["note"] = v.Memo.Note
 				if d.Tools.Learn && v.Habit != nil {
@@ -140,7 +158,7 @@ func (j *inferenceJob) interpret(raw json.RawMessage) (inferenceResult, any, err
 		return inferenceResult{}, nil, agentDenied()
 	}
 	out := inferenceResult{Tool: p.Tool, Text: strings.TrimSpace(p.Text)}
-	if p.Tool != "move" && (p.DX != 0 || p.DY != 0 || p.Onto != 0) || utf8.RuneCountInString(out.Text) > 1000 || (p.Tool != "layout" && (p.Room != nil || p.Walls != nil || p.Add != nil || p.Moves != nil)) ||
+	if (p.Routine != nil) != (p.Tool == "routine") || p.Tool != "move" && (p.DX != 0 || p.DY != 0 || p.Onto != 0) || utf8.RuneCountInString(out.Text) > 1000 || (p.Tool != "layout" && (p.Room != nil || p.Walls != nil || p.Add != nil || p.Moves != nil)) ||
 		(p.Tool != "switch" && p.On != nil) || (p.Tool != "remind" && (p.Minute != nil || p.Date != "")) {
 		return reject()
 	}
@@ -154,6 +172,22 @@ func (j *inferenceJob) interpret(raw json.RawMessage) (inferenceResult, any, err
 		if out.Text == "" {
 			return reject()
 		}
+	case "routine":
+		if p.Index != 0 || len(p.Routine.Actions) == 0 || len(p.Routine.Actions) > 12 {
+			return reject()
+		}
+		draft := routineInput{Title: p.Routine.Title, Repeat: p.Routine.Repeat, Date: p.Routine.Date}
+		for _, a := range p.Routine.Actions {
+			if a.Index < 1 || a.Index > len(j.data.Items) || a.Minute == nil || *a.Minute < 0 || *a.Minute >= 1440 || a.On == nil {
+				return reject()
+			}
+			item := j.data.Items[a.Index-1]
+			if !item.Schedulable {
+				return reject()
+			}
+			draft.Actions = append(draft.Actions, routineAction{Item: item.ID, Minute: a.Minute, On: a.On})
+		}
+		out.Routine = &draft
 	case "remember":
 	case "read", "inspect", "note", "switch", "move":
 		if p.Index < 1 || p.Index > len(j.data.Items) {

@@ -114,7 +114,7 @@ def run(page):
             assert h["x-agent-confirm"]==h["x-plan-revision"]
             expect(chat.get_by_role("button",name="撤回上一步")).to_be_enabled()
         else:
-            click("取消")
+            click("拒绝")
             expect(chat.get_by_label("操作确认")).to_have_count(0)
     # A floating panel must be draggable without moving or resizing the actual editor.
     stage=page.locator('main[data-agent-canvas=editor] .konvajs-content')
@@ -180,6 +180,14 @@ def run(page):
     assert not plan()["openings"]
     undo()
     assert len(plan()["openings"])==1
+    send("删除第一面墙")
+    check=chat.get_by_label("操作确认")
+    check.get_by_label("补充修改要求").fill("只删窗户")
+    expect(check.get_by_role("button",name="确认删除")).to_be_disabled()
+    click("修改方案")
+    expect(check).to_contain_text("偏移")
+    assert len(plan()["walls"])==4 and len(plan()["openings"])==1
+    click("拒绝")
     review("删除第一面墙","确认删除")
     assert len(plan()["walls"])==4
     send("删除第一面墙")
@@ -202,6 +210,48 @@ def run(page):
     assert response.request.post_data_json["imageConsent"] and vision.value.ok
     assert positions()==[210,210]
     expect(chat.get_by_role("button",name="撤回上一步")).to_be_enabled()
+    click("Dot")
+    def dot_send(prompt):
+        chat.get_by_label("Dot 指令").fill(prompt)
+        click("发送指令")
+    def stored():
+        return page.request.get("/api/agent",headers=agent_headers).json().get("routines",[])
+    dot_send("帮我配置一套5回家流程")
+    card=chat.get_by_label("Dot 方案确认")
+    expect(card).to_contain_text("17:00")
+    assert not stored()
+    card.get_by_label("补充修改要求").fill("改成工作日六点")
+    expect(card.get_by_role("button",name="确认发布")).to_be_disabled()
+    click("修改方案")
+    expect(card).to_contain_text("18:00")
+    expect(card).to_contain_text("工作日")
+    assert not stored()
+    page.screenshot(path=".cache/dot-publish.png")
+    click("确认发布")
+    expect(chat.get_by_text(re.compile("已发布 · 回家流程"))).to_be_visible()
+    assert stored()[0]["actions"][0]["minute"]==1080
+    click("定时任务")
+    click("暂停任务")
+    expect(chat.get_by_text("已暂停",exact=True)).to_be_visible()
+    assert stored()[0]["paused"]
+    click("核对并恢复")
+    expect(card).to_contain_text("18:00")
+    click("拒绝")
+    click("定时任务")
+    click("删除任务")
+    click("确认删除")
+    expect(chat.get_by_text("0 / 16 个任务")).to_be_visible()
+    assert not stored()
+    click("返回对话")
+    toggle.click()
+    dot_send("帮我每天9:00关灯")
+    expect(card).to_contain_text("09:00")
+    expect(card).to_contain_text("关闭")
+    click("拒绝")
+    assert not stored()
+    click("智能助手")
+    toggle.click()
+    click("开启全程 AI")
     undo("这次画错了")
     toggle.click()
     expect(toggle).not_to_be_checked()

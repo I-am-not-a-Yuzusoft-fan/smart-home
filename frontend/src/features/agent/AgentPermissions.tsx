@@ -20,6 +20,12 @@ const grants = [
     'memory',
   ],
   ['lights', '模拟灯光建议', '仅限我指定的模拟灯。每次需要先预览、再确认，不会自动执行。', 'reminders'],
+  [
+    'schedule',
+    'Dot 定时任务',
+    '管理员确认发布后按住宅时间自动操作模拟设备或另行授权的米家台灯。关闭此项会暂停已发布任务，重新启用后需逐项确认恢复。',
+    'dot',
+  ],
   ['control', 'Dot 设备控制', '仅限单台模拟灯、风扇或净化器。每次需预览并确认，保护期和家庭权限仍生效。', 'dot'],
   ['physical', 'Dot 米家真机控制', '仅限本家庭已绑定的米家台灯开关。需另行确认，定时提醒不会自动开灯。', 'control'],
   ['trace', '识图建户', '仅管理员。默认本机识图。仅在外发预览中单独勾选后，才会发送缩略图。', 'enabled'],
@@ -34,7 +40,10 @@ const grants = [
 export function toggleGrant(tools: Tools, key: keyof Tools, value: boolean): Tools {
   const next = { ...tools, [key]: value }
   if (key !== 'enabled') {
-    if (!next.inventory) next.control = false
+    if (!next.inventory) {
+      next.control = false
+      next.schedule = false
+    }
     for (const [child, , , parent] of grants) {
       if (parent !== 'enabled' && !next[parent]) next[child] = false
     }
@@ -68,13 +77,14 @@ export default function AgentPermissions({ data, busy, client, change, admin }: 
           启用本地导入和个人工具
         </label>
         <p className="mt-1.5 text-xs leading-relaxed text-text-secondary">
-          以下设置管理本地导入和 Dot。管理员可在对话中一次授权全程 AI 编辑画布和提议设备控制，不会改变此处设置。暂停或切回稳定版会保留备注和计划，重新启用后学习从头开始。退出家庭、角色变化或转为受限账号会清除个人记忆。
+          以下设置管理本地导入和 Dot。管理员可在对话中一次授权全程 AI
+          编辑画布和提议设备控制，不会改变此处设置。暂停或切回稳定版会保留备注和计划，重新启用后学习从头开始。退出家庭、角色变化或转为受限账号会清除个人记忆。
           {data.learningSince && ' 当前授权起点为 ' + timeText(data.learningSince, data.zone) + '。'}
         </p>
       </div>
       <div className="grid gap-2 sm:grid-cols-2">
         {grants
-          .filter(([k]) => !['trace', 'import'].includes(k) || admin)
+          .filter(([k]) => !['trace', 'import', 'schedule'].includes(k) || admin)
           .map(([key, label, detail, dep]) => (
             <label
               key={key}
@@ -83,12 +93,12 @@ export default function AgentPermissions({ data, busy, client, change, admin }: 
               <input
                 type="checkbox"
                 className="mt-0.5 size-4 shrink-0 accent-accent"
-                checked={next[key]}
+                checked={!!next[key]}
                 disabled={
                   busy ||
                   (!next.enabled && !next[key]) ||
                   (dep !== 'enabled' && !next[dep]) ||
-                  (key === 'control' && !next.inventory)
+                  ((key === 'control' || key === 'schedule') && !next.inventory)
                 }
                 onChange={(e) => {
                   set(toggleGrant(next, key, e.target.checked))
@@ -109,7 +119,7 @@ export default function AgentPermissions({ data, busy, client, change, admin }: 
         <div className="space-y-2 rounded-md border border-status-danger p-3">
           <p role="alert">
             {confirm === 'forget'
-              ? '停用全部工具并永久清除我的备注、提醒和偏好？'
+              ? '停用全部工具并永久清除我的定时任务、备注、提醒和偏好？'
               : '撤回「' + revoked.join('、') + '」将清除相应的记忆、提醒或学习设置。是否继续？'}{' '}
             家庭操作日志仍保留。
           </p>

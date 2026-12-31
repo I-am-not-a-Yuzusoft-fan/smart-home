@@ -75,12 +75,20 @@ func (a *agentRequest) attachHabits(items []agentItem) error {
 		return err
 	}
 	best := make(map[uuid.UUID]*agentHabit)
+	at := a.now.Hour()*60 + a.now.Minute()
+	current := func(h *agentHabit) bool { return a.tools.Dot && h.Target != nil && at >= h.Minute && at < h.Minute+30 }
 	for k, g := range groups {
 		g.habit.Days = len(g.dates)
 		if g.habit.Days < 3 {
 			continue
 		}
 		prev := best[k.id]
+		if prev != nil && current(prev) != current(&g.habit) {
+			if current(&g.habit) {
+				best[k.id] = &g.habit
+			}
+			continue
+		}
 		if prev == nil || g.habit.Days > prev.Days || g.habit.Days == prev.Days &&
 			(g.habit.Last.After(prev.Last) || g.habit.Last.Equal(prev.Last) && g.habit.Text < prev.Text) {
 			best[k.id] = &g.habit

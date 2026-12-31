@@ -26,6 +26,7 @@ import (
 )
 
 type agentClient struct {
+	server           *api.Server
 	pool             *pgxpool.Pool
 	srv              http.Handler
 	home, user, page uuid.UUID
@@ -338,6 +339,7 @@ func (a *agentClient) serve(t *testing.T, channel string) {
 	if os.Getenv("RUN_AGENT_BROWSER") == "1" {
 		s.SetStaticDir(agentTestBuild())
 	}
+	a.server = s
 	a.srv = s.Router()
 }
 

@@ -1,3 +1,4 @@
+import DecisionActions from '../agent/DecisionActions.tsx'
 import EditorToolbar from '../agent/EditorToolbar.tsx'
 import { editorSession, type Attachment, type EditorReview } from '../agent/editorActions.ts'
 import { isAgentUndo } from '../agent/movement.ts'
@@ -9,7 +10,6 @@ import { lazy, Suspense } from 'react'
 import {
   AlertTriangle,
   Bot,
-  Check,
   CheckCircle2,
   Cpu,
   FolderUp,
@@ -292,9 +292,11 @@ export default function ButlerPanel({
     approvedQuestion?: string,
     target?: ButlerModelStatus,
     attachments?: Attachment,
+    revising?: string,
   ) => {
     const text = rawText.trim()
-    if (!text || inFlight.current || sending || executingId || reviewEdit || confirmingEdit.current) return
+    if (!text || inFlight.current || sending || executingId || (reviewEdit && !revising) || confirmingEdit.current)
+      return
     if (models.review) return
     const direct = route.direct && canUseModel
     if (direct && (!route.target?.configured || clarifyItemId || approvedQuestion)) {
@@ -323,7 +325,10 @@ export default function ButlerPanel({
     setSendingMode(attachments ? 'saving' : permissions.allowExternalLLM ? 'external' : 'local')
     if (!clarifyItemId) {
       setInput('')
-      setMessages((prev) => [...prev, { id: `u-${Date.now()}`, role: 'user', text, createdAt: Date.now() }])
+      setMessages((prev) => [
+        ...prev,
+        { id: `u-${Date.now()}`, role: 'user', text: revising ?? text, createdAt: Date.now() },
+      ])
     }
     onMascotEvent({ type: 'BUTLER_THINKING' })
 
@@ -1093,39 +1098,33 @@ export default function ButlerPanel({
                                       <span>我已核对影响范围和当前安全条件</span>
                                     </label>
                                   )}
-                                  <div className="flex items-center gap-2">
-                                    <button
-                                      type="button"
-                                      disabled={!!executingId}
-                                      onClick={() => handleCancelAction(msg.id)}
-                                      className="min-h-8 rounded-md border border-border-default bg-bg-app px-3 py-1 text-xs font-medium text-text-secondary transition-colors hover:bg-bg-subtle hover:text-text-primary"
-                                    >
-                                      取消
-                                    </button>
-                                    <button
-                                      type="button"
-                                      disabled={!!executingId || sending || (pr.highRisk && reviewedId !== msg.id)}
-                                      onClick={() => void handleConfirmExecute(msg)}
-                                      className={`flex min-h-8 flex-1 items-center justify-center gap-1 rounded-md px-3 py-1 text-xs font-medium transition-opacity disabled:cursor-not-allowed disabled:opacity-45 ${
-                                        pr.highRisk
-                                          ? 'bg-status-danger text-white hover:opacity-90'
-                                          : 'bg-accent text-accent-foreground hover:opacity-90'
-                                      }`}
-                                    >
-                                      {executingId === msg.id ? (
-                                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                      ) : (
-                                        <Check className="h-3.5 w-3.5" />
-                                      )}
-                                      <span>
-                                        {executingId === msg.id
-                                          ? '正在执行…'
-                                          : pr.highRisk
-                                            ? '高危二次确认执行'
-                                            : '确认执行'}
-                                      </span>
-                                    </button>
-                                  </div>
+                                  <DecisionActions
+                                    busy={!!executingId || sending}
+                                    disabled={pr.highRisk && reviewedId !== msg.id}
+                                    danger={pr.highRisk}
+                                    confirm={
+                                      executingId === msg.id
+                                        ? '正在执行…'
+                                        : pr.highRisk
+                                          ? '高危二次确认执行'
+                                          : '确认执行'
+                                    }
+                                    onReject={() => handleCancelAction(msg.id)}
+                                    onConfirm={() => void handleConfirmExecute(msg)}
+                                    onRevise={(note) => {
+                                      handleCancelAction(msg.id)
+                                      if (!route.direct) {
+                                        setInput(note)
+                                        return
+                                      }
+                                      void sendUtterance(
+                                        '调整上次未执行的控制方案，原指令：' +
+                                          (msg.utterance ?? '').slice(0, 3000) +
+                                          '。修改要求：' +
+                                          note,
+                                      )
+                                    }}
+                                  />
                                 </div>
                               )}
                             </div>
@@ -1167,22 +1166,24 @@ export default function ButlerPanel({
                     {reviewEdit.kind === 'delete' && (
                       <p className="text-text-secondary">布局可在本页撤回。设备绑定、历史和个人记录可能无法恢复。</p>
                     )}
-                    <div className="grid grid-cols-2 gap-2">
-                      <button
-                        type="button"
-                        className="rounded-lg border border-border-default p-2"
-                        onClick={() => void resolveEdit(false)}
-                      >
-                        取消
-                      </button>
-                      <button
-                        type="button"
-                        className="rounded-lg bg-red-700 p-2 font-semibold text-white"
-                        onClick={() => void resolveEdit(true)}
-                      >
-                        {reviewEdit.kind === 'delete' ? '确认删除' : '确认控制'}
-                      </button>
-                    </div>
+                    <DecisionActions
+                      danger
+                      busy={sending}
+                      confirm={reviewEdit.kind === 'delete' ? '确认删除' : '确认控制'}
+                      onReject={() => void resolveEdit(false)}
+                      onConfirm={() => void resolveEdit(true)}
+                      onRevise={(note) => {
+                        const feedback =
+                          '原方案未执行。原请求：' +
+                          reviewEdit.prompt.slice(0, 2600) +
+                          '。原方案：' +
+                          reviewEdit.details.slice(0, 780) +
+                          '。请只按以下新要求调整：' +
+                          note
+                        setReviewEdit(undefined)
+                        void sendUtterance(feedback, undefined, undefined, undefined, undefined, note)
+                      }}
+                    />
                   </section>
                 )}
                 {scope?.user.role === 'admin' && !reviewEdit && (

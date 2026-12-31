@@ -71,6 +71,7 @@ func (s *Server) registerAgent(r chi.Router) {
 	r.Post("/api/agent/plan", s.agent((*agentRequest).applyPlan))
 	r.Post("/api/agent/infer", s.infer)
 	r.Post("/api/agent/dot", s.agent((*agentRequest).dotEdit))
+	r.Post("/api/agent/dot/routines", s.agent((*agentRequest).routine))
 	r.Post("/api/agent/dot/switch", s.agent((*agentRequest).dotSwitch))
 	r.Put("/api/agent/tools", s.agent((*agentRequest).setTools))
 	r.Put("/api/agent/memory/{id}", s.agent((*agentRequest).saveMemo))
@@ -89,6 +90,7 @@ type agentTools struct {
 	Dot       bool `json:"dot"`
 	Control   bool `json:"control"`
 	Physical  bool `json:"physical"`
+	Schedule  bool `json:"schedule"`
 }
 
 type agentRequest struct {
@@ -103,6 +105,7 @@ type agentRequest struct {
 	revision   int64
 	tools      agentTools
 	entries    []dotEntry
+	routines   []dotRoutine
 	dotAction  *dotIntent
 	cloud      bool
 	learnFrom  *time.Time
@@ -259,10 +262,10 @@ func (a *agentRequest) load() error {
 		// GET already uses one repeatable-read snapshot. Fetch the same scope
 		// and only this user's profile in a single round trip. An absent profile
 		// means revision zero with every tool off.
-		const read = `SELECT h.time_zone,COALESCE(p.revision,0),COALESCE(p.tools,'{}'::jsonb),p.learn_from,COALESCE(p.tools->'dotEntries','[]'::jsonb)` +
+		const read = `SELECT h.time_zone,COALESCE(p.revision,0),COALESCE(p.tools,'{}'::jsonb),p.learn_from,COALESCE(p.tools->'dotEntries','[]'::jsonb),COALESCE(p.tools->'dotRoutines','[]'::jsonb)` +
 			actor + ` LEFT JOIN agent_profile p ON p.owner_id=u.id AND p.household_id=u.household_id ` + scope
 		err = a.tx.QueryRow(a.ctx, read, a.user, a.home, a.account.Role, a.account.AccessRevision).
-			Scan(&homeZone, &a.revision, &a.tools, &a.learnFrom, &a.entries)
+			Scan(&homeZone, &a.revision, &a.tools, &a.learnFrom, &a.entries, &a.routines)
 	}
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -278,8 +281,8 @@ func (a *agentRequest) load() error {
 	if !write {
 		return nil
 	}
-	err = a.tx.QueryRow(a.ctx, `SELECT revision,tools,learn_from,COALESCE(tools->'dotEntries','[]'::jsonb) FROM agent_profile WHERE owner_id=$1 AND household_id=$2`, a.user, a.home).
-		Scan(&a.revision, &a.tools, &a.learnFrom, &a.entries)
+	err = a.tx.QueryRow(a.ctx, `SELECT revision,tools,learn_from,COALESCE(tools->'dotEntries','[]'::jsonb),COALESCE(tools->'dotRoutines','[]'::jsonb) FROM agent_profile WHERE owner_id=$1 AND household_id=$2 FOR UPDATE`, a.user, a.home).
+		Scan(&a.revision, &a.tools, &a.learnFrom, &a.entries, &a.routines)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
@@ -312,10 +315,10 @@ func (a *agentRequest) setTools() (any, error) {
 	if tools == nil {
 		return nil, agentInvalid("请选择工具授权。")
 	}
-	if (tools.Trace || tools.Import) && a.account.Role != "admin" {
+	if (tools.Trace || tools.Import || tools.Schedule) && a.account.Role != "admin" {
 		return nil, agentDenied()
 	}
-	if tools.Import && !tools.Trace || tools.Control && (!tools.Dot || !tools.Inventory) || tools.Physical && !tools.Control {
+	if tools.Schedule && (!tools.Dot || !tools.Inventory) || tools.Import && !tools.Trace || tools.Control && (!tools.Dot || !tools.Inventory) || tools.Physical && !tools.Control {
 		return nil, agentInvalid("请先启用对应的识图、Dot 或物品读取权限。")
 	}
 	if tools.Memory && !tools.Inventory || tools.Learn && !tools.Inventory ||
@@ -358,6 +361,11 @@ func (a *agentRequest) setTools() (any, error) {
 		}
 		a.entries = kept
 	}
+	for n := range a.routines {
+		if !tools.Enabled || !tools.Dot || !tools.Inventory || !tools.Schedule || (a.routines[n].Physical && !tools.Physical) {
+			a.routines[n].Paused = true
+		}
+	}
 	a.tools = *tools
 	return a.save()
 }
@@ -367,6 +375,7 @@ func (a *agentRequest) forget() (any, error) {
 		return nil, err
 	}
 	a.tools = agentTools{}
+	a.routines = nil
 	a.entries = nil
 	a.learnFrom = nil
 	return a.save()
@@ -377,12 +386,13 @@ func (a *agentRequest) save() (any, error) {
 	// Internal JSON stays out of the grant API. A client can never replace its journal via PUT /tools.
 	type privateProfile struct {
 		agentTools
-		Entries []dotEntry `json:"dotEntries,omitempty"`
+		Entries  []dotEntry   `json:"dotEntries,omitempty"`
+		Routines []dotRoutine `json:"dotRoutines,omitempty"`
 	}
 	_, err := a.tx.Exec(a.ctx, `INSERT INTO agent_profile(owner_id,household_id,revision,tools,learn_from)
         VALUES($1,$2,$3,$4,$5) ON CONFLICT(owner_id,household_id) DO UPDATE
         SET revision=EXCLUDED.revision,tools=EXCLUDED.tools,learn_from=EXCLUDED.learn_from,
-            pending_id=NULL,pending_until=NULL,pending_digest=NULL`, a.user, a.home, a.revision, privateProfile{a.tools, a.entries}, a.learnFrom)
+            pending_id=NULL,pending_until=NULL,pending_digest=NULL`, a.user, a.home, a.revision, privateProfile{a.tools, a.entries, a.routines}, a.learnFrom)
 	if err != nil {
 		return nil, err
 	}

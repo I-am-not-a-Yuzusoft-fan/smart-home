@@ -238,6 +238,9 @@ func main() {
      DELETE FROM household_event WHERE created_at<now()-interval '30 days' AND (kind<>'warning' OR status='resolved')`)
 		return err
 	})
+	if os.Getenv("RELEASE_CHANNEL") == "latest" && os.Getenv("AGENT_ENABLED") == "true" {
+		go periodic(ctx, pool, srv, log, 81804, 15*time.Second, srv.RunDotSchedules)
+	}
 	sensorReporter := control.NewSensorReporter(pool, hub)
 	srv.SetSensorReporter(sensorReporter)
 	go periodic(ctx, pool, srv, log, 81802, 5*time.Second, sensorReporter.Report)

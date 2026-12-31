@@ -3,17 +3,24 @@ import { request, type SessionUser } from '../../api/client.ts'
 import type { DraftWall } from './trace.ts'
 
 export type AgentUser = SessionUser
-export type Tools = Record<'enabled' | 'inventory' | 'memory' | 'learn' | 'reminders' | 'lights' | 'trace' | 'import' | 'dot' | 'control' | 'physical', boolean>
+export type RoutineAction={itemId:string; minute:number;on:boolean}
+export type RoutineDraft={title:string;repeat:'once'|'daily'|'weekdays'|'weekends';date?:string;actions:RoutineAction[]}
+export type Routine=RoutineDraft & {id:string;physical?:boolean;zone:string;start:string;paused:boolean;targets:{name:string;type:string;room:string}[];lastDate?:string;lastSlot:number;completed:number;status?:'running'|'ok'|'missed'|'blocked'}
+export type RoutinePreview={token:string;expires:string;routine:Routine}
+export type DotNotice={itemId:string;kind:'habit'|'safety';text:string;on?:boolean}
+export type Tools = {schedule?:boolean} & Record<'enabled' | 'inventory' | 'memory' | 'learn' | 'reminders' | 'lights' | 'trace' | 'import' | 'dot' | 'control' | 'physical', boolean>
 export type Entry = { id: string; text: string; minute: number | null; date?: string; completed?: string; due?: boolean }
 export type JournalChange = {op:'add'; text:string; minute:number|null; date?:string} | {op:'done'|'remove'; id:string}
 export type Memo = { note: string; minute: number | null; target: boolean | null; muted: boolean }
 export type Habit = { minute: number; days: number; last: string; text: string; target: boolean | null }
 export type AgentItem = {
+  schedulable?:boolean
   id: string; name: string; kind: 'device' | 'furniture'; typeName: string; typeKey: string
   room: string; roomHash: string; x: number; y: number; status: string; on: boolean | null; updated: string | null
   lamp: boolean; memo: Memo; habit?: Habit; due: boolean; done: boolean
 }
 export type Dashboard = {
+  routines?:Routine[]; notices?:DotNotice[]
   entries?: Entry[]
   revision: number; tools: Tools; zone: string; now: string; learningSince?: string; items: AgentItem[]
 }
@@ -83,7 +90,7 @@ export type ImportItem = {name:string; typeKey:string; x:number; y:number; rotat
 export type RoomHint = {hash:string; name:string; kind:string}
 export type PlacedItem = ImportItem & {wall?: number; fixed:boolean; reason?:string}
 export type Draft = { previewOnly?:boolean; version: number; walls: DraftWall[]; automatic?:boolean; append?:boolean; items?:ImportItem[]; rooms?:RoomHint[] }
-export const dueCount = (d:Dashboard) => d.items.filter(i=>i.due).length + (d.entries?.filter(e=>e.due).length ?? 0)
+export const dueCount = (d:Dashboard) => (d.notices?.length ?? 0) + d.items.filter(i=>i.due).length + (d.entries?.filter(e=>e.due).length ?? 0)
 
 
 export function agentClient({ id: userID, householdId, accessRevision }: AgentUser, editor = false) {
@@ -103,6 +110,9 @@ export function agentClient({ id: userID, householdId, accessRevision }: AgentUs
     infer: (rev:number, input:InferenceInput, signal:AbortSignal) => call<Proposal>('/infer','POST',rev,input,signal),
     dashboard: () => call<Dashboard>(''),
     tick: () => call<Tick>('/tick'),
+    planRoutine:(rev:number,draft:RoutineDraft,id?:string)=>call<RoutinePreview>('/dot/routines','POST',rev,{op:'preview',draft,id}),
+    publishRoutine:(rev:number,draft:RoutineDraft,token:string,id?:string,confirmPhysical=false)=>call<Dashboard>('/dot/routines','POST',rev,{op:'publish',draft,token,id,confirmPhysical}),
+    manageRoutine:(rev:number,op:'pause'|'remove',id:string)=>call<Dashboard>('/dot/routines','POST',rev,{op,id}),
     journal: (rev:number, change:JournalChange) => call<Dashboard>('/dot','POST',rev,change),
     propose: (rev:number, itemId:string, on:boolean) => call<SwitchPreview>('/dot/switch','POST',rev,{itemId,on}),
     switch: (rev:number, p:SwitchPreview) => call<{status:string}>('/dot/switch','POST',rev,{itemId:p.item.id,on:p.on,token:p.token}),

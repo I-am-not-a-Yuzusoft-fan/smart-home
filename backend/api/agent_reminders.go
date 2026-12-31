@@ -46,6 +46,14 @@ func (a *agentRequest) tick() (any, error) {
 			return nil, err
 		}
 	}
+	if a.tools.Enabled && a.tools.Dot && a.tools.Inventory {
+		value, err := a.dashboard()
+		if err != nil {
+			return nil, err
+		}
+		due += len(value.(agentDashboard).Notices)
+		poll = true
+	}
 	return map[string]any{"poll": poll, "revision": a.revision, "due": due}, nil
 }
 

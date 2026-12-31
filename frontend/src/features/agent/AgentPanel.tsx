@@ -50,7 +50,7 @@ export default function AgentPanel({ route, onLock, mode, client, tick, onTick, 
       const due = dueCount(next)
       const t = next.tools
       setData(next)
-      onTick({ poll: t.enabled && t.reminders, due, revision: next.revision })
+      onTick({ poll: t.enabled && (t.reminders || (t.dot && t.inventory)), due, revision: next.revision })
       if (initial) setMessage('')
     },
     [onTick],

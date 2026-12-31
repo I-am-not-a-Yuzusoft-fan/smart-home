@@ -9,7 +9,7 @@ const lamp: AgentItem = {
   due: false, done: false, lamp: true, memo: { muted: false, note: '换灯泡', minute: null, target: null },
 }
 const grants: Tools = {
-  dot: false, control: false, physical: false, import:false,
+  dot: false, control: false, physical: false, schedule: false, import:false,
   enabled: true, memory: true, inventory: true, lights: true, reminders: true, learn: true, trace: true,
 }
 
@@ -41,6 +41,7 @@ describe('私人记忆', () => {
     expect(limited[1]).toContain('2 条')
   })
   it('撤权连带关闭相依工具，再授权必须重新勾选', () => {
+    expect(toggleGrant({...grants,dot:true,schedule:true},'dot',false).schedule).toBe(false)
     const revoked = toggleGrant(grants, 'inventory', false)
     expect(revoked).toEqual({ ...grants, inventory: false, memory: false, lights: false, reminders: false, learn: false })
     expect(toggleGrant(revoked, 'inventory', true).lights).toBe(false)

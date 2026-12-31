@@ -20,15 +20,20 @@ import { editorContext } from './editorContext.ts'
 import InferenceReview from './InferenceReview.tsx'
 import { inferInput, type Inquiry, type InferenceInput } from './inference.ts'
 import { interpret, type ToolIntent } from './intent.ts'
+import DecisionActions from './DecisionActions'
+import { RoutineList, RoutineSummary } from './RoutinePanel'
+import type { RoutineDraft, RoutinePreview } from './client'
+import { localRoutine, refineRoutine, describeRoutine, draftOf, reminderOnly, wantsRoutine } from './routines'
 import AgentMemory from './AgentMemory.tsx'
 import AgentReminders from './AgentReminders.tsx'
 
 type Card =
+  | { kind: 'routine'; draft: RoutineDraft; result: RoutinePreview; id?: string }
   | { kind: 'switch'; result: SwitchPreview }
   | { kind: 'edit'; change: JournalChange; summary: string }
   | { kind: 'note'; item: AgentItem; note: string }
 
-type View = 'chat' | 'trace' | 'memory' | 'reminders' | 'entries'
+type View = 'routines' | 'chat' | 'trace' | 'memory' | 'reminders' | 'entries'
 type Line = { user?: boolean; text: string }
 type Props = { route?: ChatRoute; actions: Actions; workspace: Workspace }
 
@@ -48,7 +53,13 @@ export default function ToolChat({ actions, workspace, route }: Props) {
   const request = useRef<AbortController | null>(null)
   const submitted = useRef<string | undefined>(undefined)
   const enabled = tools.enabled && tools.dot
-  const due = dueCount(data)
+  const due = dueCount(data) - (data.notices?.length ?? 0)
+  const canPlan = tools.inventory && workspace.user.role === 'admin'
+  const [dismissed, setDismissed] = useState<string[]>([])
+  useEffect(() => {
+    setPending(undefined)
+    request.current?.abort()
+  }, [route?.session])
   const card = pending?.rev === rev ? pending.card : undefined
   const ticket = card && 'result' in card && card.result.token ? card.result : undefined
   useEffect(
@@ -84,11 +95,60 @@ export default function ToolChat({ actions, workspace, route }: Props) {
     accept(next)
     line(notice)
   }
+  async function previewRoutine(draft: RoutineDraft, id?: string) {
+    if (!canPlan) return line('请使用管理员账号，在工具权限中开启读取物品与状态。')
+    const result = await client.planRoutine(rev, draft, id)
+    review({ kind: 'routine', draft, result, id })
+  }
+  function revise(note: string) {
+    if (!card || busy) return
+    if (card.kind === 'routine' && !route?.direct) {
+      const next = refineRoutine(card.draft, note, data)
+      if (typeof next === 'string') {
+        line(next)
+        return
+      }
+      line(note, true)
+      setPending(undefined)
+      run(() => previewRoutine(next, card.id))
+      return
+    }
+    const summary =
+      card.kind === 'routine'
+        ? describeRoutine(card.result.routine)
+        : card.kind === 'switch'
+          ? itemName(card.result.item) + onText(card.result.on)
+          : card.kind === 'note'
+            ? card.note
+            : card.summary
+    setPending(undefined)
+    if (route?.direct) {
+      const type = card.kind === 'routine' ? '定时流程' : '待确认方案'
+      directMessage(
+        ('修改' + type + '，只生成新草案。原方案：' + summary.slice(0, 220) + '。修改要求：' + note).slice(0, 500),
+        note,
+        card.kind === 'routine' ? card.id : undefined,
+      )
+    } else {
+      setText(note)
+      line('原方案已拒绝。请补全新的指令后发送。')
+    }
+  }
   function confirm() {
     if (!card || busy || expired) return
     run(async () => {
       submitted.current = ticket?.token
-      if (card.kind === 'switch') {
+      if (card.kind === 'routine') {
+        const next = await client.publishRoutine(
+          rev,
+          card.draft,
+          card.result.token,
+          card.id,
+          card.result.routine.physical === true,
+        )
+        setPending(undefined)
+        sync(next, '已发布 · ' + describeRoutine(card.result.routine) + '。可在「定时任务」暂停或修改。')
+      } else if (card.kind === 'switch') {
         await client.switch(rev, card.result)
         setPending(undefined)
         line(itemName(card.result.item) + ' · 已' + onText(card.result.on))
@@ -168,8 +228,8 @@ export default function ToolChat({ actions, workspace, route }: Props) {
         .map((m) => m.text),
     })
   }
-  function directMessage(prompt: string) {
-    if (!enabled || busy || card || !prompt || !route?.direct || !route.target?.configured) return
+  function directMessage(prompt: string, revising?: string, editingId?: string) {
+    if (!enabled || busy || (card && !revising) || !prompt || !route?.direct || !route.target?.configured) return
     const history = context.current.session === route.session ? context.current.lines : []
     submitTask(
       inferInput(
@@ -177,9 +237,11 @@ export default function ToolChat({ actions, workspace, route }: Props) {
         { inventory: route.devices && tools.inventory, history: true, canvas: route.canvas },
       ),
       route.session,
+      editingId,
+      revising,
     )
   }
-  function submitTask(input: InferenceInput, session?: number) {
+  function submitTask(input: InferenceInput, session?: number, editingId?: string, display?: string) {
     if ((!question && !session) || busy) return
     const controller = new AbortController()
     request.current?.abort()
@@ -190,7 +252,7 @@ export default function ToolChat({ actions, workspace, route }: Props) {
         if (controller.signal.aborted) return
         setQuestion(undefined)
         setText('')
-        line(input.prompt, true)
+        line(display ?? input.prompt, true)
         const source = input.model + ' · ' + proposal.steps + ' 轮'
         if (session) {
           const prior = context.current.session === session ? context.current.lines : []
@@ -202,6 +264,14 @@ export default function ToolChat({ actions, workspace, route }: Props) {
           line(source + '\n' + proposal.text)
           return
         }
+        if (reminderOnly(input.prompt) && (proposal.tool === 'switch' || proposal.tool === 'routine'))
+          return line('你要求的是提醒，模型却提出了设备控制，已停止。请让它只设置提醒。')
+        if (proposal.tool === 'routine') {
+          line(source + ' · ' + (proposal.text || '已拟好时间和步骤，请核对。'))
+          return await previewRoutine(proposal.routine, editingId)
+        }
+        if (wantsRoutine(input.prompt) || editingId || input.prompt.startsWith('修改定时流程'))
+          return line('未收到可发布的流程。请补充日期与目标，设备保持原状。')
         if (proposal.tool === 'layout' || proposal.tool === 'move') return line('请在智能助手中编辑户型。')
         line(source + ' · 以下内容仍需你核对。')
         if (proposal.tool === 'remember' || proposal.tool === 'remind') {
@@ -237,10 +307,33 @@ export default function ToolChat({ actions, workspace, route }: Props) {
     request.current = controller
     run(async () => {
       try {
-        const current = prompt.includes('提醒') ? await client.dashboard() : data
+        const current = /提醒|安全|微波炉|未关|没关|灯|回家|任务|开着/.test(prompt) ? await client.dashboard() : data
         if (controller.signal.aborted) return
         if (current !== data) accept(current)
         if (current.revision !== rev) return line('授权或记录已更新，请核对后再发送。')
+        if (/^(查看|管理|我的)?定时任务$/.test(prompt)) return setView('routines')
+        if (/微波炉|安全检查|哪些.*没关|有没有.*未关|还有.*开着/.test(prompt)) {
+          const warnings = (current.notices ?? []).filter((n) => n.kind === 'safety')
+          return line(
+            warnings.length
+              ? warnings
+                  .map((n) => (current.items.find((i) => i.id === n.itemId)?.name ?? '设备') + ' · ' + n.text)
+                  .join('\n')
+              : '当前没有可见的未关提示。未接入或无读数的电器仍需现场核对。',
+          )
+        }
+        const draft = localRoutine(prompt, current)
+        if (typeof draft === 'string') return line(draft)
+        if (draft) {
+          if (/回家|到家/.test(prompt))
+            line(
+              '已按现有可定时设备拟定，默认按下午到家估算。' +
+                (!current.items.some((i) => i.schedulable && i.typeKey === 'smart_window')
+                  ? '没有可用电动推窗器，未安排开窗。'
+                  : ''),
+            )
+          return await previewRoutine(draft)
+        }
         const action = interpret(mode, prompt, current)
         await propose(action, prompt, controller)
       } catch (e) {
@@ -273,11 +366,29 @@ export default function ToolChat({ actions, workspace, route }: Props) {
             返回对话
           </Button>
           <strong className="text-xs">
-            {{ memory: '物品记忆', trace: '精细描图', entries: '私人记忆', reminders: '今日提醒' }[view]}
+            {
+              {
+                routines: '定时任务',
+                memory: '物品记忆',
+                trace: '精细描图',
+                entries: '私人记忆',
+                reminders: '今日提醒',
+              }[view]
+            }
           </strong>
           <span className="ml-auto text-xs text-text-muted">{data.now.slice(11, 16)} · 住宅时间</span>
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-4 text-sm">
+          {view === 'routines' && (
+            <RoutineList
+              routines={data.routines ?? []}
+              busy={busy}
+              onRefresh={() => run(async () => accept(await client.dashboard()))}
+              onPause={(r) => actions.change(() => client.manageRoutine(rev, 'pause', r.id), '已暂停。')}
+              onDelete={(r) => actions.change(() => client.manageRoutine(rev, 'remove', r.id), '已删除任务。')}
+              onEdit={(r) => run(() => previewRoutine(draftOf(r), r.id))}
+            />
+          )}
           {view === 'memory' && tools.inventory && <AgentMemory {...actions} />}
           {view === 'reminders' && tools.reminders && <AgentReminders {...actions} />}
           {view === 'entries' && tools.memory && (
@@ -307,6 +418,7 @@ export default function ToolChat({ actions, workspace, route }: Props) {
       </>
     )
   const options: [View, string][] = []
+  if (canPlan) options.push(['routines', '定时任务'])
   if (tools.reminders) options.push(['reminders', '今日提醒' + (due ? ' ' + due : '')])
   if (tools.memory) options.push(['entries', '私人记忆'])
   if (tools.inventory) options.push(['memory', '物品记忆'])
@@ -324,6 +436,38 @@ export default function ToolChat({ actions, workspace, route }: Props) {
         className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-3 py-3 text-sm"
         aria-live="polite"
       >
+        {(data.notices ?? []).map((n) => {
+          const item = data.items.find((i) => i.id === n.itemId)
+          const id = n.itemId + n.text
+          if (!item || dismissed.includes(id)) return null
+          return (
+            <section key={id} className="space-y-2 rounded-xl border border-border-default bg-bg-app p-3 text-xs">
+              <strong>
+                {n.kind === 'safety' ? '未关检查' : '习惯建议'} · {itemName(item)}
+              </strong>
+              <p>{n.text}</p>
+              <div className="flex gap-2">
+                {n.kind === 'habit' &&
+                  n.on != null &&
+                  tools.control &&
+                  ['lamp', 'ceiling_light', 'desk_lamp', 'light_strip', 'fan', 'purifier'].includes(item.typeKey) && (
+                    <Button
+                      size="xs"
+                      disabled={busy || !!card}
+                      onClick={() =>
+                        run(() => propose({ kind: 'switch', item, on: n.on! }, n.text, new AbortController()))
+                      }
+                    >
+                      核对并{onText(n.on)}
+                    </Button>
+                  )}
+                <Button size="xs" variant="ghost" onClick={() => setDismissed((old) => [...old, id])}>
+                  本次知道了
+                </Button>
+              </div>
+            </section>
+          )
+        })}
         {!!due && (
           <button
             type="button"
@@ -341,12 +485,17 @@ export default function ToolChat({ actions, workspace, route }: Props) {
           <div className="space-y-2 rounded-xl border border-border-default bg-bg-app p-3">
             <h3 className="flex items-center gap-2 font-semibold">
               <NotebookPen size={16} />
-              今天需要我记住什么？
+              今天需要我安排什么？
             </h3>
             <p className="text-xs leading-relaxed text-text-secondary">
-              按住宅时区 {data.zone} 提醒，页面在前台时通知。提醒不会自动控制设备。
+              按住宅时区 {data.zone} 安排。提醒仅通知，定时任务确认发布后由服务端执行。
             </p>
-            {['每天 21:30 提醒我关灯', '记住 备用钥匙在玄关', '查看习惯建议'].map((s) => (
+            {[
+              ...(canPlan ? ['帮我每天 9:00 关灯', '帮我配置一套5回家流程'] : []),
+              '每天 21:30 提醒我关灯',
+              '记住 备用钥匙在玄关',
+              '查看习惯建议',
+            ].map((s) => (
               <button
                 key={s}
                 type="button"
@@ -370,8 +519,19 @@ export default function ToolChat({ actions, workspace, route }: Props) {
           </div>
         ))}
         {card && (
-          <div className="space-y-2 rounded-xl border border-accent-border bg-bg-app p-3">
-            {card.kind === 'switch' ? (
+          <div aria-label="Dot 方案确认" className="space-y-2 rounded-xl border border-accent-border bg-bg-app p-3">
+            {card.kind === 'routine' ? (
+              <>
+                <RoutineSummary routine={card.result.routine} />
+                <p className="text-xs leading-relaxed text-text-secondary">
+                  {card.result.routine.physical
+                    ? '包含真实米家台灯。授权后，Dot 将按以上时间自动开关真机，之后不再逐次询问。'
+                    : '确认后授权 Dot 按时自动操作以上模拟设备，关闭页面仍会运行。'}
+                  服务休眠时可能错过，不会补发。
+                  {card.id ? '发布将替换原任务。' : ''}
+                </p>
+              </>
+            ) : card.kind === 'switch' ? (
               <>
                 <p>{itemName(card.result.item)}</p>
                 <strong className="text-accent">
@@ -390,34 +550,48 @@ export default function ToolChat({ actions, workspace, route }: Props) {
               <p className="break-words">{card.summary}</p>
             )}
             {expired && <p className="text-xs">预览已过期，请取消后重新发送。</p>}
-            <div className="flex gap-2">
-              <Button
-                size="sm"
-                disabled={busy}
-                onClick={() => {
-                  setPending(undefined)
-                  line('已取消，未执行。')
-                }}
-              >
-                取消
-              </Button>
-              <Button size="sm" variant="default" disabled={busy || expired} onClick={confirm}>
-                {card.kind === 'switch'
-                  ? card.result.physical
-                    ? '确认操作真机'
-                    : '确认执行'
-                  : card.kind === 'edit' && card.change.op === 'remove'
-                    ? '确认删除'
-                    : '确认保存'}
-              </Button>
-            </div>
+            <DecisionActions
+              key={ticket?.token ?? card.kind}
+              busy={busy}
+              disabled={expired}
+              onConfirm={confirm}
+              onReject={() => {
+                setPending(undefined)
+                line('已拒绝，未执行。')
+              }}
+              onRevise={revise}
+              hint={card.kind === 'routine' ? '例如改为工作日，去掉开窗…' : undefined}
+              danger={
+                (card.kind === 'routine' && card.result.routine.physical) ||
+                (card.kind === 'switch' && card.result.physical) ||
+                (card.kind === 'edit' && card.change.op === 'remove')
+              }
+              confirm={
+                card.kind === 'routine'
+                  ? card.result.routine.physical
+                    ? '授权真机并发布'
+                    : '确认发布'
+                  : card.kind === 'switch'
+                    ? card.result.physical
+                      ? '确认操作真机'
+                      : '确认执行'
+                    : card.kind === 'edit' && card.change.op === 'remove'
+                      ? '确认删除'
+                      : '确认保存'
+              }
+            />
           </div>
         )}
       </div>
       <form
+        hidden={!!card}
         className="shrink-0 space-y-2 border-t border-border-default p-2"
         onSubmit={(e) => {
           e.preventDefault()
+          if (/^(查看|管理|我的)?定时任务$/.test(text.trim()) && canPlan) {
+            setText('')
+            return setView('routines')
+          }
           if (route?.direct) directMessage(text.trim())
           else send(text)
         }}

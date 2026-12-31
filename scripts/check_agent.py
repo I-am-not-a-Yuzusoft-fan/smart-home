@@ -362,7 +362,7 @@ def memory(page, panel, writes):
     click("发送指令")
     expect(panel.get_by_text("关闭 → 开启")).to_be_visible()
     page.screenshot(path=".cache/dot-switch-confirm.png")
-    click("取消")
+    click("拒绝")
     click("智能助手")
     expect(panel.get_by_label("输入管家指令")).to_be_visible()
     click("Dot")

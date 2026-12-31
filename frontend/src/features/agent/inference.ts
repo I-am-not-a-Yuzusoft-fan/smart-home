@@ -35,6 +35,7 @@ export function inferInput(
 }
 export type InferenceInput = ReturnType<typeof inferInput>
 export type Proposal = { steps: number } & (
+  | { tool: 'routine'; routine: import('./client.ts').RoutineDraft; text?:string }
   | { tool: 'reply'; text: string }
   | { tool: 'layout'; draft: Draft; text?: string }
   | { tool: 'remember'; text: string }

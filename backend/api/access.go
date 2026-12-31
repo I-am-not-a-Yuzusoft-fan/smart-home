@@ -154,6 +154,9 @@ func (s *Server) accessContext(ctx context.Context, a Account, session string) (
 // Authorize is called at the device boundary, including delayed mode steps.
 // A caller cannot adopt an administrator's rights by forwarding a device ID.
 func (s *Server) Authorize(ctx context.Context, actor, item uuid.UUID, capability string, value any) error {
+	if dispatch, ok := ctx.Value(dotDispatchKey{}).(*dotDispatch); ok {
+		return s.authorizeRoutine(ctx, dispatch, actor, item, capability, value)
+	}
 	a, ok := AccountFrom(ctx)
 	denied := errors.New("此设备或时段未获授权，请重新检查家庭权限")
 	if !ok || a.HouseholdID == nil || actor != uuid.UUID(a.ID) || *a.HouseholdID != store.HouseholdFrom(ctx) {
