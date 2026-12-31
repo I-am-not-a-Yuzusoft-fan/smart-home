@@ -74,7 +74,7 @@ function exact(items: AgentItem[], s: string) {
 }
 export function interpret(mode: 'agent' | 'dot', raw: string, data: Dashboard): ToolIntent {
   const t = data.tools
-  if (!t.enabled) return denied('启用 Agent 模式和个人工具')
+  if (!t.enabled) return denied('启用本地导入和个人工具')
   const dot = mode === 'dot'
   if (dot && !t.dot) return denied('启用 Dot')
   const s = raw

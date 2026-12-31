@@ -26,7 +26,7 @@ const grants = [
   [
     'import',
     '导入房间与物品',
-    '仅管理员。选择 JSON 后直接导入并校正物品位置。另授权读取物品后可按指令移动家具，支持在当前页面聊天撤回。不替换已有户型，不导入凭据。',
+    '仅管理员。选择 JSON 后直接导入并校正物品位置。全程 AI 会单独取得当前会话的画布权限。不替换已有户型，不导入凭据。',
     'trace',
   ],
 ] as const
@@ -50,7 +50,7 @@ export default function AgentPermissions({ data, busy, client, change, admin }: 
     .map(([, title]) => title)
   const dirty = (Object.keys(next) as (keyof Tools)[]).some((k) => next[k] !== data.tools[k])
   const submit = () =>
-    change(() => client.tools(data.revision, next), next.enabled ? '授权已更新。' : 'Agent 已暂停。')
+    change(() => client.tools(data.revision, next), next.enabled ? '授权已更新。' : '本地导入和个人工具已暂停。')
   return (
     <div className="space-y-4">
       <div className="rounded-lg bg-bg-app p-3">
@@ -65,10 +65,10 @@ export default function AgentPermissions({ data, busy, client, change, admin }: 
               ask(undefined)
             }}
           />
-          启用 Agent 模式和个人工具
+          启用本地导入和个人工具
         </label>
         <p className="mt-1.5 text-xs leading-relaxed text-text-secondary">
-          仅对本家庭中的本人账号生效。默认本地处理。可以在聊天中开启全程 AI 或单次预览外发。暂停或切回稳定版会保留备注和计划，重新启用后学习从头开始。退出家庭、角色变化或转为受限账号会清除个人记忆。
+          以下设置管理本地导入和 Dot。管理员可在对话中一次授权全程 AI 编辑画布和提议设备控制，不会改变此处设置。暂停或切回稳定版会保留备注和计划，重新启用后学习从头开始。退出家庭、角色变化或转为受限账号会清除个人记忆。
           {data.learningSince && ' 当前授权起点为 ' + timeText(data.learningSince, data.zone) + '。'}
         </p>
       </div>

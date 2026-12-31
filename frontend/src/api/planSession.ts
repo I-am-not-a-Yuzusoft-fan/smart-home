@@ -42,7 +42,7 @@ export function fetchApi(path: string, init: RequestInit) {
 
   // Only this page's layout requests wait for each other. Device control,
   // logout and other work must remain responsive during a large import.
-  const guarded = path === '/api/agent/plan' ||
+  const guarded = new Headers(init.headers).has("X-Agent-Editor") || path === '/api/agent/plan' ||
     (path === '/api/plan/history' && new Headers(init.headers).has('X-Agent-Undo'))
   const expectedRevision = tracked.revision
   const result = tracked.pending.then(() => {
@@ -58,7 +58,10 @@ export function fetchApi(path: string, init: RequestInit) {
 async function send(path: string, init: RequestInit, read: boolean, tracked?: EditPage) {
   const headers = new Headers(init.headers)
   if (tracked) headers.set('X-Plan-Page', tracked.id)
-  if (tracked?.revision) headers.set('X-Plan-Revision', tracked.revision)
+  if (tracked?.revision) {
+    headers.set('X-Plan-Revision', tracked.revision)
+    if (headers.get('X-Agent-Confirm') === '1') headers.set('X-Agent-Confirm', tracked.revision)
+  }
 
   // 写请求的响应可能在提交后丢失，不能自动重发。
   for (let attempt = 0; ; attempt++) {

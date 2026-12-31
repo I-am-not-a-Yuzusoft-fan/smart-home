@@ -74,26 +74,73 @@ func TestInferenceBrowser(t *testing.T) {
 	a.withModel(t, func(input string) string {
 		switch {
 		case strings.Contains(input, "你是用户的 AI 助手"):
-			if strings.Contains(input, "模拟不可用") {
+			var chat struct{ Messages []struct{ Content string } }
+			if json.Unmarshal([]byte(input), &chat) != nil || len(chat.Messages) < 2 {
+				t.Error("no messages")
 				return ""
 			}
-			if strings.Contains(input, "上一条") && strings.Contains(input, "读书时听轻音乐") {
-				return "读书时可以搭配雨声。"
+			prompt := chat.Messages[len(chat.Messages)-1].Content
+			findItem := func(name string) int {
+				_, raw, ok := strings.Cut(chat.Messages[0].Content, "\ncanvas=")
+				var c struct {
+					Items []struct {
+						Name     string
+						Selected bool
+					}
+				}
+				if !ok || json.NewDecoder(strings.NewReader(raw)).Decode(&c) != nil {
+					t.Error("missing canvas")
+					return 0
+				}
+				for i, item := range c.Items {
+					if item.Name == name || name == "" && item.Selected {
+						return i + 1
+					}
+				}
+				t.Errorf("no item matching %q", name)
+				return 0
 			}
-			return "读书时听轻音乐。"
+			switch prompt {
+			case "模拟不可用":
+				return ""
+			case "继续上一条建议":
+				if !strings.Contains(input, "读书时听轻音乐") {
+					t.Error("missing previous chat")
+				}
+				return `{"reply":"读书时可以搭配雨声。"}`
+			case "画个有茶几的客厅，5米乘4米，灯放在茶几上":
+				return `{"edit":{"op":"draw","room":` + testRoom + `}}`
+			case "把它往右移动20厘米":
+				return fmt.Sprintf(`{"edit":{"op":"moveItem","item":%d,"dx":20}}`, findItem(""))
+			case "把茶几转九十度":
+				return fmt.Sprintf(`{"edit":{"op":"updateItem","item":%d,"rotation":90}}`, findItem("茶几"))
+			case "复制茶几到右边":
+				return fmt.Sprintf(`{"edit":{"op":"selection","action":"copy","items":[%d],"dx":120}}`, findItem("茶几"))
+			case "在屋外画一面墙":
+				return `{"edit":{"op":"addWall","ax":650,"ay":10,"bx":650,"by":300,"thickness":16}}`
+			case "窗宽改为90厘米":
+				return `{"edit":{"op":"updateOpening","wall":1,"opening":1,"width":90}}`
+			case "删除第一面墙":
+				return `{"edit":{"op":"deleteWall","wall":1}}`
+			case "把第一面墙加厚到18厘米":
+				return `{"edit":{"op":"updateWall","wall":1,"thickness":18}}`
+			case "在第一面墙开窗":
+				return `{"edit":{"op":"addOpening","wall":1,"kind":"window","width":80,"offset":100}}`
+			case "删除刚才的窗户":
+				return `{"edit":{"op":"deleteOpening","wall":1,"opening":1}}`
+			case "把客厅改名为起居室":
+				return `{"edit":{"op":"renameRoom","roomIndex":1,"name":"起居室","kind":"living"}}`
+			case "加一张沙发":
+				return `{"edit":{"op":"addItem","name":"新沙发","typeKey":"sofa","x":250,"y":320}}`
+			case "删除第一件家具":
+				return `{"edit":{"op":"deleteItem","item":1}}`
+			case "打开小灯":
+				return fmt.Sprintf(`{"edit":{"op":"control","item":%d,"capability":"on","value":true}}`, findItem("小灯"))
+			default:
+				return `{"reply":"读书时听轻音乐。"}`
+			}
 		case strings.Contains(input, "data:image/jpeg;base64,"):
 			return `{"tool":"layout","room":` + testRoom + `,"text":"已经核对缩略图"}`
-		case strings.Contains(input, "已有茶几向右挪20厘米"):
-			if !strings.Contains(input, `selected\":true`) || strings.Contains(input, `\"read\",\"inspect\"`) {
-				t.Error("missing canvas selection or unexpected status permission")
-			}
-			idx := 2
-			if strings.Contains(input, `index\":1,\"name\":\"茶几`) {
-				idx = 1
-			}
-			return fmt.Sprintf(`{"tool":"move","index":%d,"dx":20,"dy":0}`, idx)
-		case strings.Contains(input, "画个有茶几的客厅"):
-			return `{"tool":"layout","room":` + testRoom + `,"text":"已生成客厅草稿"}`
 		case strings.Contains(input, "出门"):
 			return `{"tool":"remind","text":"带上钥匙","minute":510}`
 		default:

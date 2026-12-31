@@ -181,6 +181,21 @@ func (s *Server) trackEdits(next http.Handler) http.Handler {
 			writeStaleLayout(w)
 			return
 		}
+		editor := r.Header.Get("X-Agent-Editor") == "1"
+		if editor {
+			actor, signed := AccountFrom(r.Context())
+			if !signed || !agentEnabled() || key == "" || supplied == "" || read || items || actor.Role != "admin" || actor.Panel || actor.Policy.Restricted ||
+				actor.HouseholdID == nil || actor.ID.String() != r.Header.Get("X-Agent-User") || actor.HouseholdID.String() != r.Header.Get("X-Agent-Home") ||
+				actor.AccessRevision == "" || actor.AccessRevision != r.Header.Get("X-Agent-Access") {
+				writeError(w, 403, gen.FORBIDDEN, "画布授权已改变，请重新打开助手。")
+				return
+			}
+			deleting := r.Method == http.MethodDelete
+			if deleting && r.Header.Get("X-Agent-Confirm") != supplied {
+				writeError(w, 409, gen.CONFLICT, "请先核对并确认本次删除。")
+				return
+			}
+		}
 		if read && key == "" {
 			next.ServeHTTP(w, r)
 			return
@@ -265,7 +280,7 @@ func (s *Server) trackEdits(next http.Handler) http.Handler {
 			if !before.Same(after) {
 				h.rememberRemoved(before, after)
 				h.past = pushEdit(h.past, before)
-				if r.URL.Path == "/api/agent/plan" {
+				if r.URL.Path == "/api/agent/plan" || editor {
 					h.agentDepth = min(h.agentDepth+1, len(h.past))
 				} else {
 					h.agentDepth = 0

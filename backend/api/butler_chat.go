@@ -49,6 +49,9 @@ func (s *Server) directChat(w http.ResponseWriter, r *http.Request, acct Account
 		return
 	}
 	system := chatSystem
+	if req.FullEditor {
+		system = "你是用户的 AI 助手，既能自然聊天、参考最近的对话，也可以根据本轮画布调用编辑和设备工具。明确的请求应给出可执行的工具参数，由客户端校验和执行。不要仅描述操作步骤。使用用户的语言，不要编造设备状态或声称已执行。"
+	}
 	if req.Canvas != nil {
 		b, _ := json.Marshal(req.Canvas)
 		system += "\n" + canvasInstructions + "\ncanvas=" + string(b)
@@ -75,6 +78,9 @@ func (s *Server) directChat(w http.ResponseWriter, r *http.Request, acct Account
 			return
 		}
 		system += chatWithTools + string(data)
+		if req.FullEditor {
+			system += "\n" + editorInstructions
+		}
 	}
 	sid, _ := ctx.Value(sessionKey{}).(string)
 	if ok, err := s.current(ctx, acct, sid); err != nil || !ok {
@@ -96,13 +102,27 @@ func (s *Server) directChat(w http.ResponseWriter, r *http.Request, acct Account
 	result := policy.IntentResolution{Source: llm.Provider(), Status: "answer", Reply: reply, Emotion: policy.EmotionNeutral, Actions: []policy.PlannedAction{}}
 	if req.ShareDevices {
 		var out struct {
-			Reply  string `json:"reply"`
-			Ref    string `json:"ref"`
-			Action string `json:"action"`
-			Value  any    `json:"value"`
+			Edit   *canvasEdit `json:"edit,omitempty"`
+			Reply  string      `json:"reply"`
+			Ref    string      `json:"ref"`
+			Action string      `json:"action"`
+			Value  any         `json:"value"`
 		}
 		if !strictJSON(strings.NewReader(reply), &out) {
 			writeError(w, 502, gen.INTERNAL, "模型回复格式无效，未执行操作。")
+			return
+		}
+		if out.Edit != nil {
+			if !req.FullEditor || out.Ref != "" || out.Action != "" || out.Reply != "" || out.Value != nil || !out.Edit.valid(req.Canvas, req.Utterance) {
+				writeError(w, 422, gen.VALIDATIONFAILED, "指令与画布对象或操作不匹配，请明确目标和动作。未执行。")
+				return
+			}
+			result.Reply = "已解析画布操作。"
+			w.Header().Set("Cache-Control", "no-store")
+			writeJSON(w, 200, struct {
+				policy.IntentResolution
+				Edit *canvasEdit `json:"edit"`
+			}{result, out.Edit})
 			return
 		}
 		result.Reply = strings.TrimSpace(out.Reply)

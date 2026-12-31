@@ -1101,22 +1101,32 @@ type Corner struct {
 
 // EditorCanvas 管理员单独授权共享的当前编辑几何，坐标和尺寸以厘米计，面积为平方米。限 40 KiB。
 type EditorCanvas struct {
+	Catalog *[]struct {
+		Key      string    `json:"key"`
+		Mount    string    `json:"mount"`
+		Name     string    `json:"name"`
+		Writable *[]string `json:"writable,omitempty"`
+	} `json:"catalog,omitempty"`
 	Items *[]struct {
-		Depth    *float64 `json:"depth,omitempty"`
-		Name     string   `json:"name"`
-		Room     *string  `json:"room,omitempty"`
-		Rotation float64  `json:"rotation"`
-		Selected *bool    `json:"selected,omitempty"`
-		Type     string   `json:"type"`
-		Width    *float64 `json:"width,omitempty"`
-		X        float64  `json:"x"`
-		Y        float64  `json:"y"`
+		Depth      *float64 `json:"depth,omitempty"`
+		Key        *string  `json:"key,omitempty"`
+		Name       string   `json:"name"`
+		Room       *string  `json:"room,omitempty"`
+		Rotation   float64  `json:"rotation"`
+		Selected   *bool    `json:"selected,omitempty"`
+		Type       string   `json:"type"`
+		Wall       *int     `json:"wall,omitempty"`
+		WallOffset *float64 `json:"wallOffset,omitempty"`
+		Width      *float64 `json:"width,omitempty"`
+		X          float64  `json:"x"`
+		Y          float64  `json:"y"`
 	} `json:"items,omitempty"`
 	Rooms []struct {
-		AreaM2 float64     `json:"areaM2"`
-		Kind   *string     `json:"kind,omitempty"`
-		Name   *string     `json:"name,omitempty"`
-		Ring   []PlanPoint `json:"ring"`
+		AreaM2   float64     `json:"areaM2"`
+		Kind     *string     `json:"kind,omitempty"`
+		Name     *string     `json:"name,omitempty"`
+		Ring     []PlanPoint `json:"ring"`
+		Selected *bool       `json:"selected,omitempty"`
 	} `json:"rooms"`
 	Walls []struct {
 		ArcExtent float64 `json:"arcExtent"`
@@ -1125,10 +1135,13 @@ type EditorCanvas struct {
 		Bx        float64 `json:"bx"`
 		By        float64 `json:"by"`
 		Openings  []struct {
-			Kind   string  `json:"kind"`
-			Offset float64 `json:"offset"`
-			Width  float64 `json:"width"`
+			Height *float64 `json:"height,omitempty"`
+			Kind   string   `json:"kind"`
+			Offset float64  `json:"offset"`
+			Sill   *float64 `json:"sill,omitempty"`
+			Width  float64  `json:"width"`
 		} `json:"openings"`
+		Selected  *bool   `json:"selected,omitempty"`
 		Thickness float64 `json:"thickness"`
 	} `json:"walls"`
 }
@@ -1772,7 +1785,10 @@ type ParseButlerJSONBody struct {
 	// ExpectedProvider 确认预览时显示的供应商
 	ExpectedProvider *string `json:"expectedProvider,omitempty"`
 	ForceFallback    *bool   `json:"forceFallback,omitempty"`
-	History          *[]struct {
+
+	// FullEditor 管理员在当前对话中授权全程 AI 编辑本家庭画布
+	FullEditor *bool `json:"fullEditor,omitempty"`
+	History    *[]struct {
 		Assistant string `json:"assistant"`
 		User      string `json:"user"`
 	} `json:"history,omitempty"`

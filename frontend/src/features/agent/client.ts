@@ -86,13 +86,14 @@ export type Draft = { previewOnly?:boolean; version: number; walls: DraftWall[];
 export const dueCount = (d:Dashboard) => d.items.filter(i=>i.due).length + (d.entries?.filter(e=>e.due).length ?? 0)
 
 
-export function agentClient({ id: userID, householdId, accessRevision }: AgentUser) {
+export function agentClient({ id: userID, householdId, accessRevision }: AgentUser, editor = false) {
   function call<T>(path: string, method = 'GET', revision?: number, body?: unknown, signal?:AbortSignal) {
     return request<T>('/api/agent' + path, {
       method, signal, cache: 'no-store',
       headers: {
         'X-Agent-User': userID, 'X-Agent-Home': householdId ?? '',
         'X-Agent-Access': accessRevision ?? '',
+        ...(editor && ['/plan','/plan/preview','/infer'].includes(path) ? {'X-Agent-Editor':'1'} : {}),
         ...(revision != null ? { 'X-Agent-Revision': String(revision) } : {}),
       },
       body: body === undefined ? undefined : JSON.stringify(body),

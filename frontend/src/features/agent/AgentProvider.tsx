@@ -39,7 +39,10 @@ export type Workspace = {
   canEdit: boolean
   canUndo: boolean
   undoAgent: () => Promise<boolean>
-  dock: (visible: boolean) => void
+  selectedWall?: string | null
+  selectedRoom?: string | null
+  selectedWalls?: string[]
+  selectedItems?: string[]
   inspect: (id: string) => void
   onApplied: (uncertain?: boolean, moved?: boolean) => Promise<void>
 }

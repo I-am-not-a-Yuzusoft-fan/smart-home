@@ -1012,6 +1012,7 @@ export type ButlerClarifyOption = {
 }
 
 export type ButlerParseResult = {
+  edit?: import('../features/agent/editorActions.ts').CanvasEdit
   confirmationToken?: string
   status: 'confirm' | 'clarify' | 'rejected' | 'unparseable' | 'answer'
   source: ModelProvider | 'keyword-fallback'
@@ -1092,14 +1093,16 @@ export const parseButler = (input: {
   expectedProvider?: string
   expectedPersonal?: boolean
   direct?: boolean
+  fullEditor?: boolean
   canvas?: import('../features/agent/editorContext.ts').EditorContext
   shareDevices?: boolean
   history?: Array<{user:string; assistant:string}>
   forceFallback?: boolean
   clarifyItemId?: string
-},account?:string) =>
+}, account?: string, signal?: AbortSignal) =>
   request<ButlerParseResult>('/api/butler/parse', {
     headers:modelHeaders(account),
+    signal,
     method: 'POST',
     body: JSON.stringify(input),
   })

@@ -73,6 +73,9 @@ func (s *Server) infer(w http.ResponseWriter, r *http.Request) {
 	// Decode the request before taking a database connection.
 	s.agent(func(a *agentRequest) (any, error) {
 		t := a.tools
+		if a.req.Header.Get("X-Agent-Editor") == "1" && (in.Mode != "agent" || in.Memory || in.Inventory || in.Image == "") {
+			return nil, agentDenied()
+		}
 		if !t.Enabled || a.account.Panel || a.account.Policy.Restricted || in.Mode == "dot" && !t.Dot ||
 			in.Canvas != nil && (a.account.Role != "admin" || !t.Trace || in.Canvas.Items != nil && !t.Inventory) ||
 			in.Inventory && !t.Inventory || in.Memory && (!t.Memory || in.Mode != "dot") ||

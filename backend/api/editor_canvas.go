@@ -13,21 +13,15 @@ func validCanvas(c *gen.EditorCanvas) bool {
 	if c == nil {
 		return true
 	}
+	if c.Catalog != nil && len(*c.Catalog) > 200 {
+		return false
+	}
 	if c.Rooms == nil || c.Walls == nil || len(c.Rooms) > 100 || len(c.Walls) > 250 {
 		return false
 	}
 	if c.Items != nil {
 		if len(*c.Items) > 100 {
 			return false
-		}
-		selected := false
-		for _, i := range *c.Items {
-			if i.Selected != nil && *i.Selected {
-				if selected {
-					return false
-				}
-				selected = true
-			}
 		}
 	}
 	b, err := json.Marshal(c)

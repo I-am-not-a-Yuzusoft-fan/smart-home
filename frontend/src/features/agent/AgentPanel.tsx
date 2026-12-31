@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { RefreshCw } from 'lucide-react'
 import { ApiError } from '../../api/client.ts'
 import { Button } from '../../components/ui/button.tsx'
@@ -8,13 +8,15 @@ import { errorText, timeText, type AgentClient, type Dashboard, type Tick } from
 import type { ChatRoute } from '../mascot/ChatModels.tsx'
 import AgentPermissions from './AgentPermissions.tsx'
 import ToolChat from './ToolChat.tsx'
+import AgentMemory from './AgentMemory.tsx'
+const Trace = lazy(() => import('./AgentTrace.tsx'))
 import { dashboardSync } from './polling.ts'
 import { dueCount } from './client.ts'
 
 type Props = Workspace & {
   route?: ChatRoute
   onLock?: (busy: boolean) => void
-  mode?: 'agent' | 'dot'
+  mode?: 'memory' | 'trace' | 'dot'
   client: AgentClient
   tick?: Tick
   onTick: (next: Tick) => void
@@ -103,7 +105,38 @@ export default function AgentPanel({ route, onLock, mode, client, tick, onTick, 
   if (mode)
     return (
       <div className="flex min-h-0 flex-1 flex-col">
-        {actions && <ToolChat route={route} actions={actions} workspace={{ ...workspace, user }} mode={mode} />}
+        {actions &&
+          (mode === 'dot' ? (
+            <ToolChat route={route} actions={actions} workspace={{ ...workspace, user }} />
+          ) : (
+            <>
+              <Button size="sm" variant="ghost" disabled={busy} onClick={onClose}>
+                返回对话
+              </Button>
+              <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3 text-sm">
+                {mode === 'memory' ? (
+                  actions.data.tools.inventory ? (
+                    <AgentMemory {...actions} />
+                  ) : (
+                    <p>请先开启物品读取权限。</p>
+                  )
+                ) : actions.data.tools.trace && actions.data.tools.enabled ? (
+                  <Suspense fallback="正在加载…">
+                    <Trace
+                      {...actions}
+                      {...workspace}
+                      onApplied={async () => {
+                        await workspace.onApplied()
+                        onClose()
+                      }}
+                    />
+                  </Suspense>
+                ) : (
+                  <p>精细描图需要开启识图建户权限。</p>
+                )}
+              </div>
+            </>
+          ))}
         <div role="status" className="shrink-0 bg-bg-subtle px-3 py-2 text-xs text-text-secondary empty:hidden">
           {busy ? '正在处理…' : message}
         </div>
@@ -131,7 +164,7 @@ export default function AgentPanel({ route, onLock, mode, client, tick, onTick, 
         <div className="flex items-center gap-3 pr-8">
           <div className="min-w-0 flex-1">
             <DialogTitle>
-              Agent 助手与 Dot{' '}
+              智能助手与 Dot{' '}
               <span className="ml-1 rounded bg-accent-soft px-2 py-0.5 text-xs text-accent">工具权限</span>
             </DialogTitle>
             <DialogDescription className="mt-1 break-words">

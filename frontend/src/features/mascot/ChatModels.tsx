@@ -31,14 +31,10 @@ export function useChatModels(account?: string) {
   const [revision, reload] = useState(0)
   const [approval, setApproval] = useState<{ canvas: boolean; devices: boolean; session: number }>()
   const [review, setReview] = useState(false)
-  const [canvas, setCanvas] = useState(false)
-  const [share, setShare] = useState(false)
   useEffect(() => {
     let current = true
     setApproval(undefined)
     setReview(false)
-    setShare(false)
-    setCanvas(false)
     setChoices([])
     setSelection(undefined)
     setFailed(false)
@@ -83,8 +79,6 @@ export function useChatModels(account?: string) {
     setSelection(choice)
     if (approval) {
       setApproval(undefined)
-      setShare(false)
-      setCanvas(false)
       setReview(true)
     }
   }
@@ -102,10 +96,6 @@ export function useChatModels(account?: string) {
     failed,
     review,
     setReview,
-    share,
-    setShare,
-    canvas,
-    setCanvas,
     setApproval,
     retry: () => reload((n) => n + 1),
   }
@@ -131,10 +121,6 @@ export function ChatModels({
     failed,
     review,
     setReview,
-    share,
-    setShare,
-    canvas,
-    setCanvas,
     setApproval,
   } = models
   if (!target)
@@ -194,8 +180,6 @@ export function ChatModels({
           onClick={() => {
             if (direct) {
               setApproval(undefined)
-              setShare(false)
-              setCanvas(false)
             } else setReview(true)
           }}
           title={direct ? '关闭全程 AI，恢复本地处理' : '开启全程 AI，直接与所选模型对话'}
@@ -216,35 +200,19 @@ export function ChatModels({
           {target.configured ? (
             <>
               <p>
-                本次聊天的文字直接发给该模型，可能产生费用。AI 控制会附上最近四轮直聊，Agent 和 Dot
-                会附上各自的近期对话、住宅时间和工具范围。模型失败时停止，不转本地。
+                本次聊天会将你的消息、最近四轮对话和可见设备信息发给所选模型，可能产生费用。服务不可用时停止，不会自动降级。
               </p>
-              <label className="flex items-start gap-2 text-text-primary">
-                <input
-                  type="checkbox"
-                  className="mt-0.5 accent-accent"
-                  checked={share}
-                  onChange={(e) => setShare(e.target.checked)}
-                />
-                允许发送可见设备名称、类型和房间。Agent 和 Dot
-                在有读取权限时还能查询单件状态和位置。移动家具可选此项或共享户型。
-              </label>
               {canShareCanvas && (
-                <label className="flex items-start gap-2 text-text-primary">
-                  <input
-                    type="checkbox"
-                    aria-label="共享当前编辑户型"
-                    className="mt-0.5 accent-accent"
-                    checked={canvas}
-                    onChange={(e) => setCanvas(e.target.checked)}
-                  />
-                  共享当前编辑户型。每次附上墙、门窗、房间轮廓及物品名称、类型、位置和选中项。Agent 和 Dot
-                  按工具读取权限提供物品。不含原图或设备状态。
-                </label>
+                <div className="rounded-lg border border-accent-border bg-accent-soft p-2 text-text-primary">
+                  <strong>授权编辑本家庭的完整画布</strong>
+                  <p>
+                    共享房间、墙体、门窗、家具、坐标、选中项和可用设备功能。绘制、摆放和修改直接保存，可在本页撤回。
+                  </p>
+                </div>
               )}
               <p>
-                Agent
-                按指令绘制和移动后直接保存，可在聊天撤回。附件和私人记忆单独授权，设备操作和提醒仍需确认。关闭窗口即结束授权。
+                删除和设备控制会先请你确认。原始图片、密钥和私人记忆不随画布发送。关闭聊天或切换模型即结束授权。Dot
+                仍使用单独的工具权限。
               </p>
             </>
           ) : (
@@ -256,8 +224,6 @@ export function ChatModels({
               type="button"
               onClick={() => {
                 setReview(false)
-                setShare(false)
-                setCanvas(false)
               }}
             >
               取消
@@ -268,7 +234,7 @@ export function ChatModels({
               onClick={() => {
                 setReview(false)
                 if (!target.configured) return openKeys()
-                setApproval({ session: Date.now(), devices: share, canvas: !!canShareCanvas && canvas })
+                setApproval({ session: Date.now(), devices: true, canvas: !!canShareCanvas })
               }}
             >
               {target.configured ? (

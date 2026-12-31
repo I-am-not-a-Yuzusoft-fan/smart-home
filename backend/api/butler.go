@@ -258,6 +258,7 @@ func (s *Server) ProbeButler(w http.ResponseWriter, r *http.Request, params gen.
 }
 
 type butlerParseRequest struct {
+	FullEditor       bool              `json:"fullEditor,omitempty"`
 	Canvas           *gen.EditorCanvas `json:"canvas,omitempty"`
 	Direct           bool              `json:"direct,omitempty"`
 	ShareDevices     bool              `json:"shareDevices,omitempty"`
@@ -292,6 +293,10 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 	acct, ok := AccountFrom(r.Context())
 	if !ok {
 		writeError(w, http.StatusUnauthorized, gen.UNAUTHENTICATED, "未登录")
+		return
+	}
+	if req.FullEditor && (req.Canvas == nil || !req.ShareDevices) {
+		writeError(w, 403, gen.FORBIDDEN, "本次请求缺少完整的画布授权。")
 		return
 	}
 	if req.Canvas != nil && (!req.Direct || acct.Role != "admin" || !agentEnabled()) {

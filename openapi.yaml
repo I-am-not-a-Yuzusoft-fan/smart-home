@@ -1309,6 +1309,7 @@ paths:
                 direct: { type: boolean, default: false }
                 shareDevices: { type: boolean, default: false }
                 canvas: { $ref: '#/components/schemas/EditorCanvas' }
+                fullEditor: { type: boolean, default: false, description: 管理员在当前对话中授权全程 AI 编辑本家庭画布 }
                 expectedPersonal: { type: boolean }
                 history:
                   type: array
@@ -1819,6 +1820,20 @@ components:
       additionalProperties: false
       required: [walls, rooms]
       properties:
+        catalog:
+          type: array
+          maxItems: 200
+          items:
+            type: object
+            additionalProperties: false
+            required: [key, name, mount]
+            properties:
+              key: { type: string }
+              name: { type: string }
+              mount: { type: string }
+              writable:
+                type: array
+                items: { type: string }
         walls:
           type: array
           maxItems: 250
@@ -1827,6 +1842,7 @@ components:
             additionalProperties: false
             required: [ax, ay, bx, by, thickness, arcExtent, openings]
             properties:
+              selected: { type: boolean }
               ax: { type: number, format: double }
               ay: { type: number, format: double }
               bx: { type: number, format: double }
@@ -1841,6 +1857,8 @@ components:
                   required: [kind, offset, width]
                   properties:
                     kind: { type: string }
+                    height: { type: number, format: double }
+                    sill: { type: number, format: double }
                     offset: { type: number, format: double }
                     width: { type: number, format: double }
         rooms:
@@ -1853,6 +1871,7 @@ components:
             properties:
               name: { type: string }
               kind: { type: string }
+              selected: { type: boolean }
               areaM2: { type: number, format: double }
               ring:
                 type: array
@@ -1870,6 +1889,9 @@ components:
               room: { type: string }
               x: { type: number, format: double }
               y: { type: number, format: double }
+              key: { type: string }
+              wall: { type: integer }
+              wallOffset: { type: number, format: double }
               rotation: { type: number, format: double }
               width: { type: number, format: double }
               depth: { type: number, format: double }

@@ -27,11 +27,11 @@ def run(browser, fixture, task):
         with page.expect_response("**/api/agent/tick") as initial:
             page.goto(origin)
         assert initial.value.status == 200
-        panel = page.get_by_role("dialog", name=re.compile("Agent 助手"))
+        panel = page.get_by_role("dialog", name=re.compile("智能助手与 Dot"))
         with page.expect_response("**/api/agent") as dashboard:
             permissions(page)
         assert dashboard.value.status == 200
-        panel.get_by_role("checkbox", name="启用 Agent 模式").check()
+        panel.get_by_role("checkbox", name="启用本地导入").check()
         print("initial tick requests", len(ticks))
         assert len(ticks) == 1, "An initial tick or opening the Agent panel triggered extra polls"
         task(page, panel, writes)
@@ -60,7 +60,7 @@ def permissions(page):
 def open_chat(page, mode):
     win = chat_window(page)
     win.get_by_role("button", name=mode, exact=True).click()
-    expect(win.get_by_label(mode + " 指令")).to_be_visible()
+    expect(win.get_by_label("输入管家指令" if mode=="智能助手" else mode + " 指令")).to_be_visible()
     expect(win.get_by_role("button", name="保存授权")).to_have_count(0)
     return win
 
@@ -83,8 +83,9 @@ def trace(page, panel, writes):
     panel.get_by_role("checkbox", name=re.compile("识图建户")).check()
     panel.get_by_role("checkbox", name=re.compile("导入房间与物品")).check()
     button("保存授权").click()
-    panel = enter_chat(page, panel, "Agent")
+    panel = enter_chat(page, panel, "智能助手")
     page.screenshot(path=".cache/dot-agent-chat.png")
+    button("更多工具").click()
     button("精细描图").click()
     selector = panel.get_by_label("体验示例")
     root = Path("frontend/public/underlays/samples/synthetic")
@@ -178,8 +179,13 @@ def trace(page, panel, writes):
     assert before > 2000
     button("遮盖地址或无关区域").click()
     select = panel.get_by_role("img", name="点选遮盖区的两个对角")
-    for key in ["End", "Enter", "Home", "Enter"]:
-        select.press(key)
+    select.press("End")
+    expect(select.locator("circle").last).to_have_attribute("cx", str(p["width_px"]))
+    select.press("Enter")
+    expect(panel.get_by_text(re.compile("再点选对角"))).to_be_visible()
+    select.press("Home")
+    expect(select.locator("circle").last).to_have_attribute("cx", "0")
+    select.press("Enter")
     expect(image).to_be_visible()
     blank = dark_pixels()
     assert blank == 0, (blank, before)
@@ -224,7 +230,7 @@ def trace(page, panel, writes):
                for w in writes[-1].post_data_json["walls"])
     assert not page.request.get("/api/plan").json()["walls"]
     button("确认绘制到空户型").click()
-    expect(panel.get_by_text(re.compile("户型已绘制"))).to_be_visible()
+    expect(button("撤回上一步")).to_be_visible()
     page.keyboard.press("Escape")
     expect(panel).to_have_count(0)
     assert page.request.get("/api/plan").json()["walls"]
@@ -233,7 +239,7 @@ def trace(page, panel, writes):
     assert response.value.status == 204
     assert not page.request.get("/api/plan").json()["walls"]
     page.reload()
-    panel = open_chat(page, "Agent")
+    panel = open_chat(page, "智能助手")
     package = os.environ.get("AGENT_FIXTURE_DIR")
     if package:
         directory = Path(package)
@@ -250,7 +256,7 @@ def trace(page, panel, writes):
     expect(canvas).to_be_visible()
     for case, (paths, prompt) in enumerate(fixtures):
         start = monotonic()
-        panel.get_by_label("Agent 指令").fill(prompt)
+        panel.get_by_label("输入管家指令").fill(prompt)
         page.set_viewport_size({"width":390,"height":844} if case==0 else {"width":1366,"height":840})
         with page.expect_response("**/api/agent/plan") as write, page.expect_response("**/api/agent/plan/preview") as response:
             if not case:
@@ -307,10 +313,10 @@ def trace(page, panel, writes):
         assert not page.request.get("/api/plan").json()["walls"]
         assert not page.request.get("/api/items").json()
         page.reload()
-        panel = open_chat(page, "Agent")
+        panel = open_chat(page, "智能助手")
     print("chat import and undo", len(fixtures), "passed")
     if not package:
-        panel.get_by_label("Agent 指令").fill("智能布置")
+        panel.get_by_label("输入管家指令").fill("智能布置")
         with page.expect_response("**/api/agent/plan") as write:
             panel.get_by_label("添加图纸或 JSON").set_input_files(fixtures[0][0])
         assert write.value.ok
@@ -318,7 +324,7 @@ def trace(page, panel, writes):
         assert page.request.get("/api/items").json()
         with page.expect_response("**/api/plan/history"):
             button("撤回上一步").click()
-        expect(panel.get_by_label("Agent 指令")).to_be_enabled()
+        expect(panel.get_by_label("输入管家指令")).to_be_enabled()
         assert not page.request.get("/api/plan").json()["walls"] and not page.request.get("/api/items").json()
     # A response can be lost after COMMIT. The UI should reconcile via GET,
     # show an unknown result and never automatically send a second mutation.
@@ -331,7 +337,7 @@ def trace(page, panel, writes):
     with page.expect_response("**/api/plan") as refreshed:
         panel.get_by_label("添加图纸或 JSON").set_input_files(fixtures[-1][0])
     assert refreshed.value.json()["walls"]
-    expect(panel.get_by_text(re.compile("^保存回执丢失"))).to_be_visible()
+    expect(panel.get_by_text(re.compile("保存回执丢失")).first).to_be_visible()
     assert len([r for r in writes if r.url.endswith("/api/agent/plan")]) == 1
     print("lost import response reconciled, no retry")
 
@@ -357,7 +363,7 @@ def memory(page, panel, writes):
     expect(panel.get_by_text("关闭 → 开启")).to_be_visible()
     page.screenshot(path=".cache/dot-switch-confirm.png")
     click("取消")
-    click("AI 控制")
+    click("智能助手")
     expect(panel.get_by_label("输入管家指令")).to_be_visible()
     click("Dot")
     click("私人记忆")
@@ -407,13 +413,13 @@ def memory(page, panel, writes):
     expect(panel.get_by_text("今天已完成", exact=True)).to_be_visible()
     page.keyboard.press("Escape")
     permissions(page)
-    panel = page.get_by_role("dialog", name=re.compile("Agent 助手"))
+    panel = page.get_by_role("dialog", name=re.compile("智能助手与 Dot"))
     page.set_viewport_size({"width": 390, "height": 844})
     page.screenshot(path=".cache/agent-permissions-mobile.png")
     assert panel.evaluate("(el) => el.scrollWidth <= el.clientWidth")
     click("停用并清除全部")
     click("确认清除全部")
-    expect(panel.get_by_role("checkbox", name="启用 Agent 模式")).not_to_be_checked()
+    expect(panel.get_by_role("checkbox", name="启用本地导入")).not_to_be_checked()
 
 
 if __name__ == "__main__":

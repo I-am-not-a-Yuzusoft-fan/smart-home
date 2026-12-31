@@ -287,6 +287,20 @@ func (a *agentRequest) load() error {
 	if err != nil || revision != a.revision {
 		return agentStale()
 	}
+	// A full-editor grant belongs to one authenticated request. Never persist it
+	// into the user's tools, memories, automation or physical-device permissions.
+	if a.req.Header.Get("X-Agent-Editor") == "1" {
+		path := a.req.URL.Path
+		if a.account.Role != "admin" || !agentEnabled() || (path != "/api/agent/plan" && path != "/api/agent/plan/preview" && path != "/api/agent/infer") {
+			return agentDenied()
+		}
+		if path == "/api/agent/plan/preview" && a.revision == 0 {
+			if _, err := a.tx.Exec(a.ctx, "INSERT INTO agent_profile(owner_id,household_id) VALUES($1,$2) ON CONFLICT DO NOTHING", a.user, a.home); err != nil {
+				return err
+			}
+		}
+		a.tools.Enabled, a.tools.Trace, a.tools.Import, a.tools.Inventory = true, true, true, true
+	}
 	return nil
 }
 

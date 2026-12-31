@@ -393,7 +393,6 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   const [preferredView, setViewMode] = useState<CanvasViewMode>('2d')
   // Only the renderer receives temporary objects. The editor, history, live
   // equipment store and device handlers always refer to the committed home.
-  const [agentDocked, setAgentDocked] = useState(false)
   const drawing = plan
   const viewMode = preferredView
   const visibleItems = items
@@ -697,7 +696,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   }, [drawing.corners, drawing.walls, size.height, size.width, setViewport])
   // 首次打开或跨过窄屏断点时重新全览，普通编辑和缩放保持视角。
   const compact = size.width < 640
-  useEffect(() => { fittedRef.current = false }, [compact, agentDocked])
+  useEffect(() => { fittedRef.current = false }, [compact])
   useEffect(() => {
     if (loading || !sizeReady || fittedRef.current || plan.corners.length === 0) return
     fittedRef.current = true
@@ -2037,7 +2036,10 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   return (
     <AgentProvider
       enabled={agentEnabled}
-      dock={setAgentDocked}
+      selectedWall={selectedId}
+      selectedRoom={selectedRoomHash}
+      selectedWalls={cad.selected.wallIds}
+      selectedItems={cad.selected.itemIds}
       items={items}
       selected={selectedItem}
       canEdit={!editBusy && user.role === 'admin'}
@@ -2049,7 +2051,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       types={types}
       version={plan.version}
       canDraw={!saving && !loading && !underlayBusy && !readIssue && !plan.walls.length && !plan.staleRooms.length && !items.length}
-      onApplied={async (uncertain = false, moved=false) => {
+      onApplied={async (_uncertain = false, moved=false) => {
         setWorkspaceMode('edit')
         setViewMode('2d')
         cad.clear()
@@ -2058,7 +2060,6 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
         if (!moved) setSelectedItemId(null)
         fittedRef.current = false
         if (!(await load())) throw Error('请刷新页面核对户型，勿重复提交。')
-        if (!uncertain && !agentDocked) toast.success(moved ? '已移动家具，可在编辑工具栏撤销。' : '已导入户型，可在编辑工具栏撤销。')
       }}
     >
     <div className="relative flex h-dvh flex-col overflow-hidden bg-bg-app text-text-primary">
@@ -2091,8 +2092,8 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
         loading={loading}
         roomCount={drawing.rooms.length}
         deviceCount={deviceCount}
-        leftOpen={!agentDocked && leftOpen}
-        rightOpen={!agentDocked && rightOpen}
+        leftOpen={leftOpen}
+        rightOpen={rightOpen}
         onToggleLeft={() => {
           if (window.innerWidth < 1280) setRightOpen(false)
           setLeftOpen(v => !v)
@@ -2174,7 +2175,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       )}
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        {leftOpen && !agentDocked ? (
+        {leftOpen ? (
           <aside className="absolute inset-y-0 left-0 z-30 w-[min(21rem,100%)] shrink-0 xl:w-60 border-r border-border-default bg-bg-surface shadow-[var(--shadow-lg)] xl:static xl:shadow-none">
             {effectiveMode === 'control' ? (
               <RoomDeviceList
@@ -2213,8 +2214,8 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
 
         <main
           ref={hostRef}
-          data-agent-canvas={agentDocked ? 'editor' : undefined}
-          className={`relative min-w-0 flex-1 overflow-hidden ${agentDocked ? 'mb-[min(476px,calc(54dvh+20px))] md:mb-0 md:mr-[372px]' : ''} ${wallpaperUrl ? 'bg-transparent' : 'bg-bg-canvas'}`}
+          data-agent-canvas="editor"
+          className={`relative min-w-0 flex-1 overflow-hidden ${wallpaperUrl ? 'bg-transparent' : 'bg-bg-canvas'}`}
         >
         {effectiveMode === 'edit' && selectedRoom && (
           <RoomPanel
@@ -2333,7 +2334,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
           </div>
         )}
         {/* 提示放左上角：仅在 2D 视图显示，避免与 3D 顶部视角控制浮条重叠 */}
-        {viewMode === '2d' && effectiveMode === 'edit' && !showUnderlay && (!agentDocked || !compact || cad.tool) && (
+        {viewMode === '2d' && effectiveMode === 'edit' && !showUnderlay && (
           <PlanToolBar cad={cad} width={size.width} busy={editBusy} />
         )}
         {viewMode === '2d' && effectiveMode === 'control' ? (
@@ -2676,7 +2677,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
               const isOn = vals.power === true || vals.on === true
               const summary = stampedSummary(typ, vals, (key) => liveStates[item.id + ':' + key]?.ts, nowMs)
               const opacity =
-                agentDocked || item.id === selectedItemId || (effectiveMode === 'edit' && item.kind === 'furniture')
+                item.id === selectedItemId || (effectiveMode === 'edit' && item.kind === 'furniture')
                   ? 1
                   : overlapsAny(item, items, typeByKey)
                     ? item.id === topNonSelectedId
@@ -2786,7 +2787,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
           </div>
         )}
 
-        {(!agentDocked || !compact) && <CanvasFloatingBar
+        {<CanvasFloatingBar
           mode={effectiveMode}
           viewMode={viewMode}
           showTextures={showTextures}
@@ -2834,7 +2835,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
         />}
         </main>
 
-        {rightOpen && !agentDocked ? (
+        {rightOpen ? (
           <aside className="absolute inset-y-0 right-0 z-30 flex w-80 max-w-full shrink-0 flex-col border-l border-border-default bg-bg-surface shadow-[var(--shadow-lg)] xl:static xl:shadow-none">
             <Tabs
               value={rightTab}

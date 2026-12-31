@@ -41,111 +41,174 @@ def run(page):
     providers.select_option("openai")
     models.select_option("gpt-4.1")
     toggle.click()
-    expect(chat.get_by_label("允许发送可见设备")).not_to_be_checked()
+    expect(chat.get_by_role("button",name="Agent",exact=True)).to_have_count(0)
+    expect(chat.get_by_role("button",name="AI 控制",exact=True)).to_have_count(0)
+    expect(chat.get_by_role("button",name="智能助手",exact=True)).to_be_visible()
+    expect(chat.get_by_role("checkbox")).to_have_count(0)
     page.screenshot(path=".cache/chat-consent.png")
     click("开启全程 AI")
     expect(toggle).to_be_checked()
     expect(chat.get_by_role("button", name="外发预览")).to_have_count(0)
-    def send_direct(message, status=200, model="gpt-4.1"):
-        chat.get_by_label("输入管家指令").fill(message)
-        with page.expect_response("**/api/butler/parse") as response:
+    field=chat.get_by_label("输入管家指令")
+    def send(message,status=200):
+        field.fill(message)
+        with page.expect_response("**/api/butler/parse") as res:
             click("发送指令")
-        payload = response.value.request.post_data_json
-        assert response.value.status == status and payload["direct"] and not payload["forceFallback"]
-        assert not payload["shareDevices"] and payload["expectedModel"] == model
-        return payload["history"]
-    assert not send_direct("打开客厅主灯")
-    assert send_direct("继续上一条建议")[0]["assistant"] == "读书时听轻音乐。"
-    expect(chat.get_by_text("读书时可以搭配雨声。", exact=True)).to_be_visible()
-    page.screenshot(path=".cache/chat-full.png")
-    send_direct("模拟不可用", 502)
-    expect(chat.get_by_text(re.compile("模型请求失败"))).to_be_visible()
-    expect(chat.get_by_text(re.compile("本次自动回退"))).to_have_count(0)
+        assert res.value.status==status, (message,res.value.status,res.value.text()[:250])
+        data=res.value.request.post_data_json
+        assert data["direct"] and data["shareDevices"] and data["fullEditor"]
+        assert "canvas" in data and not data["forceFallback"]
+        return data
+
+    # Stop while the model response is still pending. A late, valid edit must not run.
+    blocked=[]
+    page.route("**/api/butler/parse",lambda pending:blocked.append(pending),times=1)
+    field.fill("画一面墙")
+    field.press("Shift+Enter")
+    field.press_sequentially("长三米")
+    expect(field).to_have_value("画一面墙\n长三米")
+    with page.expect_request("**/api/butler/parse"):
+        field.press("Enter")
+    click("停止生成")
+    expect(chat.get_by_text(re.compile("已停止等待"))).to_be_visible()
+    assert blocked
+    blocked[0].fulfill(json={"edit":{"op":"addWall","ax":0,"ay":0,"bx":300,"by":0,"thickness":15}})
+    expect(chat.get_by_role("button",name="发送指令")).to_be_visible()
+    assert not page.request.get("/api/plan").json()["walls"]
+    assert not send("聊聊读书")["history"]
+    assert send("继续上一条建议")["history"][0]["assistant"]=="读书时听轻音乐。"
+    expect(chat.get_by_text("读书时可以搭配雨声。",exact=True)).to_be_visible()
+    send("模拟不可用",502)
+    expect(chat.get_by_text(re.compile("模型请求失败")).first).to_be_visible()
     models.select_option("gpt-4.1-mini")
     click("开启全程 AI")
-    assert not send_direct("新会话", model="gpt-4.1-mini")
-    for mode in ("Dot", "Agent"):
-        chat = open_chat(page, mode)
-        expect(toggle).to_be_checked()
-        chat.get_by_label(mode + " 指令").fill("讨论一下阅读方案")
-        with page.expect_response("**/api/agent/infer") as response:
-            click("发送指令")
-        task = response.value.request.post_data_json
-        assert response.value.ok and task["model"] == "gpt-4.1-mini" and not task["memory"] and not task["inventory"]
-        assert task["mode"] == mode.lower() and not task["history"]
-        expect(chat.get_by_text(re.compile("已收到问题"))).to_be_visible()
+    data=send("新会话")
+    assert not data["history"] and data["expectedModel"]=="gpt-4.1-mini"
     def positions():
         return sorted(i["x"] for i in page.request.get("/api/items").json())
-
-    def edit(message):
-        chat.get_by_label("Agent 指令").fill(message)
-        with page.expect_response("**/api/agent/plan") as write:
-            click("发送指令")
+    def plan():
+        return page.request.get("/api/plan").json()
+    def edit(message,path="**/api/agent/plan"):
+        with page.expect_response(lambda r: r.request.method not in ("GET","HEAD") and re.fullmatch(path.replace("**",".*"),r.url)) as write:
+            task=send(message)
         assert write.value.ok, write.value.text()
-        expect(chat.get_by_role("button", name="撤回上一步")).to_be_enabled()
-        expect(chat.get_by_label("Agent 指令")).to_be_enabled()
-        expect(chat.get_by_role("button", name=re.compile("^确认(移动|导入)"))).to_have_count(0)
-        expect(page.locator("[data-agent-review],[data-preview-count],[data-move-count]")).to_have_count(0)
-
-    def undo(message):
-        chat.get_by_label("Agent 指令").fill(message)
+        assert write.value.request.headers.get("x-agent-editor")=="1"
+        expect(chat.get_by_role("button",name="撤回上一步")).to_be_enabled()
+        expect(chat.get_by_role("button",name=re.compile("^确认(移动|导入)"))).to_have_count(0)
+        return task
+    def undo(message="撤回上一步"):
+        field.fill(message)
         with page.expect_response("**/api/plan/history") as write:
             click("发送指令")
-        assert write.value.status == 204, write.value.text()
-        assert write.value.request.headers.get("x-agent-undo") == "1"
-        expect(chat.get_by_label("Agent 指令")).to_be_enabled()
-
-    with page.expect_response("**/api/agent/infer") as ai:
-        edit("画个有茶几的客厅，5米乘4米，灯放在茶几上")
-    assert ai.value.ok and not ai.value.request.post_data_json["draft"]["walls"]
-    assert "canvas" not in ai.value.request.post_data_json and positions() == [210, 210]
-    assert len(page.request.get("/api/plan").json()["walls"]) == 4
-    canvas = page.locator("main[data-agent-canvas=editor]")
-    expect(canvas).to_be_visible()
-    stage = canvas.locator(".konvajs-content")
-    box = stage.bounding_box()
-    scale = min((box["width"]-240)/500, (box["height"]-240)/400)
-    # Click the overlapping lamp in the real Konva stage. The selector can reach the table behind it.
-    page.mouse.click(box["x"]+box["width"]/2-40*scale, box["y"]+box["height"]/2-20*scale)
-    expect(chat.get_by_label("选中物品详情")).to_contain_text("客厅")
+        assert write.value.status==204,write.value.text()
+        assert write.value.request.headers.get("x-agent-undo")=="1"
+        expect(chat.get_by_role("button", name="发送指令")).to_be_disabled()
+    def review(message,confirm,path=None):
+        send(message)
+        expect(chat.get_by_label("操作确认")).to_be_visible()
+        if path:
+            with page.expect_response(lambda r:r.request.method=="DELETE" and path in r.url) as res:
+                click(confirm)
+            assert res.value.ok, res.value.text()
+            h=res.value.request.headers
+            assert h["x-agent-confirm"]==h["x-plan-revision"]
+            expect(chat.get_by_role("button",name="撤回上一步")).to_be_enabled()
+        else:
+            click("取消")
+            expect(chat.get_by_label("操作确认")).to_have_count(0)
+    # A floating panel must be draggable without moving or resizing the actual editor.
+    stage=page.locator('main[data-agent-canvas=editor] .konvajs-content')
+    initial=stage.bounding_box()
+    box=chat.bounding_box()
+    handle=chat.locator("[data-chat-handle]").bounding_box()
+    x,y=handle["x"]+42,handle["y"]+15
+    step=-120 if box["x"]>150 else 120
+    page.mouse.move(x,y)
+    page.mouse.down()
+    page.mouse.move(x+step,y,steps=5)
+    page.mouse.up()
+    assert abs(chat.bounding_box()["x"]-box["x"])>80
+    assert stage.bounding_box()["width"]==initial["width"]
+    page.mouse.dblclick(x+step,y)
+    assert abs(chat.bounding_box()["x"]-box["x"])<4
+    click("收起对话")
+    expect(field).not_to_be_visible()
+    click("展开对话")
+    expect(toggle).to_be_checked()
+    edit("画个有茶几的客厅，5米乘4米，灯放在茶几上")
+    assert positions()==[210,210] and len(plan()["walls"])==4
     chat.get_by_label("画布物品").select_option(label="茶几 · 客厅")
     expect(chat.get_by_label("选中物品详情")).to_contain_text("茶几")
-    page.screenshot(path=".cache/chat-room.png")
-    toggle.click()
-    toggle.click()
-    expect(chat.get_by_label("共享当前编辑户型")).not_to_be_checked()
-    chat.get_by_label("共享当前编辑户型").check()
-    click("开启全程 AI")
-    with page.expect_response("**/api/agent/infer") as moved:
-        edit("已有茶几向右挪20厘米")
-    task = moved.value.request.post_data_json
-    assert not task["inventory"] and "draft" not in task
-    view = task["canvas"]
-    assert len(view["walls"]) == 4 and view["rooms"][0]["name"] == "客厅"
-    assert [i["name"] for i in view["items"] if i.get("selected")] == ["茶几"]
-    assert all("id" not in i and "attrs" not in i for i in view["items"])
-    assert positions() == [230, 230]
-    page.screenshot(path=".cache/chat-move.png")
+    task=edit("把它往右移动20厘米")
+    assert [i["name"] for i in task["canvas"]["items"] if i.get("selected")]==["茶几"]
+    assert all("id" not in i and "attrs" not in i for i in task["canvas"]["items"])
+    assert positions()==[230,230]
+    page.screenshot(path=".cache/merged-room.png")
     undo("这个画的不对")
-    assert positions() == [210, 210]
-    undo("撤回上一步")
-    assert not page.request.get("/api/plan").json()["walls"] and not positions()
+    assert positions()==[210,210]
+    review("打开小灯","确认控制")
+    assert positions()==[210,210]
+    edit("把客厅改名为起居室","**/api/rooms/**")
+    assert plan()["rooms"][0]["name"]=="起居室"
+    undo()
+    edit("把茶几转九十度","**/api/items/**")
+    assert any(i["name"]=="茶几" and i["rotation"]==90 for i in page.request.get("/api/items").json())
+    undo()
+    edit("复制茶几到右边","**/api/plan/selection")
+    assert positions()==[210,210,330]
+    undo()
+    edit("在屋外画一面墙","**/api/walls")
+    assert len(plan()["walls"])==5
+    undo()
+    edit("加一张沙发","**/api/items")
+    assert len(positions())==3
+    review("删除第一件家具","确认删除","/api/items/")
+    assert len(positions())==2
+    undo()
+    assert len(positions())==3
+    undo()
+    assert len(positions())==2
+    edit("把第一面墙加厚到18厘米","**/api/walls/**")
+    assert any(w["thickness"]==18 for w in plan()["walls"])
+    undo()
+    edit("在第一面墙开窗","**/api/openings")
+    assert len(plan()["openings"])==1
+    edit("窗宽改为90厘米","**/api/openings/**")
+    assert plan()["openings"][0]["width"]==90
+    undo()
+    review("删除刚才的窗户","确认删除","/api/openings/")
+    assert not plan()["openings"]
+    undo()
+    assert len(plan()["openings"])==1
+    review("删除第一面墙","确认删除")
+    assert len(plan()["walls"])==4
+    send("删除第一面墙")
+    expect(chat.get_by_label("操作确认")).to_contain_text("门窗")
+    page.screenshot(path=".cache/merged-confirm.png")
+    with page.expect_response(lambda r:r.request.method=="DELETE" and "/api/walls/" in r.url) as deleted:
+        click("确认删除")
+    assert deleted.value.ok and len(plan()["walls"])==3 and not plan()["openings"]
+    undo()
+    assert len(plan()["walls"])==4 and len(plan()["openings"])==1
+    undo()
+    undo()
+    assert not plan()["walls"] and not positions()
+    click("更多工具")
+    chat.get_by_label("选择模型识图文件").set_input_files(Path("frontend/public/underlays/samples/synthetic/one-bed-45.png"))
+    expect(chat.get_by_label("模型识图授权")).to_be_visible()
+    assert not positions()
+    with page.expect_response("**/api/agent/plan") as vision:
+        response=submit()
+    assert response.request.post_data_json["imageConsent"] and vision.value.ok
+    assert positions()==[210,210]
+    expect(chat.get_by_role("button",name="撤回上一步")).to_be_enabled()
+    undo("这次画错了")
     toggle.click()
     expect(toggle).not_to_be_checked()
-    image = Path("frontend/public/underlays/samples/synthetic/one-bed-45.png")
-    chat.get_by_label("选择模型识图文件").set_input_files(image)
-    expect(chat.get_by_label("附上这张户型缩略图")).not_to_be_checked()
-    click("返回编辑")
-    assert not positions()
-    chat.get_by_label("选择模型识图文件").set_input_files(image)
-    chat.get_by_label("附上这张户型缩略图").check()
-    with page.expect_response("**/api/agent/plan") as vision:
-        response = submit()
-    assert response.request.post_data_json["imageConsent"] and vision.value.ok
-    expect(chat.get_by_label("Agent 指令")).to_be_enabled()
-    assert positions() == [210, 210]
-    undo("这次画错了")
-    assert not positions()
+    field.fill("打开客厅主灯")
+    with page.expect_response("**/api/butler/parse") as local:
+        click("发送指令")
+    assert local.value.request.post_data_json["forceFallback"] and "canvas" not in local.value.request.post_data_json
     page.set_viewport_size({"width": 390, "height": 844})
     click("Dot")
     chat.get_by_label("Dot 指令").fill("出门前记得带钥匙，每天八点半叫我")
@@ -166,31 +229,20 @@ def run(page):
     click("私人记忆")
     expect(chat.get_by_text(re.compile("带上钥匙")).first).to_be_visible()
     page.reload()
-    chat = open_chat(page, "Agent")
+    chat = open_chat(page, "智能助手")
     expect(toggle).not_to_be_checked()
-    edit("画一个20平方米的客厅，茶几上放台灯")
-    before = positions()
-    assert len(before)==2
-    chat.get_by_label("画布物品").select_option(label="茶几 · 客厅")
-    edit("把它往右移动30厘米")
-    assert positions()==[x+30 for x in before]
-    bounds = chat.get_by_label("Agent 指令").bounding_box()
-    assert bounds["y"] + bounds["height"] <= 844
-    page.screenshot(path=".cache/chat-mobile-edit.png")
-    undo("移错了")
-    assert positions()==before
-    chat.get_by_label("Agent 指令").fill("新建一个3米乘4米的书房，书桌上放台灯")
+    field.fill("这个画得不对")
     click("发送指令")
-    expect(chat.get_by_text(re.compile("已有户型不会被替换"))).to_be_visible()
-    assert positions()==before
-    # Reload never reuses the previous page's undo authority.
-    page.reload()
-    chat=open_chat(page, "Agent")
-    chat.get_by_label("Agent 指令").fill("这个画得不对")
-    click("发送指令")
-    expect(chat.get_by_text(re.compile("本页没有可撤回"))).to_be_visible()
-    assert positions()==before
-    print("direct model, live geometry consent, real canvas hit, local and model moves, chained undo, Dot and existing plan protection passed")
+    expect(chat.get_by_text(re.compile("本页没有可撤回")).last).to_be_visible()
+    b=field.bounding_box()
+    assert b["y"]+b["height"]<844
+    assert chat.bounding_box()["y"]>=0,chat.bounding_box()
+    click("收起对话")
+    assert chat.bounding_box()["height"]<90,chat.bounding_box()
+    click("展开对话")
+    expect(field).to_be_visible()
+    page.screenshot(path=".cache/merged-mobile.png")
+    print("unified chat, manual control, scoped editor, drag, vision, window and wall deletion, chained undo, mobile and Dot passed")
 
 
 if __name__ == "__main__":

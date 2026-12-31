@@ -64,6 +64,10 @@ func (s *Server) TransformSelection(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &b) {
 		return
 	}
+	if b.Action == gen.Delete && r.Header.Get("X-Agent-Editor") == "1" && (r.Header.Get("X-Agent-Confirm") == "" || r.Header.Get("X-Agent-Confirm") != r.Header.Get("X-Plan-Revision")) {
+		writeError(w, 409, gen.CONFLICT, "请先核对并确认本次删除。")
+		return
+	}
 	if err := validateSelection(b); err != nil {
 		writeError(w, 400, gen.VALIDATIONFAILED, err.Error())
 		return
