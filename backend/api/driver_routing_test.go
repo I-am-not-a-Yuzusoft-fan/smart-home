@@ -83,8 +83,18 @@ func TestUnknownDriverFailsWithoutState(t *testing.T) {
 	  ]
 	}`, key)
 	createdType := do(t, h, http.MethodPost, "/api/item-types", typeBody, admin)
-	if createdType.Code != http.StatusCreated {
-		t.Fatalf("新建未知驱动类型应 201，实际 %d：%s", createdType.Code, createdType.Body.String())
+	if createdType.Code != http.StatusBadRequest {
+		t.Fatalf("未知驱动不能通过新建模板接入，实际 %d", createdType.Code)
+	}
+	// Existing deployments may have historical invalid driver names. Retain
+	// the original routing regression without authorizing new network drivers.
+	valid := strings.Replace(typeBody, "no_such_driver", "simulator", 1)
+	if w := do(t, h, http.MethodPost, "/api/item-types", valid, admin); w.Code != 201 {
+		t.Fatal(w.Code)
+	}
+	pool := testPool(t)
+	if _, err := pool.Exec(t.Context(), "UPDATE item_type SET driver='no_such_driver' WHERE key=$1", key); err != nil {
+		t.Fatal(err)
 	}
 	t.Cleanup(func() { cleanupItemType(t, h, admin, key) })
 

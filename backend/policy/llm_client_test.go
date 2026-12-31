@@ -41,3 +41,43 @@ func TestParseUtteranceWithHistorySendsAtMostFiveUserInputs(t *testing.T) {
 		t.Fatalf("expected latest four prior inputs and current input, got %#v", got.Messages)
 	}
 }
+
+func TestDeepSeekFlashRequests(t *testing.T) {
+	for _, key := range []string{"LLM_MODEL", "DEEPSEEK_MODEL", "LLM_API_KEY", "LLM_BASE_URL", "DEEPSEEK_BASE_URL"} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("DEEPSEEK_API_KEY", "test-key")
+	cfg := LoadLLMConfigFromEnv()
+	client := NewLLMClientWithHTTPClient(cfg, &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() != "https://api.deepseek.com/chat/completions" || r.Header.Get("Authorization") != "Bearer test-key" || r.Method != "POST" {
+			t.Fatal("unexpected DeepSeek request")
+		}
+		var req struct {
+			Model    string                `json:"model"`
+			Thinking struct{ Type string } `json:"thinking"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Model != "deepseek-flash" || req.Thinking.Type != "disabled" {
+			t.Fatalf("unexpected model options: %+v", req)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"{\"action\":\"turn_on\"}"}}]}`))}, nil
+	})})
+	if res := client.Probe(context.Background()); !res.OK {
+		t.Fatal(res.Detail)
+	}
+	if intent, err := client.ParseUtterance(context.Background(), "开灯"); err != nil || intent.Action != "turn_on" {
+		t.Fatalf("parse failed: %v", err)
+	}
+}
+
+func TestCustomModelProbeRejectsEmptyCompletion(t *testing.T) {
+	client := NewLLMClientWithHTTPClient(LLMConfig{APIKey: "test-key", Model: "custom", BaseURL: "https://llm.invalid"}, &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || strings.Contains(string(body), `"thinking"`) {
+			t.Fatal("unexpected vendor option")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"choices":[]}`))}, nil
+	})})
+	if result := client.Probe(context.Background()); result.OK || result.StatusCode != 200 {
+		t.Fatal(result)
+	}
+}

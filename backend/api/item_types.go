@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/api/gen"
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 )
 
 // ItemType 是类型模板的领域视图。key 是稳定身份，创建后不得重命名。
@@ -120,7 +121,7 @@ type ItemTypeStore interface {
 
 var capabilityKeyPattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 
-// ListItemTypes 返回全部类型模板。成员也能读：前端只读渲染家具库。
+// ListItemTypes 只向受限成员返回其可见物品正在使用的类型。
 func (s *Server) ListItemTypes(w http.ResponseWriter, r *http.Request) {
 	types, err := s.itemTypes.ListItemTypes(r.Context())
 	if err != nil {
@@ -128,9 +129,29 @@ func (s *Server) ListItemTypes(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "读取类型模板失败")
 		return
 	}
-	out := make([]gen.ItemType, 0, len(types))
+	var visible map[string]bool
+	if store.Restricted(r.Context()) {
+		items, err := s.items.ListItems(r.Context(), store.ItemFilter{})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, gen.INTERNAL, "无法核对物品权限")
+			return
+		}
+		visible = make(map[string]bool, len(items))
+		for _, item := range items {
+			if store.CanViewItem(r.Context(), item.ID) {
+				visible[item.TypeKey] = true
+			}
+		}
+	}
+	type catalogueEntry struct {
+		gen.ItemType
+		Builtin bool `json:"builtin"`
+	}
+	out := make([]catalogueEntry, 0, len(types))
 	for _, typ := range types {
-		out = append(out, toGenItemType(typ))
+		if visible == nil || visible[typ.Key] {
+			out = append(out, catalogueEntry{toGenItemType(typ), store.SharedType(typ.Key)})
+		}
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -146,6 +167,10 @@ func (s *Server) CreateItemType(w http.ResponseWriter, r *http.Request) {
 	}
 
 	in := itemTypeFromInput(body)
+	if in.Driver != nil && *in.Driver != "" && *in.Driver != "simulator" {
+		writeError(w, 400, gen.VALIDATIONFAILED, "自定义模板仅支持模拟驱动")
+		return
+	}
 	if msg, ok := validateItemType(in); !ok {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, msg)
 		return
@@ -153,6 +178,7 @@ func (s *Server) CreateItemType(w http.ResponseWriter, r *http.Request) {
 	created, err := s.itemTypes.CreateItemType(r.Context(), in)
 	switch {
 	case err == nil:
+		s.invalidateButlerWhitelist()
 		writeJSON(w, http.StatusCreated, toGenItemType(created))
 	case errors.Is(err, ErrItemTypeExists):
 		writeError(w, http.StatusConflict, gen.CONFLICT, "类型 key 已存在")
@@ -172,6 +198,14 @@ func (s *Server) UpdateItemType(w http.ResponseWriter, r *http.Request, key stri
 		return
 	}
 
+	if store.SharedType(key) {
+		writeError(w, 409, gen.CONFLICT, "公共模板只读，请创建家庭模板")
+		return
+	}
+	if body.Driver != nil && *body.Driver != "" && *body.Driver != "simulator" {
+		writeError(w, 400, gen.VALIDATIONFAILED, "自定义模板仅支持模拟驱动")
+		return
+	}
 	existing, err := s.itemTypes.GetItemType(r.Context(), key)
 	if err != nil {
 		if errors.Is(err, ErrItemTypeNotFound) {
@@ -225,6 +259,7 @@ func (s *Server) UpdateItemType(w http.ResponseWriter, r *http.Request, key stri
 		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "更新类型模板失败")
 		return
 	}
+	s.invalidateButlerWhitelist()
 	writeJSON(w, http.StatusOK, toGenItemType(updated))
 }
 
@@ -233,6 +268,13 @@ func (s *Server) DeleteItemType(w http.ResponseWriter, r *http.Request, key stri
 	if !requireAdmin(w, r) {
 		return
 	}
+	if store.SharedType(key) {
+		writeError(w, 409, gen.CONFLICT, "公共模板只读")
+		return
+	}
+	sessions := s.editsFor(r.Context())
+	sessions.mu.Lock()
+	defer sessions.mu.Unlock()
 	refs, err := s.itemTypes.CountItemsByType(r.Context(), key)
 	if err != nil {
 		s.log.ErrorContext(r.Context(), "统计类型引用失败", "err", err)
@@ -258,6 +300,8 @@ func (s *Server) DeleteItemType(w http.ResponseWriter, r *http.Request, key stri
 		writeError(w, http.StatusNotFound, gen.NOTFOUND, "类型不存在")
 		return
 	}
+	sessions.invalidateType(store.StoredTypeKey(r.Context(), key), pageKey(r), w)
+	s.invalidateButlerWhitelist()
 	w.WriteHeader(http.StatusNoContent)
 }
 

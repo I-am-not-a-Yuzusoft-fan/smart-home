@@ -59,6 +59,8 @@ export function homekitBindingComplete(binding: HomekitBinding): boolean {
  * 未接入的设备在列表、平面图与控制面板都不展示控制。
  */
 export function deviceReady(item: Pick<Item, 'attrs'>, type?: ItemType): boolean {
+  // 受限成员不接收 IP 与设备标识，仅使用服务端给出的绑定状态。
+  if ((isMijiaType(type) || isHomekitType(type)) && typeof item.attrs?.bound === 'boolean') return item.attrs.bound
   if (isMijiaType(type)) return bindingComplete(mijiaBindingOf(item))
   if (isHomekitType(type)) return homekitBindingComplete(homekitBindingOf(item))
   return true

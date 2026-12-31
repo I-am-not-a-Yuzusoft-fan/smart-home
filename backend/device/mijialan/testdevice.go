@@ -107,9 +107,19 @@ func (t *TestTransport) Probe(_ context.Context, binding device.Binding) (device
 	}
 	if t.validToken != "" {
 		deviceID, _ := binding["deviceId"].(string)
+		hhID, _ := binding["householdId"].(string)
+		hhID = strings.TrimSpace(hhID)
 		token := ""
 		if t.tokens != nil {
-			token, _ = t.tokens.Token(deviceID)
+			if hhID != "" {
+				var ok bool
+				token, ok = t.tokens.Token(ScopedCredentialKey(hhID, deviceID))
+				if !ok && hhID == defaultHouseholdUUIDStr {
+					token, _ = t.tokens.Token(deviceID)
+				}
+			} else {
+				token, _ = t.tokens.Token(deviceID)
+			}
 		}
 		if token != t.validToken {
 			return device.ProbeResult{OK: false, Code: "AUTH_FAILED", Message: "token 缺失或与本地配置不匹配"}, nil

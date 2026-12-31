@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -35,10 +36,11 @@ type planBody struct {
 		Hash string `json:"hash"`
 		Name string `json:"name"`
 	} `json:"staleRooms"`
-	Openings  []planOpening `json:"openings"`
-	OpenWalls int           `json:"openWalls"`
-	Version   int64         `json:"version"`
-	Walls     []struct {
+	Openings    []planOpening `json:"openings"`
+	OpenWalls   int           `json:"openWalls"`
+	OpenWallIDs []string      `json:"openWallIds"`
+	Version     int64         `json:"version"`
+	Walls       []struct {
 		ID        string  `json:"id"`
 		AID       string  `json:"aId"`
 		BID       string  `json:"bId"`
@@ -315,6 +317,14 @@ func TestPlanDerivesRoomsFromWalls(t *testing.T) {
 	after := decodePlan(t, do(t, h, http.MethodGet, "/api/plan", "", cookie).Body.Bytes())
 	if got, want := len(after.Rooms), len(before.Rooms); got != want {
 		t.Errorf("拆墙后房间数应回到 %d，实际 %d", want, got)
+	}
+	if len(after.OpenWallIDs) != after.OpenWalls || slices.Contains(after.OpenWallIDs, created[0]) {
+		t.Errorf("未围合墙与提示数量不匹配或包含已删除的墙：%v", after.OpenWallIDs)
+	}
+	for _, id := range created[1:] {
+		if !slices.Contains(after.OpenWallIDs, id) {
+			t.Errorf("缺少未围合墙 %s", id)
+		}
 	}
 	if got, want := after.OpenWalls, before.OpenWalls+3; got != want {
 		t.Errorf("拆墙后未围合的墙数应 %d，实际 %d", want, got)

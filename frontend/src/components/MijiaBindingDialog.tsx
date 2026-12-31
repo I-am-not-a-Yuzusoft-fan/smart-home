@@ -1,5 +1,6 @@
 import { CheckCircle2, PlugZap, QrCode, RefreshCw, XCircle } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
+import { toast } from 'sonner'
 import {
   bindMijiaItem,
   createMijiaQRSession,
@@ -27,6 +28,7 @@ import { Label } from './ui/label.tsx'
 type Props = {
   item: Item | null
   onClose: () => void
+  onBound: (id: string, binding: DeviceBinding) => void
   onSave: (binding: DeviceBinding) => Promise<void>
 }
 
@@ -40,7 +42,7 @@ type TabMode = 'qr' | 'manual'
  *    写入本地未入库凭据文件，自动保存非敏感 binding 并触发真实连接探测，用完即毁云端会话。
  * 2. 手动填写兜底：填写型号、deviceId、IP，测试连接成功后保存绑定。
  */
-export default function MijiaBindingDialog({ item, onClose, onSave }: Props) {
+export default function MijiaBindingDialog({ item, onClose, onBound, onSave }: Props) {
   const [mode, setMode] = useState<TabMode>('qr')
   const [binding, setBinding] = useState<DeviceBinding>({ model: '', deviceId: '', ip: '' })
   const [probe, setProbe] = useState<DeviceProbeResult | null>(null)
@@ -146,8 +148,11 @@ export default function MijiaBindingDialog({ item, onClose, onSave }: Props) {
       setBinding(res.binding)
       setProbe(res.probe)
       setQrSession(null)
+      // 扫码接口已保存绑定，探测失败时也要同步列表，避免再次 PATCH 覆盖新配置。
+      onBound(itemID, res.binding)
       if (res.probe.ok) {
-        await onSave(res.binding)
+        toast.success('设备绑定已保存')
+        onClose()
       } else {
         // 凭据与绑定已写入，但自动探测未通过：切到手动页方便用户核对 IP 重测。
         setMode('manual')

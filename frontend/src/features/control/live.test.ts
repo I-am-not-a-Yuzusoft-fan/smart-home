@@ -1,7 +1,17 @@
 import { describe, expect, it } from 'vitest'
 import type { ItemType } from '../../api/client.ts'
 import type { LiveState } from '../../store/liveState.ts'
-import { liveValuesFor, mergeControlValues, stateSummary } from './live.ts'
+import { draftNeedsReview, editControlDraft, liveValuesFor, mergeControlValues, stampedSummary, stateSummary } from './live.ts'
+
+it('连续调光只保留最终草稿，家人更新后仍需按第一次看到的微秒版本核对', () => {
+  const start = { value: 30, ts: '2026-12-30T09:00:00.123456Z' }
+  const later = { value: 30, ts: '2026-12-30T09:00:00.123457Z' }
+  const draft = editControlDraft(undefined, 50, start)
+  const final = editControlDraft(draft, 70, later)
+  expect(final.value).toBe(70)
+  expect(draftNeedsReview(final, start)).toBe(false)
+  expect(draftNeedsReview(final, later)).toBe(true)
+})
 
 const sensorType: ItemType = {
   key: 'sensor_th',
@@ -34,6 +44,31 @@ const lightType: ItemType = {
 }
 
 describe('实时状态格式化与过期一致性（F4 三处一致）', () => {
+  it('超时上报中即使保留上一次的开关值也不开放快捷控制', () => {
+    const state = { itemId: 'lamp', capabilityKey: 'on', source: 'timeout', ts: '2026-12-30T09:00:00Z', value: true }
+    expect(liveValuesFor({ 'lamp:on': state }, 'lamp', lightType)).toEqual({})
+  })
+  it('显示实际摘要对应的时间，亮度变更不刷新开关时间，未知状态不显示伪时间', () => {
+    const time = new Date(2026, 10, 24, 9, 35, 2)
+    const timestamp = (key: string) => key === 'on' ? time.toISOString() : new Date(+time + 30_000).toISOString()
+    const state = { on: false, brightness: 30 }
+    expect(stampedSummary(lightType, state, timestamp, +time)).toEqual({ label: '关', time: '09:35:02' })
+    expect(stampedSummary(lightType, state, timestamp, +time + 86400000).time).toBe('11-24 09:35')
+    expect(stampedSummary(lightType, { brightness: 30 }, timestamp, +time)).toEqual({ label: '状态未知', time: '' })
+  })
+  it('门锁与缺失读数用人能看懂的状态，不能把未知当成关', () => {
+    const type: ItemType = { ...lightType, capabilities: [{ ...lightType.capabilities[0], key: 'locked', name: '上锁' }] }
+    expect(stateSummary(type, { locked: true })).toBe('已上锁')
+    expect(stateSummary(type, { locked: false })).toBe('未上锁')
+    expect(stateSummary(type, { locked: null })).toBe('状态未知')
+    expect(stateSummary(lightType, { brightness: 80 })).toBe('状态未知')
+    expect(stateSummary(lightType, { on: 'unavailable' })).toBe('状态未知')
+  })
+
+  it('传感值不可用或格式错误时不拼接单位或推断有人', () => {
+    expect(stateSummary(sensorType, { temperature: 'unavailable' })).toBe('不可用')
+    expect(stateSummary(sensorType, { temperature: NaN })).toBe('不可用')
+  })
   it('只读传感器超过 60 秒未更新时，liveValuesFor 不返回过期读数，摘要显示不可用', () => {
     const now = Date.parse('2026-11-24T12:00:00Z')
     const staleTs = new Date(now - 61_000).toISOString()

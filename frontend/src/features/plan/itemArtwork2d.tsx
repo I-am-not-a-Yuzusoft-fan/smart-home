@@ -1,8 +1,45 @@
-import { Circle, Line, Rect } from 'react-konva'
+import { memo } from 'react'
+import { Circle as KonvaCircle, Line as KonvaLine, Rect as KonvaRect } from 'react-konva'
+import type { ItemType } from '../../api/client.ts'
 import type { CanvasTheme } from '../../lib/useCanvasTheme.ts'
 import { colorTempToHex } from '../scene3d/geometry3d.ts'
 
+// 素材缩略图、拖动图案和画布共用同一份几何，SVG 整体设置透明度，避免内部图形叠加变深。
+const canvasShapes = { Circle: KonvaCircle, Line: KonvaLine, Rect: KonvaRect }
+type Paint = {
+  fill?: string
+  stroke?: string
+  strokeWidth?: number
+  opacity?: number
+  dash?: number[]
+  listening?: boolean
+}
+const svgShapes = {
+  Rect({ cornerRadius, dash, listening: _listening, ...props }: Paint & {
+    x?: number; y?: number; width: number; height: number; cornerRadius?: number
+  }) {
+    return <rect {...props} rx={cornerRadius} strokeDasharray={dash?.join(' ')} />
+  },
+  Circle({ x, y, radius, listening: _listening, ...props }: Paint & { x: number; y: number; radius: number }) {
+    return <circle {...props} cx={x} cy={y} r={radius} />
+  },
+  Line({ points, lineCap, dash, ...props }: Paint & { points: number[]; lineCap?: 'round' }) {
+    return <polyline {...props} points={points.join(' ')} strokeLinecap={lineCap} strokeDasharray={dash?.join(' ')} />
+  },
+}
+
+export const ItemGraphic = memo(function ItemGraphic({ type, theme }: { type: ItemType; theme: CanvasTheme }) {
+  const { defaultWidth: width, defaultDepth: depth } = type
+  return (
+    <svg viewBox={`0 0 ${width} ${depth}`} width="100%" height="100%" fill="none" overflow="visible" aria-hidden="true">
+      <ItemArtwork2D svg typeKey={type.key} kind={type.kind} width={width} depth={depth}
+        isOn={false} liveValues={{}} selected={false} hovered={false} theme={theme} />
+    </svg>
+  )
+})
+
 type ArtworkProps = {
+  svg?: boolean
   typeKey: string
   kind: 'furniture' | 'device'
   width: number
@@ -15,10 +52,11 @@ type ArtworkProps = {
 }
 
 /**
- * 2D 建筑平面图俯视矢量图例（覆盖 22 种内置家具/设备 + FR-2.4 未知类型通用兜底）。
+ * 2D 建筑平面图俯视矢量图例（覆盖内置家具/设备 + FR-2.4 未知类型通用兜底）。
  * 使用 Konva 原生几何，任意缩放无锯齿，并实时映射亮度/色温光晕、窗帘开合、空调冷暖色与门锁状态。
  */
 export function ItemArtwork2D({
+  svg = false,
   typeKey,
   kind,
   width,
@@ -29,6 +67,7 @@ export function ItemArtwork2D({
   hovered,
   theme,
 }: ArtworkProps) {
+  const { Circle, Line, Rect } = svg ? svgShapes : canvasShapes
   const stroke = selected ? theme.selection : isOn ? theme.deviceOn : hovered ? theme.selection : theme.deviceOff
   const strokeWidth = selected ? 2.2 : 1.2
   const w = width

@@ -1,8 +1,61 @@
+import { currentBuildHeaders, observeBuild, observeConfig } from './buildFence.ts'
+import { fetchApi } from './planSession.ts'
+import { accessSignal, expireSession } from './sessionBoundary.ts'
+
+export type DeviceGrant = {
+  itemId: string
+  roomHash?: string
+  control: boolean
+  capabilities?: string[]
+  start?: string
+  end?: string
+}
+
+export type AccessPolicy = {
+  restricted: boolean
+  expiresAt?: string
+  grants: DeviceGrant[]
+}
+
+export type PublicConfig = {
+  buildId?: string
+  agentEnabled?: boolean
+  demo: boolean
+  version: string
+  channel: 'stable' | 'latest'
+  registrationCodeRequired: boolean
+}
+
 // 与后端契约对齐的最小客户端。
 // 只用浏览器原生 fetch：Cookie 由浏览器自动携带（同源代理），不碰 localStorage。
 
-/** 会话用户，字段与 openapi.yaml 的 SessionUser 一致。 */
+/** 会话用户，包含所属家庭组与管理员邀请码（仅管理员可见）。 */
 export type SessionUser = {
+  panel?: boolean
+  id: string
+  username: string
+  displayName: string
+  role: 'admin' | 'member'
+  householdId?: string | null
+  householdName?: string
+  inviteToken?: string
+  accessRevision?: string
+  timeZone?: string
+  policy?: AccessPolicy
+}
+
+export type RegisterInput = {
+  username: string
+  password: string
+  displayName?: string
+  role: 'admin' | 'member'
+  householdName?: string
+  groupCode?: string
+}
+
+export type HouseholdMember = {
+  panel?: boolean
+  policy?: AccessPolicy
   id: string
   username: string
   displayName: string
@@ -32,20 +85,33 @@ async function requestWithResponse<T>(
   // 跨站表单带不了自定义头，所以它挡得住 CSRF；同源 fetch 能原样带上。
   const method = (init?.method ?? 'GET').toUpperCase()
   const unsafe = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS'
-  const res = await fetch(path, {
+  const signal = accessSignal()
+  const { res, text } = await fetchApi(path, {
     credentials: 'same-origin',
     ...init,
+    cache: 'no-store',
+    signal: AbortSignal.any([signal, init?.signal ?? AbortSignal.timeout(unsafe ? 75_000 : 20_000)]),
     headers: {
       ...(unsafe ? { 'X-Requested-With': 'fetch' } : {}),
-      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(init?.body && !(init.body instanceof FormData) ? { 'Content-Type': 'application/json' } : {}),
       ...init?.headers,
+      ...currentBuildHeaders(),
     },
   })
+  signal.throwIfAborted()
+  observeBuild(res.headers.get('X-App-Build'))
+  if (res.status === 401 && !path.startsWith('/api/auth/') && !path.startsWith('/api/public/')) {
+    expireSession()
+  }
   if (res.status === 204) {
     return { body: undefined as T, res }
   }
-  const text = await res.text()
-  const body: unknown = text ? JSON.parse(text) : null
+  let body: unknown
+  try {
+    body = text ? JSON.parse(text) : null
+  } catch {
+    throw new ApiError(res.status, 'BAD_RESPONSE', '服务响应异常，请重新读取数据。')
+  }
   if (!res.ok) {
     const err = body as ApiErrorBody | null
     throw new ApiError(
@@ -57,12 +123,14 @@ async function requestWithResponse<T>(
   return { body: body as T, res }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await requestWithResponse<T>(path, init)).body
 }
 
 /** 取当前会话用户；未登录时抛 401 的 ApiError。 */
-export const getMe = () => request<SessionUser>('/api/auth/me')
+export const getMe = () => request<SessionUser>('/api/auth/me', { signal: AbortSignal.timeout(10_000) })
+
+export const publicConfig = () => request<PublicConfig>('/api/public/config', { signal: AbortSignal.timeout(8000) }).then(observeConfig)
 
 /** 用账号口令换会话 Cookie。 */
 export const login = (username: string, password: string) =>
@@ -70,6 +138,49 @@ export const login = (username: string, password: string) =>
     method: 'POST',
     body: JSON.stringify({ username, password }),
   })
+
+/** 注册新账号（管理员自动建家庭并生成绑定码；普通成员注册后需先绑定家庭）。 */
+export const register = (input: RegisterInput) =>
+  request<SessionUser>('/api/auth/register', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+
+/** 普通成员通过管理员生成的家庭绑定码加入对应家庭组。 */
+export const bindHousehold = (inviteToken: string) =>
+  request<SessionUser>('/api/household/bind', {
+    method: 'POST',
+    body: JSON.stringify({ inviteToken }),
+  })
+
+/** 管理员刷新家庭绑定码（旧绑定码立即失效）。 */
+export const rotateInviteToken = () =>
+  request<{ inviteToken: string }>('/api/household/invite-token/rotate', {
+    method: 'POST',
+  })
+
+/** 列出当前家庭组内成员。 */
+export const listHouseholdMembers = () =>
+  request<HouseholdMember[]>('/api/household/members')
+
+export const savePolicy = (id: string, policy: AccessPolicy) =>
+  request<{ policy: AccessPolicy }>(`/api/household/members/${encodeURIComponent(id)}/policy`, {
+    method: 'PUT', body: JSON.stringify(policy),
+  })
+
+export const issueVisit = (policy: AccessPolicy) =>
+  request<{ inviteToken: string; expiresAt: string }>('/api/household/invites', {
+    method: 'POST', body: JSON.stringify(policy),
+  })
+
+export const transferHome = (id: string) =>
+  request<void>(`/api/household/members/${encodeURIComponent(id)}/transfer`, { method: 'POST' })
+
+export const removeMember = (id: string) =>
+  request<void>(`/api/household/members/${encodeURIComponent(id)}`, { method: 'DELETE' })
+
+export const leaveHome = () => request<void>('/api/household/leave', { method: 'POST' })
+export const logoutAll = () => request<void>('/api/auth/logout-all', { method: 'POST' })
 
 /** 清除会话。 */
 export const logout = () => request<void>('/api/auth/logout', { method: 'POST' })
@@ -162,6 +273,7 @@ export type Plan = {
   openings: Opening[]
   /** 没参与任何闭合区域的墙数：大于 0 说明还有墙没围上 */
   openWalls: number
+  openWallIds: string[]
   /** 失配的房间名：前端据此提示「原来起的名字已失效」并允许清理 */
   staleRooms: StaleRoom[]
   /** 垫在画布下面的底图元数据；没有底图时是 null */
@@ -207,7 +319,15 @@ export type WallSnapshot = {
   arcExtent?: number
 }
 
-/** 读当前户型。 */
+export type PlanSelection = { wallIds: string[]; itemIds: string[] }
+export type SelectionAction = 'move' | 'copy' | 'rotate' | 'delete'
+export const transformSelection = (body: PlanSelection & {
+  version: number; action: SelectionAction; x: number; y: number; degrees: number
+}) => request<PlanSelection>('/api/plan/selection', { method: 'POST', body: JSON.stringify(body) })
+
+export const restoreHistory = (action: 'undo' | 'redo' | 'reset') =>
+  request<void>('/api/plan/history', { method: 'POST', body: JSON.stringify({ action }) })
+
 export const getPlan = () => request<Plan>('/api/plan')
 
 /** 画一面墙；返回保存后的整个户型。 */
@@ -461,6 +581,7 @@ export type Capability = {
 export type Mount = 'floor' | 'wall' | 'ceiling'
 
 export type ItemType = {
+  builtin?: boolean
   key: string
   kind: 'furniture' | 'device'
   name: string
@@ -503,6 +624,8 @@ export const listItemTypes = () => request<ItemType[]>('/api/item-types')
 
 /** T8：设备能力命令请求。requestId 用 UUID 作幂等键。 */
 export type CommandInput = {
+  departureRoomHash?: string
+  expectedUpdatedAt?: string
   capabilityKey: string
   value: unknown
   requestId: string
@@ -528,10 +651,36 @@ export type CommandLog = {
   durationMs?: number
 }
 
-export const sendItemCommand = (itemId: string, input: CommandInput) =>
+export const sendItemCommand = (itemId: string, input: CommandInput, confirmed = false) =>
   request<CommandResult>(`/api/items/${encodeURIComponent(itemId)}/commands`, {
     method: 'POST',
+    headers: confirmed ? { 'X-Confirm-Device': itemId } : undefined,
     body: JSON.stringify(input),
+  })
+
+export type SafetyStatus = {
+  manualOverrides?: { capabilityKey: string; until: string }[]
+  inProgress?: boolean
+  lastPollAt?: string
+  deviceTemperatureAt?: string
+  holds: { capabilityKey: string; until: string; mine: boolean }[]
+  lastAttemptAt?: string
+  lastReadAt?: string
+  lastChangedAt?: string
+  lastConfirmedAt?: string
+  lastResult?: 'ok' | 'failed' | 'rejected' | 'timeout'
+  lastSource?: 'manual' | 'automation' | 'device'
+  lastError?: string
+  deviceTemperature?: number
+  overheated?: boolean
+  simulatedOccupied?: boolean
+  simulatedUntil?: string
+}
+
+export const readSafety = (id: string) => request<SafetyStatus>(`/api/items/${encodeURIComponent(id)}/safety`)
+export const updateSafety = (id: string, input: { capabilityKey: string; minutes: number; simulatedOccupied?: boolean }) =>
+  request<SafetyStatus>(`/api/items/${encodeURIComponent(id)}/safety`, {
+    method: 'PUT', body: JSON.stringify(input),
   })
 
 export const listCommandLogs = (limit = 50) =>
@@ -613,7 +762,7 @@ export type WallScreenSnapshot = {
   serverTime: string
 }
 
-export const getWallSnapshot = () => request<WallScreenSnapshot>('/api/wall/snapshot')
+export const getWallSnapshot = (signal?: AbortSignal) => request<WallScreenSnapshot>('/api/wall/snapshot', { signal })
 
 export type SimTickResult = { minutes: number; simulatedAt: string }
 
@@ -652,28 +801,13 @@ export const clearRoomName = (hash: string) =>
 /** 底图的图片地址。带上 sha 做缓存键：换图就换 URL，旧缓存自然失效。 */
 export const underlayImageUrl = (sha: string) => `/api/plan/underlay/image?sha=${encodeURIComponent(sha)}`
 
-/** 上传底图：请求体是图片原始字节，所以不能走 `request()`（它固定发 JSON）。 */
+/** 上传原始图片字节，覆盖默认的 JSON 请求类型。 */
 export async function uploadUnderlay(file: File): Promise<Plan> {
-  const res = await fetch('/api/plan/underlay', {
+  return request<Plan>('/api/plan/underlay', {
     method: 'PUT',
-    credentials: 'same-origin',
-    headers: {
-      'X-Requested-With': 'fetch',
-      'Content-Type': 'application/octet-stream',
-    },
+    headers: { 'Content-Type': 'application/octet-stream' },
     body: file,
   })
-  const text = await res.text()
-  const body: unknown = text ? JSON.parse(text) : null
-  if (!res.ok) {
-    const err = body as ApiErrorBody | null
-    throw new ApiError(
-      res.status,
-      err?.error?.code ?? 'INTERNAL',
-      err?.error?.message ?? `上传失败（HTTP ${res.status}）`,
-    )
-  }
-  return body as Plan
 }
 
 /** 改底图的定标与显示参数（仅管理员）。 */
@@ -789,10 +923,10 @@ export const deleteMode = (id: string) =>
   request<void>(`/api/modes/${encodeURIComponent(id)}`, { method: 'DELETE' })
 
 /** 触发执行场景模式，返回 202 与初始 Run。 */
-export const runMode = (id: string, requestId?: string) =>
+export const runMode = (id: string, requestId: string, confirmHousehold = false, expectedUpdatedAt?: string) =>
   request<Run>(`/api/modes/${encodeURIComponent(id)}/run`, {
     method: 'POST',
-    body: JSON.stringify(requestId ? { requestId } : {}),
+    body: JSON.stringify({ requestId, expectedUpdatedAt, ...(confirmHousehold && { confirmHousehold: true }) }),
   })
 
 /** 查询一次执行的最新状态与步骤时间线（用于刷新/重连恢复）。 */
@@ -851,6 +985,10 @@ export type ButlerParsedIntent = {
 }
 
 export type ButlerPlannedAction = {
+  min?: number
+  max?: number
+  step?: number
+  unit?: string
   itemId: string
   itemName: string
   roomName?: string
@@ -867,7 +1005,8 @@ export type ButlerClarifyOption = {
 }
 
 export type ButlerParseResult = {
-  status: 'confirm' | 'clarify' | 'rejected' | 'unparseable'
+  confirmationToken?: string
+  status: 'confirm' | 'clarify' | 'rejected' | 'unparseable' | 'answer'
   source: 'deepseek' | 'keyword-fallback'
   intent: ButlerParsedIntent
   actions: ButlerPlannedAction[]
@@ -919,6 +1058,13 @@ export type ButlerHabitReport = {
   suggestions: ButlerHabitSuggestion[]
 }
 
+export type ButlerModelStatus = { model: string; configured: boolean; personal: boolean }
+const modelPath = '/api/butler/model'
+export const getButlerModel = () => request<ButlerModelStatus>(modelPath)
+export const saveButlerModel = (model: string, apiKey?: string) =>
+  request<ButlerModelStatus>(modelPath, { method: 'PUT', body: JSON.stringify({ model, apiKey }) })
+export const clearButlerModel = () => request<ButlerModelStatus>(modelPath, { method: 'DELETE' })
+
 /** 非破坏性测试外部 LLM（DeepSeek / OpenAI 兼容）连通性。 */
 export const probeButler = () =>
   request<ButlerProbeResult>('/api/butler/probe', {
@@ -941,6 +1087,7 @@ export const parseButler = (input: {
 
 /** 下发用户确认后的智能管家指令（经统一控制层 CommandHandler 执行）。 */
 export const executeButler = (input: {
+  confirmationToken?: string
   actions: Array<{ itemId: string; capabilityKey: string; value: unknown }>
   conversationId?: string
   confirmedHighRisk?: boolean

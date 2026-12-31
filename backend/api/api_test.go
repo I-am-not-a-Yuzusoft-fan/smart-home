@@ -187,6 +187,14 @@ func TestProtectedRouteRequiresSession(t *testing.T) {
 	}
 }
 
+func TestLoginRejectsTrailingData(t *testing.T) {
+	h := newTestServer(t)
+	w := do(t, h, http.MethodPost, "/api/auth/login", `{"username":"zhang","password":"demo1234"}{}`, nil)
+	if w.Code != http.StatusBadRequest || len(w.Result().Cookies()) != 0 {
+		t.Errorf("ambiguous body status=%d cookies=%d", w.Code, len(w.Result().Cookies()))
+	}
+}
+
 func TestLoginRejectsWrongPassword(t *testing.T) {
 	h := newTestServer(t)
 	w := do(t, h, http.MethodPost, "/api/auth/login", `{"username":"zhang","password":"wrong"}`, nil)

@@ -13,6 +13,22 @@ const snapshot = {
 }
 
 describe('实时状态 store', () => {
+  it('核对冲突的回读和 WS 混合到达时，保持同一毫秒中较新的精确版本', () => {
+    const store = useLiveStore.getState()
+    store.applyEnvelope(snapshot)
+    const latest = { itemId: 'item-a', capabilityKey: 'brightness', value: 50, source: 'manual' as const,
+      updatedAt: '2026-11-23T12:00:00.123456Z' }
+    store.reconcileItemStates('item-a', [latest, { ...latest, itemId: 'item-b' }])
+    store.reconcileItemStates('item-a', [{ ...latest, value: 35, updatedAt: '2026-11-23T12:00:00.12345Z' }])
+    store.applyEnvelope({ seq: 8, type: 'state', payload: {
+      itemId: 'item-a', capabilityKey: 'brightness', value: 40, source: 'manual', ts: '2026-11-23T20:00:00.123455+08:00',
+    } })
+    const { states, lastSeq } = useLiveStore.getState()
+    expect(states['item-a:brightness']).toMatchObject({ value: 50, ts: latest.updatedAt })
+    expect(states['item-b:brightness']).toBeUndefined()
+    expect(lastSeq).toBe(8)
+  })
+
   beforeEach(() =>
     useLiveStore.setState({
       states: {},

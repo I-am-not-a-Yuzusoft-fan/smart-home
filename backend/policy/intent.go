@@ -32,6 +32,7 @@ func NormalizeEmotion(raw string) string {
 type ParsedIntent struct {
 	Room    string         `json:"room"`
 	Device  string         `json:"device"`
+	ItemIDs []string       `json:"itemIds,omitempty"`
 	Action  string         `json:"action"`
 	Params  map[string]any `json:"params,omitempty"`
 	Emotion string         `json:"emotion,omitempty"`
@@ -47,6 +48,7 @@ type CapabilitySpec struct {
 	Unit     string
 	Min      *float64
 	Max      *float64
+	Step     *float64
 	Writable bool
 	Options  []struct {
 		Value string
@@ -75,13 +77,17 @@ type SessionContext struct {
 
 // PlannedAction 是一条通过白名单与范围校验、待用户确认后下发的指令。
 type PlannedAction struct {
-	ItemID        string `json:"itemId"`
-	ItemName      string `json:"itemName"`
-	RoomName      string `json:"roomName,omitempty"`
-	CapabilityKey string `json:"capabilityKey"`
-	Capability    string `json:"capabilityName"`
-	Value         any    `json:"value"`
-	DisplayValue  string `json:"displayValue"`
+	Min           *float64 `json:"min,omitempty"`
+	Max           *float64 `json:"max,omitempty"`
+	Step          *float64 `json:"step,omitempty"`
+	Unit          string   `json:"unit,omitempty"`
+	ItemID        string   `json:"itemId"`
+	ItemName      string   `json:"itemName"`
+	RoomName      string   `json:"roomName,omitempty"`
+	CapabilityKey string   `json:"capabilityKey"`
+	Capability    string   `json:"capabilityName"`
+	Value         any      `json:"value"`
+	DisplayValue  string   `json:"displayValue"`
 }
 
 // ClarifyOption 是歧义反问时提供给用户点选的候选设备（FR-8.6）。
@@ -93,6 +99,7 @@ type ClarifyOption struct {
 
 // IntentResolution 是策略层对一条自然语言指令的完整判定结果。
 type IntentResolution struct {
+	ConfirmationToken  string              `json:"confirmationToken,omitempty"`
 	Status             string              `json:"status"` // confirm | clarify | rejected | unparseable
 	Source             string              `json:"source"` // deepseek | keyword-fallback
 	Intent             ParsedIntent        `json:"intent"`
@@ -137,6 +144,8 @@ var (
 		{"落地扇", "风扇"},
 		{"风扇", "风扇"},
 		{"电视", "电视"},
+		{"音箱", "音箱"},
+		{"音响", "音响"},
 		{"插座", "插座"},
 		{"门锁", "门锁"},
 		{"门", "门锁"},
@@ -145,22 +154,23 @@ var (
 
 // KeywordParse 是 FR-8.3 强制本地降级解析器：无外部 LLM 或超时时仍可解析常见家居口语。
 func KeywordParse(utterance string) (ParsedIntent, bool) {
+	return KeywordParseWithDevices(utterance, nil)
+}
+
+// KeywordParseWithDevices 在本地降级解析时结合当前实时白名单（房间名、设备名、类型名），
+// 使新增或改名后的家具/设备与自定义房间无需硬编码即可被识别。
+func KeywordParseWithDevices(utterance string, devices []DeviceSnapshot) (ParsedIntent, bool) {
 	text := strings.TrimSpace(utterance)
 	if text == "" {
 		return ParsedIntent{}, false
 	}
 	intent := ParsedIntent{Params: map[string]any{}, Emotion: EmotionNeutral}
 
-	// 1. 房间与「这个房间」指代
+	// 1. 房间与「这个房间」指代（优先匹配当前户型的实时房间名，再回退内置房间词）
 	if strings.Contains(text, "这个房间") || strings.Contains(text, "这间房") || strings.Contains(text, "这里") {
 		intent.Room = "__THIS_ROOM__"
-	} else {
-		for _, r := range knownRooms {
-			if strings.Contains(text, r) {
-				intent.Room = r
-				break
-			}
-		}
+	} else if r := extractRoomKeyword(text, devices); r != "" {
+		intent.Room = r
 	}
 
 	// 2. 批量意图
@@ -174,13 +184,13 @@ func KeywordParse(utterance string) (ParsedIntent, bool) {
 		if strings.Contains(text, "设备") && intent.Room != "" {
 			intent.Batch = true
 		}
-		intent.Device = extractDeviceKeyword(text)
+		intent.Device = extractDeviceKeywordWithDevices(text, devices)
 		intent.Emotion = EmotionSurprised
 		return intent, true
 	}
 
-	// 4. 设备与「它」指代
-	if dev := extractDeviceKeyword(text); dev != "" {
+	// 4. 设备与「它」指代（优先匹配实时白名单中的设备名/类型名，再回退内置别名）
+	if dev := extractDeviceKeywordWithDevices(text, devices); dev != "" {
 		intent.Device = dev
 	} else if strings.Contains(text, "它") {
 		intent.Device = "__IT__"
@@ -188,6 +198,21 @@ func KeywordParse(utterance string) (ParsedIntent, bool) {
 
 	// 5. 动作与参数
 	switch {
+	case strings.Contains(text, "音量") || strings.Contains(text, "声音") || strings.Contains(text, "静音"):
+		intent.Action = "set_volume"
+		if strings.Contains(text, "静音") && !strings.Contains(text, "取消静音") && !strings.Contains(text, "解除静音") {
+			intent.Params["value"] = 0.0
+		} else if v, ok := extractFirstNumber(text); ok {
+			intent.Params["value"] = v
+		}
+		if intent.Device == "" {
+			intent.Device = "电视"
+		}
+	case strings.Contains(text, "灯") && (strings.Contains(text, "%") || strings.Contains(text, "％")) && !strings.Contains(text, "色温"):
+		intent.Action = "set_brightness"
+		if v, ok := extractFirstNumber(text); ok {
+			intent.Params["value"] = v
+		}
 	case strings.Contains(text, "调暗") || strings.Contains(text, "暗一点"):
 		intent.Action = "set_brightness"
 		intent.Params["value"] = 25.0
@@ -201,6 +226,11 @@ func KeywordParse(utterance string) (ParsedIntent, bool) {
 		}
 	case strings.Contains(text, "色温"):
 		intent.Action = "set_color_temp"
+		if v, ok := extractFirstNumber(text); ok {
+			intent.Params["value"] = v
+		}
+	case strings.Contains(text, "窗帘") && (strings.Contains(text, "调到") || strings.Contains(text, "开度") || strings.Contains(text, "比例")):
+		intent.Action = "set_position"
 		if v, ok := extractFirstNumber(text); ok {
 			intent.Params["value"] = v
 		}
@@ -343,7 +373,27 @@ func ResolveIntent(parsed ParsedIntent, source string, devices []DeviceSnapshot,
 			}
 		}
 	} else {
-		matched = matchDevices(devices, room, deviceQuery, parsed.Batch)
+		// 若外部大模型从白名单中直接判断了 itemIds，先在本地白名单中严格校验 ID 合法性
+		if len(parsed.ItemIDs) > 0 {
+			byID := make(map[string]DeviceSnapshot, len(devices))
+			for _, d := range devices {
+				byID[d.ID] = d
+			}
+			seen := make(map[string]bool, len(parsed.ItemIDs))
+			for _, rawID := range parsed.ItemIDs {
+				id := strings.TrimSpace(rawID)
+				if id == "" || seen[id] {
+					continue
+				}
+				if d, ok := byID[id]; ok {
+					seen[id] = true
+					matched = append(matched, d)
+				}
+			}
+		}
+		if len(matched) == 0 {
+			matched = matchDevices(devices, room, deviceQuery, parsed.Batch)
+		}
 	}
 
 	// 白名单校验（FR-8.4）
@@ -409,6 +459,7 @@ func ResolveIntent(parsed ParsedIntent, source string, devices []DeviceSnapshot,
 			Capability:    capSpec.Name,
 			Value:         val,
 			DisplayValue:  display,
+			Min:           capSpec.Min, Max: capSpec.Max, Step: capSpec.Step, Unit: capSpec.Unit,
 		})
 	}
 
@@ -439,29 +490,7 @@ func ResolveIntent(parsed ParsedIntent, source string, devices []DeviceSnapshot,
 }
 
 func matchDevices(devices []DeviceSnapshot, room, deviceQuery string, batch bool) []DeviceSnapshot {
-	var out []DeviceSnapshot
-	q := strings.TrimSpace(deviceQuery)
-	for _, d := range devices {
-		if room != "" && !strings.Contains(d.RoomName, room) && !strings.Contains(d.Name, room) {
-			continue
-		}
-		if batch && (q == "" || q == "全部设备" || q == "设备") {
-			out = append(out, d)
-			continue
-		}
-		if q == "" {
-			continue
-		}
-		if strings.Contains(d.Name, q) || strings.Contains(d.TypeName, q) ||
-			(q == "灯" && (strings.Contains(d.TypeKey, "light") || strings.Contains(d.TypeKey, "lamp") || strings.Contains(d.Name, "灯"))) ||
-			(q == "空调" && (d.TypeKey == "ac" || strings.Contains(d.Name, "空调"))) ||
-			(q == "窗" && (strings.Contains(d.TypeKey, "window") || strings.Contains(d.Name, "窗"))) ||
-			(q == "净化器" && (d.TypeKey == "purifier" || strings.Contains(d.Name, "净化"))) ||
-			(q == "风扇" && (d.TypeKey == "fan" || strings.Contains(d.Name, "扇"))) {
-			out = append(out, d)
-		}
-	}
-	return out
+	return MatchDevices(devices, room, deviceQuery, batch)
 }
 
 func mapActionToCapability(dev DeviceSnapshot, intent ParsedIntent) (CapabilitySpec, any, string, string, bool) {
@@ -494,6 +523,9 @@ func mapActionToCapability(dev DeviceSnapshot, intent ParsedIntent) (CapabilityS
 		} else if capSpec, ok = findCap("position"); ok {
 			target = 0.0
 		}
+	case "set_volume":
+		capSpec, ok = findCap("volume")
+		target = rawVal
 	case "set_brightness":
 		capSpec, ok = findCap("brightness")
 		target = rawVal
@@ -595,14 +627,25 @@ func toFloat64(v any) (float64, bool) {
 
 // IsDesktopRequest 在进入模型解析前拦截明确的桌面目标；若句子同时包含明确家居设备/场景词则放行给白名单校验。
 func IsDesktopRequest(text string) bool {
-	text = strings.ToLower(text)
+	return IsDesktopRequestWithDevices(text, nil)
+}
+
+// IsDesktopRequestWithDevices 结合实时设备白名单判断是否属于桌面操作，避免自定义命名的设备被误拦。
+func IsDesktopRequestWithDevices(text string, devices []DeviceSnapshot) bool {
+	lower := strings.ToLower(text)
+	norm := normalizeMatchText(text)
+	for _, d := range devices {
+		if dn := normalizeMatchText(d.Name); len([]rune(dn)) >= 2 && strings.Contains(norm, dn) {
+			return false
+		}
+	}
 	for _, homeNoun := range []string{"台灯", "灯带", "主灯", "吊灯", "床头灯", "灯", "插座", "开关", "空调", "窗帘", "风扇", "电视", "加湿器", "净化器", "门锁", "推窗器", "传感器", "门磁", "场景", "模式"} {
-		if strings.Contains(text, homeNoun) {
+		if strings.Contains(lower, homeNoun) {
 			return false
 		}
 	}
 	for _, target := range []string{"微信", "浏览器", "电脑桌面", "文件夹", "删除文件", "终端命令", "命令行", "powershell", "cmd.exe", "chrome.exe", "运行脚本", "打开应用"} {
-		if strings.Contains(text, target) {
+		if strings.Contains(lower, target) {
 			return true
 		}
 	}

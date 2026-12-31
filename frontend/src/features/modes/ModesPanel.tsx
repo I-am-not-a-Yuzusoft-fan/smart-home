@@ -1,3 +1,4 @@
+import { randomId } from '../../lib/randomId.ts'
 import {
   AlertCircle,
   CheckCircle2,
@@ -11,9 +12,10 @@ import {
   Square,
   Trash2,
 } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import {
+  ApiError,
   cancelRun,
   deleteMode,
   getRun,
@@ -28,6 +30,7 @@ import {
   type RunStatus,
   type RunStep,
   type RunStepStatus,
+  type SessionUser,
 } from '../../api/client.ts'
 import {
   AlertDialog,
@@ -45,9 +48,20 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '
 import { Skeleton } from '../../components/ui/skeleton.tsx'
 import { cn } from '../../lib/utils.ts'
 import { useLiveStore } from '../../store/liveState.ts'
-import ModeEditor from './ModeEditor.tsx'
+import { impactOf, isHouseholdDeparture } from './modeImpact.ts'
 
-const LAST_RUN_KEY = 'smarthome:lastRunId'
+const ModeEditor = lazy(() => import('./ModeEditor.tsx'))
+const DepartureDialog = lazy(() => import('./DepartureDialog.tsx'))
+
+function lastRun(scope: string, value?: string | null): string | null {
+  const key = 'smarthome:lastRunId:' + scope
+  try {
+    if (value === undefined) return sessionStorage.getItem(key)
+    if (value === null) sessionStorage.removeItem(key)
+    else sessionStorage.setItem(key, value)
+  } catch { /* 浏览器禁用存储不影响执行结果 */ }
+  return null
+}
 
 const RUN_STATUS_META: Record<RunStatus, { text: string; variant: BadgeVariant }> = {
   running: { text: '执行中', variant: 'accent' },
@@ -73,22 +87,25 @@ function formatDuration(startedAt?: string, finishedAt?: string): string {
 }
 
 type Props = {
-  userRole: 'admin' | 'member'
+  scope: string
+  user: SessionUser
   items?: Item[]
   itemTypes?: ItemType[]
 }
 
 /**
  * 右侧非遮罩「场景模式」Tab 面板：
- * - 一键启动场景时户型图完全可见并实时联动；
+ * - 确认影响范围后执行，户型图保持可见；
  * - 实时展示步骤进度与动态舒适温控 note；
  * - 仅在新建/编辑模式时从右侧滑出宽 Sheet。
  */
-export default function ModesPanel({ userRole, items: propItems, itemTypes: propTypes }: Props) {
+export default function ModesPanel({ scope, user, items: propItems, itemTypes: propTypes }: Props) {
+  const userRole = user.role
   const [modes, setModes] = useState<Mode[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [activeRun, setActiveRun] = useState<Run | null>(null)
+  const [preview, setPreview] = useState<Mode>()
   const [busyModeId, setBusyModeId] = useState<string | null>(null)
   const [cancelling, setCancelling] = useState(false)
   const [fallbackItems, setFallbackItems] = useState<Item[]>([])
@@ -105,6 +122,8 @@ export default function ModesPanel({ userRole, items: propItems, itemTypes: prop
     [items, typeMap],
   )
 
+  const departure = !!preview && isHouseholdDeparture(preview)
+  const impact = useMemo(() => preview && !departure ? impactOf(preview, items, typeMap) : [], [preview, departure, items, typeMap])
   const liveRunSteps = useLiveStore((s) => (activeRun ? s.runSteps[activeRun.id] : undefined))
   const liveRunStatus = useLiveStore((s) => (activeRun ? s.runStatuses[activeRun.id] : undefined))
   const latestRunId = useLiveStore((s) => s.latestRunId)
@@ -135,54 +154,29 @@ export default function ModesPanel({ userRole, items: propItems, itemTypes: prop
         .catch(() => {})
     }
 
-    const savedRunId = sessionStorage.getItem(LAST_RUN_KEY) ?? useLiveStore.getState().latestRunId
-    if (savedRunId) {
-      getRun(savedRunId)
-        .then((run) => {
-          if (cancelled) return
-          setActiveRun(run)
-          seedRun(run)
-        })
-        .catch(() => {
-          sessionStorage.removeItem(LAST_RUN_KEY)
-        })
-    }
-    return () => {
-      cancelled = true
-    }
-  }, [seedRun, userRole, propItems, propTypes])
+    return () => { cancelled = true }
+  }, [userRole, propItems, propTypes])
 
   useEffect(() => {
-    if (!wsConnected) return
-    const runId = activeRun?.id ?? sessionStorage.getItem(LAST_RUN_KEY)
+    if (!wsConnected) {
+      setPreview((current) => current && isHouseholdDeparture(current) ? current : undefined)
+      return
+    }
+    const runId = latestRunId || lastRun(scope)
     if (!runId) return
     let cancelled = false
-    getRun(runId)
-      .then((run) => {
-        if (cancelled) return
-        setActiveRun(run)
-        seedRun(run)
-      })
-      .catch(() => {})
-    return () => {
-      cancelled = true
-    }
-  }, [wsConnected, activeRun?.id, seedRun])
-
-  useEffect(() => {
-    if (!latestRunId || (activeRun && activeRun.id === latestRunId)) return
-    let cancelled = false
-    getRun(latestRunId)
-      .then((run) => {
-        if (cancelled) return
-        setActiveRun(run)
-        sessionStorage.setItem(LAST_RUN_KEY, run.id)
-      })
-      .catch(() => {})
-    return () => {
-      cancelled = true
-    }
-  }, [latestRunId, activeRun])
+    void getRun(runId).then((run) => {
+      if (cancelled) return
+      setActiveRun(run)
+      lastRun(scope, run.id)
+      if (!latestRunId || run.status !== 'running') seedRun(run)
+    }).catch((err) => {
+      if (cancelled) return
+      if (err instanceof ApiError && [403, 404].includes(err.status)) lastRun(scope, null)
+      else setError('未能核对上次运行，请查看执行日志。')
+    })
+    return () => { cancelled = true }
+  }, [scope, wsConnected, latestRunId, liveRunStatus, seedRun])
 
   const mergedSteps: RunStep[] = useMemo(() => {
     if (!activeRun) return []
@@ -225,19 +219,26 @@ export default function ModesPanel({ userRole, items: propItems, itemTypes: prop
     return modes.find((m) => m.id === activeRun.modeId)?.name ?? null
   }, [activeRun, modes])
 
+  const partial = effectiveRunStatus === 'ok' &&
+    (!!effectiveRunReason || mergedSteps.some((step) => step.status === 'failed' || (step.status === 'skipped' && step.error)))
+
   const handleTrigger = async (mode: Mode) => {
+    if (!useLiveStore.getState().connected || busyModeId || mode.id !== preview?.id || !mode.enabled) return
+    setPreview(undefined)
     setError(null)
     setBusyModeId(mode.id)
     try {
-      const requestId =
-        typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : undefined
-      const run = await runMode(mode.id, requestId)
+      const requestId = randomId()
+      const run = await runMode(mode.id, requestId, isHouseholdDeparture(mode), mode.updatedAt)
       setActiveRun(run)
       seedRun(run)
-      sessionStorage.setItem(LAST_RUN_KEY, run.id)
+      lastRun(scope, run.id)
       toast.success(`已触发场景「${mode.name}」`)
     } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : '触发场景执行失败'
+      if (e instanceof ApiError && e.status === 409) {
+        void listModes().then(setModes).catch(() => {})
+      }
+      const msg = e instanceof ApiError && e.status < 500 ? e.message : '启动结果待核实，请先查看运行进度与执行日志，避免重复启动。'
       setError(msg)
       toast.error(msg)
     } finally {
@@ -253,7 +254,7 @@ export default function ModesPanel({ userRole, items: propItems, itemTypes: prop
       const updated = await cancelRun(activeRun.id)
       setActiveRun(updated)
       seedRun(updated)
-      toast.info('已取消当前场景执行')
+      toast.info('已请求停止，已经执行的步骤不会自动撤销。')
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : '取消执行失败'
       setError(msg)
@@ -297,8 +298,8 @@ export default function ModesPanel({ userRole, items: propItems, itemTypes: prop
     <div className="flex h-full flex-col overflow-y-auto p-3.5">
       <div className="mb-3 flex items-center justify-between gap-2">
         <div>
-          <h2 className="text-xs font-semibold text-text-secondary">一键场景模式</h2>
-          <p className="text-[11px] text-text-muted">启动时画布保持可见并实时联动</p>
+          <h2 className="text-xs font-semibold text-text-secondary">家庭场景</h2>
+          <p className="text-[11px] text-text-muted">{wsConnected ? '确认前可查看影响范围' : '等待同步，场景暂停启动'}</p>
         </div>
         {userRole === 'admin' ? (
           <Button variant="soft" size="xs" onClick={() => setEditingMode('new')}>
@@ -396,8 +397,9 @@ export default function ModesPanel({ userRole, items: propItems, itemTypes: prop
                     <Button
                       variant={isActive ? 'soft' : 'default'}
                       size="xs"
-                      disabled={busy || !m.enabled}
-                      onClick={() => void handleTrigger(m)}
+                      disabled={!!busyModeId || !m.enabled || !wsConnected}
+                      aria-label={`预览并执行 ${m.name}`}
+                      onClick={() => setPreview(m)}
                     >
                       {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Play className="h-3 w-3" />}
                       {busy ? '启动中' : '执行'}
@@ -418,8 +420,8 @@ export default function ModesPanel({ userRole, items: propItems, itemTypes: prop
               运行进度{activeRunModeName ? ` · ${activeRunModeName}` : ''}
             </h3>
             {effectiveRunStatus ? (
-              <Badge variant={RUN_STATUS_META[effectiveRunStatus].variant}>
-                {RUN_STATUS_META[effectiveRunStatus].text}
+              <Badge variant={partial ? 'warning' : RUN_STATUS_META[effectiveRunStatus].variant}>
+                {partial ? '部分完成' : RUN_STATUS_META[effectiveRunStatus].text}
               </Badge>
             ) : null}
           </div>
@@ -509,6 +511,46 @@ export default function ModesPanel({ userRole, items: propItems, itemTypes: prop
         )}
       </section>
 
+      {preview && departure && <Suspense fallback={<p role="status">正在核对离家场景…</p>}>
+        <DepartureDialog mode={preview} items={items} types={typeMap} user={user}
+          running={effectiveRunStatus === 'running' || !!busyModeId}
+          onRun={() => void handleTrigger(preview)} onDismiss={() => setPreview(undefined)} />
+      </Suspense>}
+      {preview && !departure && (
+        <AlertDialog open onOpenChange={(open) => { if (!open) setPreview(undefined) }}>
+          <AlertDialogContent className="max-h-[90dvh] overflow-auto">
+            <AlertDialogHeader>
+              <AlertDialogTitle>执行「{preview.name}」？</AlertDialogTitle>
+              <AlertDialogDescription>
+                请核对房间与设备，正在使用保护中的功能可能被跳过，停止场景也不会撤销已经执行的步骤。
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            {effectiveRunStatus === 'running' && <p role="status" className="rounded-md bg-status-warning-soft p-2 text-sm text-status-warning">
+              当前仍有场景在运行，请核对是否会影响同一设备。
+            </p>}
+            <section aria-label="可能影响" className="space-y-2">
+              <h3 className="text-sm font-semibold">可能影响 · {preview.name}</h3>
+              <ol className="max-h-[36dvh] divide-y divide-border-default overflow-auto rounded-md border border-border-default px-3">
+                {impact.map((row, i) => (
+                  <li key={i} className={cn('py-2 text-sm', row.blocked ? 'text-status-danger' : 'text-text-secondary')}>
+                    {row.conditional && <Badge variant="secondary" className="mr-1">依条件</Badge>}{row.description}
+                  </li>
+                ))}
+              </ol>
+              {!impact.length && <p className="text-sm text-text-muted">没有可执行步骤。</p>}
+              {impact.some((row) => row.conditional) && <p className="text-xs text-text-muted">不同条件的可能结果已一并列出，执行时按实际条件选择。</p>}
+            </section>
+            <AlertDialogFooter>
+              <AlertDialogCancel>取消</AlertDialogCancel>
+              <AlertDialogAction disabled={!wsConnected || !!busyModeId || !impact.length || impact.some((row) => row.blocked)}
+                onClick={() => void handleTrigger(preview)}>
+                确认执行
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      )}
+
       {/* 右侧宽抽屉：新建/编辑场景模式 */}
       <Sheet open={editingMode !== null && userRole === 'admin'} onOpenChange={(open) => { if (!open) setEditingMode(null) }}>
         <SheetContent side="right" className="w-full max-w-[620px]">
@@ -521,14 +563,14 @@ export default function ModesPanel({ userRole, items: propItems, itemTypes: prop
             </SheetDescription>
           </SheetHeader>
           {editingMode !== null && userRole === 'admin' ? (
-            <ModeEditor
+            <Suspense fallback={<p role="status" className="p-4">正在打开场景编辑器…</p>}><ModeEditor
               key={editingMode === 'new' ? 'new' : editingMode.id}
               initial={editingMode === 'new' ? null : editingMode}
               devices={deviceItems}
               typeMap={typeMap}
               onSaved={(saved) => void handleModeSaved(saved)}
               onCancel={() => setEditingMode(null)}
-            />
+            /></Suspense>
           ) : null}
         </SheetContent>
       </Sheet>

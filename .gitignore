@@ -8,6 +8,7 @@ node_modules/
 dist/
 build/
 out/
+/server
 *.tsbuildinfo
 
 # 环境变量与凭据

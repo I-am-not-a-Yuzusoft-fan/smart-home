@@ -12,6 +12,7 @@ import {
   Ruler,
   Spline,
   Undo2,
+  RotateCcw,
 } from 'lucide-react'
 import { motion } from 'motion/react'
 import { Button } from '../ui/button.tsx'
@@ -30,7 +31,9 @@ type Props = {
   showDims: boolean
   arcMode: boolean
   showUnderlay: boolean
-  canUndo: boolean
+  undoCount: number
+  canReset: boolean
+  onReset: () => void
   canRedo: boolean
   saving: boolean
   onViewModeChange: (next: CanvasViewMode) => void
@@ -62,7 +65,9 @@ export default function CanvasFloatingBar({
   showDims,
   arcMode,
   showUnderlay,
-  canUndo,
+  undoCount,
+  canReset,
+  onReset,
   canRedo,
   saving,
   onViewModeChange,
@@ -83,7 +88,7 @@ export default function CanvasFloatingBar({
       initial={{ opacity: 0, y: 10 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.18, ease: 'easeOut' }}
-      className="surface-glass pointer-events-auto absolute bottom-4 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1 rounded-full border px-2 py-1.5 shadow-[var(--shadow-md)]"
+      className="surface-glass pointer-events-auto absolute bottom-4 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1 rounded-full max-sm:w-[calc(100%-16px)] max-sm:flex-wrap max-sm:justify-center max-sm:rounded-2xl border px-2 py-1.5 shadow-[var(--shadow-md)]"
       onMouseDown={(e) => e.stopPropagation()}
     >
       {/* 2D / 3D 同源视图切换 */}
@@ -112,12 +117,14 @@ export default function CanvasFloatingBar({
 
       {viewMode === '2d' ? (
         <>
-          <div className="mx-0.5 h-4 w-px bg-border-default" />
+          <div className="mx-0.5 hidden h-4 w-px bg-border-default sm:block" />
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
                 variant={showTextures ? 'soft' : 'ghost'}
                 size="xs"
+                aria-label={showTextures ? '写实贴图' : '简洁蓝图'}
+                aria-pressed={showTextures}
                 onClick={onToggleTextures}
                 className="rounded-full"
               >
@@ -127,7 +134,7 @@ export default function CanvasFloatingBar({
             </TooltipTrigger>
             <TooltipContent>切换 2D 地板写实贴图与简洁蓝图模式</TooltipContent>
           </Tooltip>
-          <div className="mx-0.5 h-4 w-px bg-border-default" />
+          <div className="mx-0.5 hidden h-4 w-px bg-border-default sm:block" />
         </>
       ) : null}
 
@@ -139,6 +146,8 @@ export default function CanvasFloatingBar({
                 variant={arcMode ? 'soft' : 'ghost'}
                 size="xs"
                 disabled={saving}
+                aria-label="画弧"
+                aria-pressed={arcMode}
                 onClick={onToggleArc}
                 className="rounded-full"
               >
@@ -154,6 +163,7 @@ export default function CanvasFloatingBar({
               <Button
                 variant={showUnderlay ? 'soft' : 'ghost'}
                 size="xs"
+                aria-label="底图"
                 onClick={onToggleUnderlay}
                 className="rounded-full"
               >
@@ -164,41 +174,24 @@ export default function CanvasFloatingBar({
             <TooltipContent>上传户型参考底图与两点定标</TooltipContent>
           </Tooltip>
 
-          <div className="mx-0.5 h-4 w-px bg-border-default" />
+          <div className="mx-0.5 hidden h-4 w-px bg-border-default sm:block" />
 
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-7 w-7 rounded-full"
-                disabled={!canUndo || saving}
-                onClick={onUndo}
-                aria-label="撤销"
-              >
-                <Undo2 className="h-3.5 w-3.5" />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>撤销（Ctrl/Cmd+Z）</TooltipContent>
-          </Tooltip>
-
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-7 w-7 rounded-full"
-                disabled={!canRedo || saving}
-                onClick={onRedo}
-                aria-label="重做"
-              >
-                <Redo2 className="h-3.5 w-3.5" />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>重做（Ctrl/Cmd+Shift+Z）</TooltipContent>
-          </Tooltip>
-
-          <div className="mx-0.5 h-4 w-px bg-border-default" />
+          <div className="surface-glass absolute bottom-full left-1/2 mb-2 flex -translate-x-1/2 items-center gap-1 whitespace-nowrap rounded-full border px-1.5 py-1 shadow-sm" role="group" aria-label="户型历史">
+            <Button variant="ghost" size="xs" disabled={!undoCount || saving} onClick={onUndo}
+              aria-label="撤销" title="撤销上一步（Ctrl/Cmd+Z）">
+              <Undo2 className="h-3.5 w-3.5" />撤销
+              <span className="font-mono text-[10px] tabular-nums">{undoCount}/20</span>
+            </Button>
+            <Button variant="ghost" size="xs" disabled={!canRedo || saving} onClick={onRedo}
+              aria-label="重做" title="重做（Ctrl/Cmd+Shift+Z）">
+              <Redo2 className="h-3.5 w-3.5" />重做
+            </Button>
+            <div className="mx-0.5 hidden h-4 w-px bg-border-default sm:block" />
+            <Button variant="ghost" size="xs" disabled={!canReset || saving} onClick={onReset}
+              aria-label="重置" title="恢复到打开本网页时的户型">
+              <RotateCcw className="h-3.5 w-3.5" />重置
+            </Button>
+          </div>
         </>
       ) : null}
 
@@ -234,7 +227,7 @@ export default function CanvasFloatingBar({
             <TooltipContent>建筑尺寸标注（{showDims ? '显示' : '隐藏'}）</TooltipContent>
           </Tooltip>
 
-          <div className="mx-0.5 h-4 w-px bg-border-default" />
+          <div className="mx-0.5 hidden h-4 w-px bg-border-default sm:block" />
 
           <Tooltip>
             <TooltipTrigger asChild>

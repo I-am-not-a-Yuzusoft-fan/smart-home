@@ -20,7 +20,7 @@ type wallSnapshot struct {
 	ServerTime time.Time             `json:"serverTime"`
 }
 
-// GetWallSnapshot 免登录只读挂墙屏聚合快照（FR-4.7）。
+// GetWallSnapshot 仅演示环境公开示例家庭。其他部署必须使用本户有效会话。
 // 仅返回户型、物品、类型、设备当前状态与仿真季节，不返回账号、操作日志或写接口。
 func (s *Server) GetWallSnapshot(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -38,7 +38,10 @@ func (s *Server) GetWallSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	items := make([]gen.Item, 0, len(rawItems))
 	for _, it := range rawItems {
-		if converted, err := toGenItem(it); err == nil {
+		if converted, err := itemForViewer(ctx, it); err == nil {
+			if converted.Attrs != nil {
+				delete(*converted.Attrs, "binding")
+			}
 			items = append(items, converted)
 		}
 	}
@@ -73,7 +76,7 @@ func (s *Server) GetWallSnapshot(w http.ResponseWriter, r *http.Request) {
 
 	var simEnv *gen.SimEnv
 	if s.simEnv != nil {
-		env := simEnvToGen(s.simEnv.Get(time.Now()))
+		env := simEnvToGen(s.simEnv.Scoped(ctx).Get(time.Now()))
 		simEnv = &env
 	}
 

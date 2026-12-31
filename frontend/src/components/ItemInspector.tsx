@@ -1,8 +1,14 @@
 import { AlertTriangle, ChevronDown, ChevronRight, MousePointerClick, RotateCcw, Send, Trash2 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
-import { listItemStates, sendItemCommand, type Item, type ItemType, type Room } from '../api/client.ts'
-import { isCapabilityStale, liveValuesFor, mergeControlValues } from '../features/control/live.ts'
+import { listItemStates, sendItemCommand, type SessionUser, type Capability, type DeviceBinding, type Item, type ItemType, type Room } from '../api/client.ts'
+import { canWrite, describeWindow, sensitive } from '../features/access/access.ts'
+import SafetyPanel from '../features/control/SafetyPanel.tsx'
+import {
+  draftNeedsReview, editControlDraft, hasReading, readingLabel, isCapabilityStale, liveValuesFor,
+  mergeControlValues, stampedSummary, type ControlDraft,
+} from '../features/control/live.ts'
+import { checkDeviceReading, reviewConflict, usePendingCommands, withDeviceCommand } from '../features/control/pending.ts'
 import {
   dispatchWithFreshRequestId,
   retryFailedCommand,
@@ -40,11 +46,13 @@ import type { WorkspaceMode } from './workspace/AppHeader.tsx'
 import HistoryChart from './workspace/HistoryChart.tsx'
 
 type Props = {
+  user: SessionUser
   item: Item | null
   type?: ItemType
   rooms: Room[]
   mode?: WorkspaceMode
   isAdmin?: boolean
+  onBound: (id: string, binding: DeviceBinding) => void
   onUpdate: (
     id: string,
     patch: {
@@ -63,14 +71,19 @@ type Props = {
 
 /** 选中物品后的详情与控制面板（嵌入右侧栏「设备详情」Tab）。 */
 export default function ItemInspector({
+  user,
   item,
   type,
   rooms,
   mode = 'control',
   isAdmin = true,
   onUpdate,
+  onBound,
   onDelete,
 }: Props) {
+  const [confirm, setConfirm] = useState<{
+    cap: Capability; value: unknown; current: unknown; ts?: string; room?: string; at: number
+  }>()
   const [name, setName] = useState('')
   const [roomHash, setRoomHash] = useState('')
   const [x, setX] = useState('0')
@@ -79,11 +92,10 @@ export default function ItemInspector({
   const [wallOffset, setWallOffset] = useState('0')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [capabilityValues, setCapabilityValues] = useState<CapabilityValues>({})
-  const [draftValues, setDraftValues] = useState<CapabilityValues>({})
-  const [controlState, setControlState] = useState<'idle' | 'sending' | 'ok' | 'error'>('idle')
+  const [drafts, setDrafts] = useState<Record<string, ControlDraft>>({})
+  const pending = usePendingCommands((s) => item ? s.byItem[item.id] : undefined)
   const [failedCommand, setFailedCommand] = useState<FailedCommand | null>(null)
-  const [stateUpdatedAt, setStateUpdatedAt] = useState<Record<string, string>>({})
+  const conflict = usePendingCommands((s) => item ? s.conflicts[item.id] : undefined)
   const [propsOpen, setPropsOpen] = useState(mode === 'edit')
   const [bindingOpen, setBindingOpen] = useState(false)
   const [homekitBindingOpen, setHomekitBindingOpen] = useState(false)
@@ -100,11 +112,7 @@ export default function ItemInspector({
     () => (item ? liveValuesFor(liveStates, item.id, type, nowMs) : {}),
     [liveStates, item, type, nowMs],
   )
-  const mergedValues = useMemo<CapabilityValues>(
-    () => mergeControlValues(capabilityValues, liveValues, draftValues),
-    [capabilityValues, liveValues, draftValues],
-  )
-  const updatedAtOf = (key: string) => liveStates[`${item?.id}:${key}`]?.ts ?? stateUpdatedAt[key]
+  const updatedAtOf = (key: string) => liveStates[`${item?.id}:${key}`]?.ts
 
   useEffect(() => {
     if (!item) return
@@ -114,35 +122,23 @@ export default function ItemInspector({
     setY(String(item.y))
     setRotation(String(item.rotation))
     setWallOffset(String(item.wallOffset ?? 0))
+    let cancelled = false
+    setConfirm(undefined)
     setError(null)
-    setControlState('idle')
     setFailedCommand(null)
-    setDraftValues({})
+    setDrafts({})
     setBindingOpen(false)
     setHomekitBindingOpen(false)
     if (item.kind === 'device') {
       void listItemStates(item.id)
         .then((states) => {
-          setCapabilityValues(Object.fromEntries(states.map((state) => [state.capabilityKey, state.value])))
-          setStateUpdatedAt(Object.fromEntries(states.map((state) => [state.capabilityKey, state.updatedAt])))
+          if (cancelled) return
+          useLiveStore.getState().reconcileItemStates(item.id, states)
         })
-        .catch((e) => setError(e instanceof Error ? e.message : '读取设备状态失败'))
-    } else {
-      setCapabilityValues({})
+        .catch((e) => { if (!cancelled) setError(e instanceof Error ? e.message : '读取设备状态失败') })
     }
+    return () => { cancelled = true }
   }, [item?.id, item?.name, item?.roomHash, item?.x, item?.y, item?.rotation, item?.wallOffset])
-
-  const latestUpdatedAt = useMemo(() => {
-    if (!item || !type) return null
-    let maxTs = 0
-    for (const c of type.capabilities) {
-      const ts = updatedAtOf(c.key)
-      if (!ts) continue
-      const ms = new Date(ts).getTime()
-      if (Number.isFinite(ms) && ms > maxTs) maxTs = ms
-    }
-    return maxTs > 0 ? new Date(maxTs).toLocaleTimeString('zh-CN') : null
-  }, [item, type, liveStates, stateUpdatedAt])
 
   // 所有 hooks 必须在条件 return 之前：取消选中时 item 变 null，
   // 若把 useMemo 放在 return 后面，React 会因少调用 hook 直接卸载整页（白屏）。
@@ -164,9 +160,28 @@ export default function ItemInspector({
   const mijia = isMijiaType(type)
   const homekit = isHomekitType(type)
   const ready = deviceReady(item, type)
+  const summary = stampedSummary(type, liveValues, updatedAtOf, nowMs)
   const binding = mijiaBindingOf(item)
   const homekitBinding = homekitBindingOf(item)
-  const writableCaps = (type?.capabilities ?? []).filter((c) => c.writable)
+  const grant = user.policy?.grants?.find((g) => g.itemId === item.id)
+  const writableCaps = (type?.capabilities ?? []).filter((c) => c.writable && canWrite(user, item, c.key, nowMs))
+  const contextName = (item.roomName || '未分配房间') + ' ' + item.name
+  const validControls = liveConnected && !pending
+  const confirmedValue = (key: string) => liveValues[key]
+  const reading = (key: string) => ({ value: confirmedValue(key), ts: updatedAtOf(key) })
+  const draftValues: CapabilityValues = Object.fromEntries(writableCaps
+    .filter((cap) => drafts[cap.key]).map((cap) => [cap.key, drafts[cap.key].value]))
+  const mergedValues = mergeControlValues({}, liveValues, draftValues)
+  const needsReview = (key: string) => !!(
+    (drafts[key] && draftNeedsReview(drafts[key], reading(key))) ||
+    conflict?.capabilityKey === key
+  )
+  const canSend = validControls && !conflict
+  const discardDraft = (key: string) => setDrafts((current) => {
+    const next = { ...current }
+    delete next[key]
+    return next
+  })
   const hasStale = Boolean(
     type?.capabilities.some((capability) => isCapabilityStale(capability, updatedAtOf(capability.key), nowMs)),
   )
@@ -177,8 +192,16 @@ export default function ItemInspector({
     const nx = Number(x)
     const ny = Number(y)
     const nr = Number(rotation)
-    if (!Number.isFinite(nx) || !Number.isFinite(ny) || !Number.isFinite(nr)) {
+    if (!item.wallId && [x, y, rotation].some(v => !v.trim() || !Number.isFinite(Number(v)))) {
       setError('坐标与旋转必须是数字')
+      return
+    }
+    if (!item.wallId && (nx < 0 || nx > 5000 || ny < 0 || ny > 5000)) {
+      setError('坐标必须在 0–5000 厘米之间')
+      return
+    }
+    if (!item.wallId && (nr < 0 || nr > 360)) {
+      setError('旋转角度必须在 0–360° 之间')
       return
     }
     if (name.trim() === '') {
@@ -187,7 +210,7 @@ export default function ItemInspector({
     }
     if (item.wallId) {
       const nOffset = Number(wallOffset)
-      if (!Number.isFinite(nOffset) || nOffset < 0) {
+      if (!wallOffset.trim() || !Number.isFinite(nOffset) || nOffset < 0) {
         setError('沿墙偏移必须是不小于 0 的数字')
         return
       }
@@ -236,73 +259,104 @@ export default function ItemInspector({
     capabilityKey: string,
     capabilityName: string,
     res: Awaited<ReturnType<typeof dispatchWithFreshRequestId>>,
+    signal: AbortSignal,
   ) {
+    if (signal.aborted) return
     if (!res.ok) {
+      if (res.failed.conflict) {
+        await reviewConflict(itemId, res.failed, signal)
+        if (!signal.aborted) toast.error(`${itemName} · ${res.failed.message}`)
+        return
+      }
       setFailedCommand(res.failed)
       setError(res.failed.message)
-      setControlState('error')
-      toast.error(res.failed.message)
+      toast.error(`${itemName} · ${res.failed.message}`)
       return
     }
-    setDraftValues((current) => {
-      const next = { ...current }
-      delete next[capabilityKey]
-      return next
-    })
+    discardDraft(capabilityKey)
     setFailedCommand(null)
     setError(null)
-    try {
-      const states = await listItemStates(itemId)
-      setCapabilityValues(Object.fromEntries(states.map((state) => [state.capabilityKey, state.value])))
-      setStateUpdatedAt(Object.fromEntries(states.map((state) => [state.capabilityKey, state.updatedAt])))
-    } catch {
-      // 状态同步已通过 WS 广播推进，刷新列表失败不阻断命令成功态
-    }
-    setControlState('ok')
-    toast.success(`${itemName} · ${capabilityName} 已更新`)
+    const verified = await checkDeviceReading(itemId, capabilityKey, signal)
+    if (signal.aborted) return
+    if (!verified) toast.message(`${itemName} · 操作已确认，暂未读到最新状态。请核对后再操作。`)
+    else toast.success(res.verified ? '已核实目标状态，未重发' : `${itemName} · ${capabilityName} 已更新`)
   }
 
-  async function dispatchCapability(capabilityKey: string, capabilityName: string, nextValue?: unknown) {
-    if (!item) return
+  async function dispatchCapability(capabilityKey: string, capabilityName: string, nextValue?: unknown, confirmed = false) {
+    if (!item || !validControls || !canWrite(user, item, capabilityKey, Date.now())) return
     const val = nextValue !== undefined ? nextValue : mergedValues[capabilityKey]
-    if (val === undefined) return
-    setControlState('sending')
-    setError(null)
-    setFailedCommand(null)
-    const res = await dispatchWithFreshRequestId(
-      item.id,
-      capabilityKey,
-      capabilityName,
-      val,
-      sendItemCommand,
-    )
-    await finishCommandAttempt(item.id, item.name, capabilityKey, capabilityName, res)
+    const cap = writableCaps.find((c) => c.key === capabilityKey)
+    if (!cap || !hasReading(cap, val) || needsReview(capabilityKey) || conflict) return
+    const current = confirmedValue(capabilityKey)
+    const draft = drafts[capabilityKey]
+    if (cap.type !== 'bool' && (!draft || val === current)) return
+    const ts = draft ? draft.base.ts : updatedAtOf(capabilityKey)
+    if (!confirmed && (sensitive(item) || !hasReading(cap, current))) {
+      setConfirm({ cap, value: val, current, ts, room: item.roomHash, at: Date.now() })
+      return
+    }
+    if (confirmed && (!confirm || confirm.ts !== ts || confirm.room !== item.roomHash ||
+      confirm.current !== current || Date.now() - confirm.at > 30_000)) {
+      setError('设备状态、房间或确认时限已变化。请核对后重新操作。')
+      return
+    }
+    await withDeviceCommand(item.id, capabilityName, async (signal) => {
+      setError(null)
+      setFailedCommand(null)
+      const res = await dispatchWithFreshRequestId(
+        item.id, capabilityKey, capabilityName, val,
+        (id, payload) => sendItemCommand(id, payload, confirmed && sensitive(item)), undefined, ts,
+      )
+      await finishCommandAttempt(item.id, item.name, capabilityKey, capabilityName, res, signal)
+    })
   }
 
   async function retryLastCommand() {
-    if (!item || !failedCommand || failedCommand.itemId !== item.id || controlState === 'sending') return
+    if (!item || !failedCommand?.unknown || failedCommand.itemId !== item.id || !canSend) return
     const target = failedCommand
-    // 重试进行中保留错误条与禁用的「重试」按钮，防止重复点击并在成功后清除报错
-    setControlState('sending')
-    const res = await retryFailedCommand(target, sendItemCommand)
-    await finishCommandAttempt(item.id, item.name, target.capabilityKey, target.capabilityName, res)
+    if (!liveConnected || sensitive(item) || !canWrite(user, item, target.capabilityKey, Date.now())) return
+    await withDeviceCommand(item.id, target.capabilityName, async (signal) => {
+      const res = await retryFailedCommand(target, sendItemCommand)
+      await finishCommandAttempt(item.id, item.name, target.capabilityKey, target.capabilityName, res, signal)
+    })
   }
 
   return (
     <div className="flex h-full flex-col gap-3 overflow-y-auto p-3.5">
+      <AlertDialog open={!!confirm} onOpenChange={(open) => { if (!open) setConfirm(undefined) }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>确认操作「{item.name}」？</AlertDialogTitle>
+            <AlertDialogDescription>
+              {item.roomName || '未分配房间'} · {confirm?.cap.name}　
+              当前{confirm && readingLabel(confirm.cap, confirm.current)}，目标{confirm && readingLabel(confirm.cap, confirm.value)}。
+              请确认周围人员和设备安全后再继续。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction disabled={!confirm || !canSend || nowMs - confirm.at > 30_000}
+              onClick={() => { if (confirm) void dispatchCapability(confirm.cap.key, confirm.cap.name, confirm.value, true) }}>
+              {confirm && nowMs - confirm.at > 30_000 ? '确认已过期' : '确认下发'}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
       {/* 头部摘要 */}
       <div className="flex items-start gap-2.5">
         <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--radius-md)] bg-accent-soft text-accent">
           <ItemIcon iconName={type?.icons} typeKey={item.typeKey} kind={item.kind} className="h-4.5 w-4.5" />
         </div>
         <div className="min-w-0 flex-1">
-          <h2 className="truncate text-sm font-semibold text-text-primary">{item.name}</h2>
+          <h2 id="active-item-title" tabIndex={-1} className="break-words rounded-sm text-sm font-semibold text-text-primary focus-visible:outline-2 focus-visible:outline-accent">
+            {item.name}
+          </h2>
           <div className="mt-1 flex flex-wrap items-center gap-1">
             <Badge variant="secondary">{type?.name ?? item.typeKey}</Badge>
             {item.roomName ? <Badge variant="outline">{item.roomName}</Badge> : null}
             {item.kind === 'device' ? (
               <Badge variant={liveConnected ? 'success' : 'warning'}>
-                {liveConnected ? '实时' : '重连中'}
+                {liveConnected ? '已同步' : '连接中断 · 缓存'}
               </Badge>
             ) : null}
           </div>
@@ -318,16 +372,16 @@ export default function ItemInspector({
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
             <span className="break-words">{error}</span>
           </div>
-          {failedCommand && failedCommand.itemId === item.id ? (
+          {failedCommand?.unknown && failedCommand.itemId === item.id && !sensitive(item) && writableCaps.some((c) => c.key === failedCommand.capabilityKey) ? (
             <Button
               variant="outline"
               size="xs"
               className="shrink-0"
-              disabled={controlState === 'sending'}
+              disabled={!canSend}
               onClick={() => void retryLastCommand()}
             >
               <RotateCcw className="h-3 w-3" />
-              重试
+              核对并重试
             </Button>
           ) : null}
         </div>
@@ -375,12 +429,10 @@ export default function ItemInspector({
       {/* 设备控制区（运行模式下放在最顶部） */}
       {item.kind === 'device' && type && ready ? (
         <section className="space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-xs font-semibold text-text-secondary">实时控制与状态</h3>
             <div className="flex items-center gap-1.5">
-              {latestUpdatedAt ? (
-                <span className="font-mono text-[10px] text-text-muted">更新于 {latestUpdatedAt}</span>
-              ) : null}
+              <span className="text-xs tabular-nums text-text-secondary">{summary.label}{summary.time && ' · 更新于 ' + summary.time}</span>
               {Object.keys(draftValues).length > 0 ? (
                 <Badge variant="warning">未下发</Badge>
               ) : null}
@@ -397,8 +449,50 @@ export default function ItemInspector({
             </div>
           ) : null}
 
+          {!liveConnected && <p role="status" className="text-xs text-status-warning">仅显示最近记录。同步后才能控制，请勿重复下发。</p>}
+          {pending && <p role="status" className="rounded-md bg-accent-soft p-2 text-xs text-text-primary">
+            {pending.label} · 正在核对设备回执。{nowMs - pending.startedAt >= 3000 ? '等待时间较长，请勿重复操作，其他设备仍可使用。' : '请稍候。'}
+          </p>}
+          {grant && <p className="text-xs text-text-muted">{grant.control ? `可控时段 · ${describeWindow(grant)}（${user.timeZone || 'Asia/Shanghai'}）` : '仅授权查看'}</p>}
+          {!isAdmin && (sensitive(item) || !item.roomHash) && <p className="text-xs text-text-muted">门锁、插座和未分配设备仅限管理员操作。</p>}
+          {type.capabilities.filter((cap) => needsReview(cap.key)).map((cap) => {
+            const key = cap.key
+            const failed = conflict?.capabilityKey === key ? conflict : undefined
+            const unavailable = failed && !failed.verified
+            const draft = drafts[key]
+            const writable = writableCaps.includes(cap)
+            return (
+              <section key={key} className="space-y-2 rounded-md border border-status-warning/30 bg-status-warning-soft p-2 text-xs leading-relaxed">
+                {failed && <p role="alert" className="font-medium">{failed.message}</p>}
+                <p role="status">
+                  {failed ? '操作冲突，未自动重发。' : '编辑期间状态已变化。'}
+                  {unavailable ? '暂时无法核实最新状态。' : `${cap.name}当前为${readingLabel(cap, confirmedValue(key))}。`}
+                  {draft && writable ? `草稿为${readingLabel(cap, draft.value)}，保留后仍需点应用。` :
+                    failed ? `原目标为${readingLabel(cap, failed.value)}。请核对状态后重新选择目标。` : '请核对状态后重新选择目标。'}
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {unavailable && <Button variant="soft" size="xs" disabled={!validControls}
+                    onClick={() => void withDeviceCommand(item.id, '仅读取状态',
+                      (signal) => reviewConflict(item.id, failed, signal), failed)}>仅读取最新状态</Button>}
+                  {draft && writable && !unavailable && draft.value !== confirmedValue(key) && (
+                    <Button variant="soft" size="xs" disabled={!validControls}
+                      onClick={() => {
+                        const next = editControlDraft(undefined, draft.value, reading(key))
+                        setDrafts((current) => ({ ...current, [key]: next }))
+                        failed?.dismiss()
+                      }}>核对后保留{cap.name}草稿</Button>
+                  )}
+                  <Button variant="outline" size="xs" disabled={!!pending}
+                    onClick={() => { discardDraft(key); failed?.dismiss() }}>
+                    {draft ? `放弃${cap.name}草稿` : '取消本次操作'}
+                  </Button>
+                </div>
+              </section>
+            )
+          })}
           <CapabilityForm
-            capabilities={type.capabilities}
+            contextName={contextName}
+            capabilities={type.capabilities.map((c) => writableCaps.includes(c) ? c : { ...c, writable: false })}
             values={Object.fromEntries(
               type.capabilities.map((capability) => {
                 const stale = isCapabilityStale(capability, updatedAtOf(capability.key), nowMs)
@@ -407,15 +501,29 @@ export default function ItemInspector({
             )}
             idPrefix={`control-${item.id}`}
             onChange={(key, value) => {
-              setDraftValues((current) => ({ ...current, [key]: value }))
-              // 布尔开关直接即时下发，无需二次点击“下发”按钮
-              const cap = type.capabilities.find((c) => c.key === key)
-              if (cap?.type === 'bool' && cap.writable) {
-                void dispatchCapability(key, cap.name, value)
+              const cap = writableCaps.find((c) => c.key === key)
+              if (!cap || !canSend) return
+              if (cap.type === 'bool') void dispatchCapability(key, cap.name, value)
+              else {
+                const base = reading(key)
+                setDrafts((current) => ({ ...current, [key]: editControlDraft(current[key], value, base) }))
+                if (failedCommand?.capabilityKey === key) { setFailedCommand(null); setError(null) }
               }
             }}
-            disabled={controlState === 'sending'}
+            disabled={!canSend}
           />
+
+          {writableCaps.filter((c) => c.type === 'bool' && !hasReading(c, confirmedValue(c.key))).map((cap) => (
+            <div className="flex flex-wrap items-center gap-2" key={cap.key}>
+              <span className="text-xs text-text-muted">{cap.name}未知，指定目标</span>
+              {[true, false].map((value) => (
+                <Button size="xs" key={String(value)} disabled={!canSend}
+                  onClick={() => void dispatchCapability(cap.key, cap.name, value)}>
+                  {cap.key === 'locked' ? (value ? '上锁' : '解锁') : (value ? '开启' : '关闭')}
+                </Button>
+              ))}
+            </div>
+          ))}
 
           {writableCaps.filter((c) => c.type !== 'bool').length > 0 ? (
             <div className="flex flex-wrap gap-1.5">
@@ -426,7 +534,8 @@ export default function ItemInspector({
                     key={capability.key}
                     variant={Object.prototype.hasOwnProperty.call(draftValues, capability.key) ? 'default' : 'soft'}
                     size="xs"
-                    disabled={controlState === 'sending' || mergedValues[capability.key] === undefined}
+                    disabled={!canSend || needsReview(capability.key) || !drafts[capability.key] ||
+                      !hasReading(capability, mergedValues[capability.key]) || mergedValues[capability.key] === confirmedValue(capability.key)}
                     onClick={() => void dispatchCapability(capability.key, capability.name)}
                   >
                     <Send className="h-3 w-3" />
@@ -436,6 +545,8 @@ export default function ItemInspector({
             </div>
           ) : null}
 
+          <SafetyPanel item={item} type={type} writable={user.policy?.restricted ? [] : writableCaps}
+            admin={isAdmin} connected={liveConnected} zone={user.timeZone || 'Asia/Shanghai'} commandPending={!!pending} />
           <HistoryChart itemId={item.id} capabilities={type.capabilities} />
         </section>
       ) : null}
@@ -446,6 +557,7 @@ export default function ItemInspector({
           <button
             type="button"
             onClick={() => setPropsOpen((v) => !v)}
+            aria-expanded={propsOpen}
             className="flex w-full cursor-pointer items-center justify-between px-3 py-2 text-xs font-medium text-text-secondary hover:text-text-primary"
           >
             <span>位置与基础属性</span>
@@ -463,6 +575,10 @@ export default function ItemInspector({
                   className="h-8 text-xs"
                 />
               </div>
+              {mode === 'edit' && <p className="text-xs text-text-muted">
+                {item.wallId ? '沿墙偏移可用键盘调整。' : '用 Tab 选中坐标或角度，输入数值或按上下方向键调整。位置变化时会重新检查房间、吸附与碰撞。'}
+                保存后可在非输入框内按 Ctrl 或 ⌘ + Z 撤销。
+              </p>}
 
               <div className="space-y-1">
                 <Label htmlFor="insp-room">所属房间</Label>
@@ -522,7 +638,7 @@ export default function ItemInspector({
                     </div>
                   </div>
                   <div className="space-y-1">
-                    <Label htmlFor="insp-rot">旋转角度</Label>
+                    <Label htmlFor="insp-rot">物品旋转角度</Label>
                     <div className="flex items-center gap-1.5">
                       <Input
                         id="insp-rot"
@@ -561,7 +677,7 @@ export default function ItemInspector({
                     <AlertDialogHeader>
                       <AlertDialogTitle>删除「{item.name}」？</AlertDialogTitle>
                       <AlertDialogDescription>
-                        删除后该物品将从户型图中移除；若场景模式引用了此设备，后续运行该步骤会自动跳过。
+                        删除后该物品会从户型图移除。请核对引用此物品的场景和成员授权。
                       </AlertDialogDescription>
                     </AlertDialogHeader>
                     <AlertDialogFooter>
@@ -583,6 +699,7 @@ export default function ItemInspector({
       ) : null}
 
       <MijiaBindingDialog
+        onBound={onBound}
         item={bindingOpen ? item : null}
         onClose={() => setBindingOpen(false)}
         onSave={async (next) => {

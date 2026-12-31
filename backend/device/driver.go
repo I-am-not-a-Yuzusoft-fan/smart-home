@@ -44,6 +44,12 @@ type Pairer interface {
 	Pair(ctx context.Context, binding Binding, setupCode string) (ProbeResult, error)
 }
 
+// StatePoller 是驱动的可选能力：主动读回设备当前完整状态快照，
+// 用于检测物理按键或外部 App 改动并回传给前端。
+type StatePoller interface {
+	PollState(ctx context.Context, binding Binding) (map[string]any, error)
+}
+
 var (
 	// ErrDriverExists 表示同名驱动已注册。
 	ErrDriverExists = errors.New("驱动已注册")

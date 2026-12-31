@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/google/uuid"
@@ -13,7 +14,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device"
-	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/policy"
 	itemstore "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 	storegen "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store/gen"
 )
@@ -24,12 +24,22 @@ var (
 )
 
 type Command struct {
-	RequestID     uuid.UUID
-	ItemID        uuid.UUID
-	CapabilityKey string
-	Value         any
-	Source        string // 默认 "manual"；策略/场景自动下发传 "automation"
-	CreatedBy     uuid.UUID
+	RequestID         uuid.UUID
+	ItemID            uuid.UUID
+	CapabilityKey     string
+	Value             any
+	Source            string // 默认 "manual"；策略/场景自动下发传 "automation"
+	// UserConfirmedAI 仅由服务端可信的 AI 预览确认执行流程设置（禁止客户端声明）。
+	// 保留 Source="automation" 与 CreatedBy 审计记录，仅允许覆盖同一用户本人的普通手动接管窗口，
+	// 仍严格遵守其他家庭成员接管、显式占用保护、设备安全限流、静音时段与高危校验。
+	UserConfirmedAI   bool `json:"-"`
+	CreatedBy         uuid.UUID
+	ExpectedUpdatedAt *time.Time
+	DepartureRoom     string    `json:"-"` // room shown while reviewing an optional departure action
+	SimulatorOnly     bool      // internal only. Never infer this from the HTTP request.
+	RunID             uuid.UUID // internally generated, never bound directly from an HTTP request
+	// Additional server-side permission gate, after receipt commit and before I/O.
+	BeforeDispatch func(context.Context) error `json:"-"`
 }
 
 type CommandResult struct {
@@ -51,6 +61,7 @@ type Handler struct {
 	timeout     time.Duration
 	broadcaster Broadcaster
 	yields      *YieldStore
+	authorize   Authorizer
 }
 
 type Broadcaster interface {
@@ -58,6 +69,7 @@ type Broadcaster interface {
 }
 
 type StateMessage struct {
+	HouseholdID   uuid.UUID
 	ItemID        uuid.UUID
 	CapabilityKey string
 	Value         any
@@ -84,15 +96,88 @@ func (h *Handler) SetYields(store *YieldStore) {
 }
 
 func (h *Handler) ListLogs(ctx context.Context, limit int32) ([]storegen.ListCommandLogsRow, error) {
-	return storegen.New(h.pool).ListCommandLogs(ctx, limit)
+	if itemstore.Restricted(ctx) {
+		return nil, ErrForbidden
+	}
+	hh := pgUUID(itemstore.HouseholdFrom(ctx))
+	rows, err := h.pool.Query(ctx, `
+		SELECT id, request_id, item_id, capability_key, target, status, error, error_code,
+		       source, created_by, created_at, completed_at, duration_ms
+		FROM command_log
+		WHERE household_id = $1
+		ORDER BY created_at DESC, id DESC
+		LIMIT $2
+	`, hh, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]storegen.ListCommandLogsRow, 0)
+	for rows.Next() {
+		var r storegen.ListCommandLogsRow
+		if err := rows.Scan(
+			&r.ID, &r.RequestID, &r.ItemID, &r.CapabilityKey, &r.Target, &r.Status,
+			&r.Error, &r.ErrorCode, &r.Source, &r.CreatedBy,
+			&r.CreatedAt, &r.CompletedAt, &r.DurationMs,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 func (h *Handler) ListStates(ctx context.Context, itemID uuid.UUID) ([]storegen.CapabilityState, error) {
-	return storegen.New(h.pool).ListStatesByItem(ctx, pgUUID(itemID))
+	if !itemstore.CanViewItem(ctx, itemID) {
+		return nil, ErrForbidden
+	}
+	hh := pgUUID(itemstore.HouseholdFrom(ctx))
+	rows, err := h.pool.Query(ctx, `
+		SELECT cs.item_id, cs.capability_key, cs.value, cs.source, cs.updated_at
+		FROM capability_state cs
+		JOIN item i ON i.id = cs.item_id
+		WHERE cs.item_id = $1 AND i.household_id = $2
+		ORDER BY cs.capability_key
+	`, pgUUID(itemID), hh)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]storegen.CapabilityState, 0)
+	for rows.Next() {
+		var s storegen.CapabilityState
+		if err := rows.Scan(&s.ItemID, &s.CapabilityKey, &s.Value, &s.Source, &s.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
 }
 
 func (h *Handler) ListAllStates(ctx context.Context) ([]storegen.CapabilityState, error) {
-	return storegen.New(h.pool).ListAllStates(ctx)
+	hh := pgUUID(itemstore.HouseholdFrom(ctx))
+	rows, err := h.pool.Query(ctx, `
+		SELECT cs.item_id, cs.capability_key, cs.value, cs.source, cs.updated_at
+		FROM capability_state cs
+		JOIN item i ON i.id = cs.item_id
+		WHERE i.household_id = $1
+		ORDER BY cs.item_id, cs.capability_key
+	`, hh)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]storegen.CapabilityState, 0)
+	for rows.Next() {
+		var s storegen.CapabilityState
+		if err := rows.Scan(&s.ItemID, &s.CapabilityKey, &s.Value, &s.Source, &s.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if itemstore.CanViewItem(ctx, uuid.UUID(s.ItemID.Bytes)) {
+			out = append(out, s)
+		}
+	}
+	return out, rows.Err()
 }
 
 func (h *Handler) ListHistory(ctx context.Context, itemID uuid.UUID, capabilityKey *string, limit int32) ([]storegen.StateHistory, error) {
@@ -131,6 +216,9 @@ func (h *Handler) ListHistoryRange(
 	from, to *time.Time,
 	limit int32,
 ) ([]storegen.StateHistory, error) {
+	if !itemstore.CanViewItem(ctx, itemID) {
+		return nil, ErrForbidden
+	}
 	return itemstore.ListStateHistoryRange(ctx, h.pool, itemID, capabilityKey, from, to, limit)
 }
 
@@ -139,298 +227,132 @@ func (h *Handler) CleanupRetention(ctx context.Context) (int64, int64, error) {
 	return itemstore.CleanupRetention(ctx, h.pool)
 }
 
-func (h *Handler) Handle(ctx context.Context, command Command) (CommandResult, error) {
-	q := storegen.New(h.pool)
-	requestID := pgUUID(command.RequestID)
-	existing, err := q.GetCommandByRequestID(ctx, requestID)
-	switch {
-	case err == nil:
-		if existing.Status == "ok" {
-			return replayOK(ctx, q, command, existing)
-		}
-		return CommandResult{}, &CommandError{Code: replayErrorCode(existing), Message: text(existing.Error)}
-	case !errors.Is(err, pgx.ErrNoRows):
-		return CommandResult{}, err
-	}
+// Authorizer must check current membership and device permission using the original
+// session. A nil value denotes a guard read, never a device write.
+type Authorizer func(ctx context.Context, actorID, itemID uuid.UUID, capability string, value any) error
 
-	item, err := q.GetItem(ctx, pgUUID(command.ItemID))
+func (h *Handler) SetAuthorizer(auth Authorizer) { h.authorize = auth }
+
+type capabilitySpec struct {
+	Key     string   `json:"key"`
+	Type    string   `json:"type"`
+	Min     *float64 `json:"min"`
+	Max     *float64 `json:"max"`
+	Step    *float64 `json:"step"`
+	Options []struct {
+		Value string `json:"value"`
+	} `json:"options"`
+	Writable bool `json:"writable"`
+}
+
+type commandItem struct {
+	typeKey, driver string
+	stamp           string
+	roomHash        pgtype.Text
+	attrs           json.RawMessage
+	updatedAt       time.Time
+	capability      capabilitySpec
+}
+
+// The household comes from the server session. Never trust a householdId in
+// attrs.binding, including on the original demonstration household.
+func (h *Handler) lookupDevice(ctx context.Context, actor, item uuid.UUID, key string) (commandItem, error) {
+	var d commandItem
+	var raw []byte
+	var kind string
+	var member bool
+	err := h.pool.QueryRow(ctx, `
+ SELECT i.type_key,coalesce(t.driver,''),t.kind,i.room_hash,i.attrs,i.updated_at,t.capabilities,
+        EXISTS(SELECT 1 FROM app_user a WHERE a.id=$3 AND a.household_id=i.household_id),`+targetDigest+`
+ FROM item i JOIN item_type t ON t.key=i.type_key
+ WHERE i.id=$1 AND i.household_id=$2`, item, itemstore.HouseholdFrom(ctx), actor).Scan(&d.typeKey, &d.driver, &kind, &d.roomHash, &d.attrs, &d.updatedAt, &raw, &member, &d.stamp)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return CommandResult{}, &CommandError{Code: "NOT_FOUND", Message: "物品不存在"}
+		return d, &CommandError{"NOT_FOUND", "物品不存在"}
 	}
 	if err != nil {
-		return CommandResult{}, err
+		return d, err
 	}
-	typ, err := q.GetItemType(ctx, item.TypeKey)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return CommandResult{}, &CommandError{Code: "NOT_FOUND", Message: "类型不存在"}
+	if !member {
+		return d, ErrForbidden
 	}
-	if err != nil {
-		return CommandResult{}, err
+	if kind != "device" {
+		return d, &CommandError{"VALIDATION_FAILED", "家具没有设备能力"}
 	}
-	if typ.Kind != "device" {
-		return CommandResult{}, &CommandError{Code: "VALIDATION_FAILED", Message: "家具没有设备能力"}
+	var specs []capabilitySpec
+	if err = json.Unmarshal(raw, &specs); err != nil {
+		return d, err
 	}
-
-	var capabilities []struct {
-		Key     string   `json:"key"`
-		Type    string   `json:"type"`
-		Min     *float64 `json:"min"`
-		Max     *float64 `json:"max"`
-		Step    *float64 `json:"step"`
-		Options []struct {
-			Value string `json:"value"`
-		} `json:"options"`
-		Writable bool `json:"writable"`
-	}
-	if err := json.Unmarshal(typ.Capabilities, &capabilities); err != nil {
-		return CommandResult{}, err
-	}
-	var capability *struct {
-		Key     string   `json:"key"`
-		Type    string   `json:"type"`
-		Min     *float64 `json:"min"`
-		Max     *float64 `json:"max"`
-		Step    *float64 `json:"step"`
-		Options []struct {
-			Value string `json:"value"`
-		} `json:"options"`
-		Writable bool `json:"writable"`
-	}
-	for i := range capabilities {
-		if capabilities[i].Key == command.CapabilityKey {
-			capability = &capabilities[i]
-			break
-		}
-	}
-	if capability == nil {
-		return CommandResult{}, &CommandError{Code: "VALIDATION_FAILED", Message: "该物品没有能力项 " + command.CapabilityKey}
-	}
-	if !capability.Writable {
-		return CommandResult{}, &CommandError{Code: "VALIDATION_FAILED", Message: "能力项 " + command.CapabilityKey + " 不可写"}
-	}
-	source := command.Source
-	if source == "" {
-		source = "manual"
-	}
-
-	if msg, code, ok := validateValue(command.Value, capability); !ok {
-		target, _ := json.Marshal(command.Value)
-		tx, err := h.pool.Begin(ctx)
-		if err != nil {
-			return CommandResult{}, err
-		}
-		defer func() { _ = tx.Rollback(ctx) }()
-		txq := q.WithTx(tx)
-		now := time.Now()
-		if _, err := txq.InsertCommand(ctx, storegen.InsertCommandParams{
-			RequestID:     pgUUID(command.RequestID),
-			ItemID:        pgUUID(command.ItemID),
-			CapabilityKey: pgText(command.CapabilityKey),
-			Target:        target,
-			Status:        "rejected",
-			Source:        source,
-			CreatedBy:     pgUUID(command.CreatedBy),
-		}); err != nil {
-			return CommandResult{}, err
-		}
-		if err := txq.CompleteCommand(ctx, storegen.CompleteCommandParams{
-			RequestID:   pgUUID(command.RequestID),
-			Status:      "rejected",
-			Error:       pgText(msg),
-			ErrorCode:   pgText(code),
-			CompletedAt: pgTime(now),
-			DurationMs:  pgInt32(0),
-		}); err != nil {
-			return CommandResult{}, err
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return CommandResult{}, err
-		}
-		return CommandResult{}, &CommandError{Code: code, Message: msg}
-	}
-
-	// FR-5.9 手动接管让位：
-	// - 手动命令：先落让位记录，让并发自动策略立即让位；命令失败时回滚到之前的记录，
-	//   「点了但设备没响应」不能占据窗口去压后续自动策略。
-	// - 自动策略命令：检查是否仍在 30 分钟让位窗口内且未触发环境突变解除，受抑则拒绝并留痕。
-	var (
-		manualAt        time.Time
-		manualBaseline  policy.EnvReadings
-		manualHasEnv    bool
-		manualPrevious  YieldEntry
-		manualHadPrev   bool
-		manualRecorded  bool
-		manualCommitted bool
-	)
-	if h.yields != nil {
-		now := h.yields.Now()
-		if source == "manual" {
-			manualAt = now
-			manualBaseline, manualHasEnv = readRoomEnvReadings(ctx, h.pool, item.RoomHash, false)
-			manualPrevious, manualHadPrev = h.yields.Get(command.ItemID, command.CapabilityKey)
-			h.yields.RecordManual(command.ItemID, command.CapabilityKey, manualBaseline, manualHasEnv, manualAt)
-			manualRecorded = true
-			defer func() {
-				if manualRecorded && !manualCommitted {
-					if manualHadPrev {
-						h.yields.RecordManual(command.ItemID, command.CapabilityKey,
-							manualPrevious.Baseline, manualPrevious.HasBaseline, manualPrevious.ManualAt)
-					} else {
-						h.yields.Clear(command.ItemID, command.CapabilityKey)
-					}
-				}
-			}()
-		} else if source == "automation" {
-			if entry, exists := h.yields.Get(command.ItemID, command.CapabilityKey); exists {
-				current, _ := readRoomEnvReadings(ctx, h.pool, item.RoomHash, false)
-				dec := policy.EvaluateYield(policy.YieldInput{
-					ManualAt:    entry.ManualAt,
-					Now:         now,
-					HasBaseline: entry.HasBaseline,
-					Baseline:    entry.Baseline,
-					Current:     current,
-				})
-				if dec.Suppressed {
-					target, _ := json.Marshal(command.Value)
-					tx, err := h.pool.Begin(ctx)
-					if err != nil {
-						return CommandResult{}, err
-					}
-					defer func() { _ = tx.Rollback(ctx) }()
-					txq := q.WithTx(tx)
-					if _, err := txq.InsertCommand(ctx, storegen.InsertCommandParams{
-						RequestID:     requestID,
-						ItemID:        pgUUID(command.ItemID),
-						CapabilityKey: pgText(command.CapabilityKey),
-						Target:        target,
-						Status:        "rejected",
-						Source:        source,
-						CreatedBy:     pgUUID(command.CreatedBy),
-					}); err != nil {
-						return CommandResult{}, err
-					}
-					if err := txq.CompleteCommand(ctx, storegen.CompleteCommandParams{
-						RequestID:   requestID,
-						Status:      "rejected",
-						Error:       pgText(dec.Reason),
-						ErrorCode:   pgText("CONFLICT"),
-						CompletedAt: pgTime(now),
-						DurationMs:  pgInt32(0),
-					}); err != nil {
-						return CommandResult{}, err
-					}
-					if err := tx.Commit(ctx); err != nil {
-						return CommandResult{}, err
-					}
-					return CommandResult{}, &CommandError{Code: "CONFLICT", Message: dec.Reason}
-				}
-				// 窗口过期或环境突变超阈值：立即清除让位标记并继续下发。
-				h.yields.Clear(command.ItemID, command.CapabilityKey)
+	for _, sp := range specs {
+		if sp.Key == key {
+			if !sp.Writable {
+				return d, &CommandError{"VALIDATION_FAILED", "能力项不可写"}
 			}
+			d.capability = sp
+			return d, nil
 		}
 	}
+	return d, &CommandError{"VALIDATION_FAILED", "该物品没有此能力项"}
+}
 
-	target, _ := json.Marshal(command.Value)
-	tx, err := h.pool.Begin(ctx)
+func (h *Handler) Handle(ctx context.Context, c Command) (CommandResult, error) {
+	if c.CreatedBy == uuid.Nil || !itemstore.CanControlItem(ctx, c.ItemID, c.CapabilityKey, c.Value) {
+		return CommandResult{}, ErrForbidden
+	}
+	if c.Source == "" {
+		c.Source = "manual"
+	}
+	if c.RequestID == uuid.Nil || c.Value == nil || (c.Source != "manual" && c.Source != "automation") {
+		return CommandResult{}, &CommandError{"VALIDATION_FAILED", "请求号、来源或目标值无效"}
+	}
+	d, err := h.lookupDevice(ctx, c.CreatedBy, c.ItemID, c.CapabilityKey)
 	if err != nil {
 		return CommandResult{}, err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	txq := q.WithTx(tx)
-	startedAt := time.Now()
-	if _, err := txq.InsertCommand(ctx, storegen.InsertCommandParams{
-		RequestID:     requestID,
-		ItemID:        pgUUID(command.ItemID),
-		CapabilityKey: pgText(command.CapabilityKey),
-		Target:        target,
-		Status:        "failed",
-		Source:        source,
-		CreatedBy:     pgUUID(command.CreatedBy),
-	}); err != nil {
+	if h.authorize != nil && h.authorize(ctx, c.CreatedBy, c.ItemID, c.CapabilityKey, c.Value) != nil {
+		return CommandResult{}, ErrForbidden
+	}
+	target, err := json.Marshal(c.Value)
+	if err != nil {
+		return CommandResult{}, &CommandError{"VALIDATION_FAILED", "目标值无效"}
+	}
+	// Keep database ownership short. Even a dropped client response cannot undo
+	// the receipt reservation, which prevents a second worker from dispatching it.
+	ticket, err := h.reserve(ctx, c, d, target)
+	if errors.Is(err, errDuplicate) {
+		return h.replay(ctx, c, target)
+	}
+	if err != nil {
 		return CommandResult{}, err
 	}
-
-	execCtx, cancel := context.WithTimeout(ctx, h.timeout)
+	var outcome dispatchOutcome
+	if blocked := h.checkDispatch(ctx, c, d, ticket); blocked != nil {
+		outcome = dispatchOutcome{status: "rejected", failure: blocked, completedAt: time.Now()}
+	} else if ctx.Err() != nil {
+		outcome = dispatchOutcome{status: "rejected", failure: &CommandError{"CONFLICT", "请求已取消，未下发"}, completedAt: time.Now()}
+	} else {
+		execCtx, cancelExec := context.WithTimeout(ctx, h.timeout)
+		value, dispatchErr := h.adapter.Dispatch(execCtx, device.Command{
+			RequestID: c.RequestID, ItemID: c.ItemID, CapabilityKey: c.CapabilityKey,
+			Value: c.Value, Source: c.Source, Driver: d.driver,
+			Binding: scopedBinding(bindingOf(d.attrs), itemstore.HouseholdFrom(ctx)),
+		})
+		cancelExec()
+		outcome = classifyDispatch(c, value, dispatchErr)
+	}
+	// Persist the actual device result even if the browser closed or the
+	// scenario was cancelled while the adapter waited for its response.
+	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishTimeout)
 	defer cancel()
-	value, dispatchErr := h.adapter.Dispatch(execCtx, device.Command{
-		RequestID: command.RequestID, ItemID: command.ItemID,
-		CapabilityKey: command.CapabilityKey, Value: command.Value, Source: source,
-		Driver: typ.Driver.String, Binding: bindingOf(item.Attrs),
-	})
-	if dispatchErr != nil {
-		status := "failed"
-		code := "DEVICE_UNAVAILABLE"
-		message := "设备不可用"
-		var validationErr *device.ValidationError
-		switch {
-		case errors.As(dispatchErr, &validationErr):
-			// 驱动在进协议前就判定配置/能力不合法：是 400，不是 503。
-			status = "rejected"
-			code = "VALIDATION_FAILED"
-			message = validationErr.Message
-		case errors.Is(dispatchErr, device.ErrTimeout):
-			status = "timeout"
-			code = "DEVICE_TIMEOUT"
-			message = "设备没有响应，请稍后重试"
-		}
-		completedAt := time.Now()
-		if err := txq.CompleteCommand(ctx, storegen.CompleteCommandParams{
-			RequestID: requestID, Status: status, Error: pgText(message), ErrorCode: pgText(code),
-			CompletedAt: pgTime(completedAt), DurationMs: pgInt32(int32(completedAt.Sub(startedAt).Milliseconds())),
-		}); err != nil {
-			return CommandResult{}, err
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return CommandResult{}, err
-		}
-		return CommandResult{}, &CommandError{Code: code, Message: message}
+	if err := h.finish(finishCtx, c, ticket, outcome); err != nil {
+		return CommandResult{}, &CommandError{"DEVICE_TIMEOUT", unknownResult}
 	}
-
-	// 能回读的驱动返回 ReportedValue：状态/历史/广播的来源是 device 实测值，
-	// 而不是「命令已发送」的执行者来源。只发不读的驱动仍沿用 manual/automation。
-	reported := false
-	if reportedValue, ok := value.(device.ReportedValue); ok {
-		value = reportedValue.Value
-		reported = true
-	}
-	stateSource := source
-	if reported {
-		stateSource = "device"
-	}
-
-	valueJSON, _ := json.Marshal(value)
-	completedAt := time.Now()
-	if err := txq.UpsertState(ctx, storegen.UpsertStateParams{
-		ItemID: pgUUID(command.ItemID), CapabilityKey: command.CapabilityKey,
-		Value: valueJSON, Source: stateSource, UpdatedAt: pgTime(completedAt),
-	}); err != nil {
-		return CommandResult{}, err
-	}
-	if err := txq.InsertHistory(ctx, storegen.InsertHistoryParams{
-		ItemID: pgUUID(command.ItemID), CapabilityKey: command.CapabilityKey,
-		Value: valueJSON, Source: stateSource, RecordedAt: pgTime(completedAt),
-	}); err != nil {
-		return CommandResult{}, err
-	}
-	if err := txq.CompleteCommand(ctx, storegen.CompleteCommandParams{
-		RequestID: requestID, Status: "ok", Error: pgtype.Text{}, ErrorCode: pgtype.Text{},
-		CompletedAt: pgTime(completedAt), DurationMs: pgInt32(int32(completedAt.Sub(startedAt).Milliseconds())),
-	}); err != nil {
-		return CommandResult{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return CommandResult{}, err
-	}
-	if manualRecorded {
-		manualCommitted = true
+	if outcome.failure != nil {
+		return CommandResult{}, outcome.failure
 	}
 	if h.broadcaster != nil {
-		h.broadcaster.Broadcast(StateMessage{
-			ItemID: command.ItemID, CapabilityKey: command.CapabilityKey,
-			Value: value, Source: stateSource, UpdatedAt: completedAt,
-		})
+		h.broadcaster.Broadcast(StateMessage{HouseholdID: itemstore.HouseholdFrom(ctx), ItemID: c.ItemID, CapabilityKey: c.CapabilityKey, Value: outcome.value, Source: outcome.source, UpdatedAt: outcome.completedAt})
 	}
-	return CommandResult{RequestID: command.RequestID, Status: "ok", Value: value}, nil
+	return CommandResult{RequestID: c.RequestID, Status: "ok", Value: outcome.value}, nil
 }
 
 type CommandError struct {
@@ -440,40 +362,18 @@ type CommandError struct {
 
 func (e *CommandError) Error() string { return e.Message }
 
-// replayOK 返回首次成功命令的幂等结果。
-//
-// 回读驱动可能返回与 target 不同的实测值（例如按协议档位收敛），而 command_log
-// 只存 target。重放时优先读当前 capability_state，至少不会退回 target；
-// 若两次请求之间状态被别的命令更新，返回的是更新后的已确认值（当前实现不持久化
-// 首次结果，严格幂等需要额外的结果列/表，本 spec 不新增迁移）。状态读不到再退回 target。
-func replayOK(ctx context.Context, q *storegen.Queries, command Command, existing storegen.GetCommandByRequestIDRow) (CommandResult, error) {
-	var value any
-	found := false
-	if existing.ItemID.Valid && existing.CapabilityKey.Valid {
-		if state, err := q.GetState(ctx, storegen.GetStateParams{
-			ItemID:        existing.ItemID,
-			CapabilityKey: existing.CapabilityKey.String,
-		}); err == nil {
-			if err := json.Unmarshal(state.Value, &value); err == nil {
-				found = true
-			}
-		}
-	}
-	if !found {
-		if err := json.Unmarshal(existing.Target, &value); err != nil {
-			return CommandResult{}, err
-		}
-	}
-	return CommandResult{RequestID: command.RequestID, Status: "ok", Value: value}, nil
-}
+var ErrForbidden = &CommandError{Code: "FORBIDDEN", Message: "当前成员无权访问该操作或授权已失效"}
 
-// replayErrorCode 返回首次执行时的错误码。
-// 老数据没有 error_code 列，退回按 status 推一个最接近的码。
-func replayErrorCode(existing storegen.GetCommandByRequestIDRow) string {
-	if existing.ErrorCode.Valid && existing.ErrorCode.String != "" {
-		return existing.ErrorCode.String
+func scopedBinding(binding device.Binding, hh uuid.UUID) device.Binding {
+	if len(binding) == 0 {
+		return nil
 	}
-	return statusErrorCode(existing.Status)
+	scoped := make(device.Binding, len(binding)+1)
+	for k, v := range binding {
+		scoped[k] = v
+	}
+	scoped["householdId"] = hh.String()
+	return scoped
 }
 
 func statusErrorCode(status string) string {
@@ -484,12 +384,6 @@ func statusErrorCode(status string) string {
 		return "DEVICE_TIMEOUT"
 	}
 	return "DEVICE_UNAVAILABLE"
-}
-func text(v pgtype.Text) string {
-	if v.Valid {
-		return v.String
-	}
-	return ""
 }
 
 // BindingAttrsKey 是 item.attrs 里存放设备连接绑定的键。
@@ -530,17 +424,7 @@ func pgTextPtr(v *string) pgtype.Text {
 func pgTime(v time.Time) pgtype.Timestamptz { return pgtype.Timestamptz{Time: v, Valid: true} }
 func pgInt32(v int32) pgtype.Int4           { return pgtype.Int4{Int32: v, Valid: true} }
 
-func validateValue(value any, capability *struct {
-	Key     string   `json:"key"`
-	Type    string   `json:"type"`
-	Min     *float64 `json:"min"`
-	Max     *float64 `json:"max"`
-	Step    *float64 `json:"step"`
-	Options []struct {
-		Value string `json:"value"`
-	} `json:"options"`
-	Writable bool `json:"writable"`
-}) (string, string, bool) {
+func validateValue(value any, capability *capabilitySpec) (string, string, bool) {
 	switch capability.Type {
 	case "bool":
 		_, ok := value.(bool)
@@ -549,7 +433,7 @@ func validateValue(value any, capability *struct {
 		}
 	case "number":
 		n, ok := value.(float64)
-		if !ok {
+		if !ok || math.IsNaN(n) || math.IsInf(n, 0) {
 			return fmt.Sprintf("「%s」必须是数字", capability.Key), "VALIDATION_FAILED", false
 		}
 		if capability.Min != nil && n < *capability.Min {
@@ -557,6 +441,16 @@ func validateValue(value any, capability *struct {
 		}
 		if capability.Max != nil && n > *capability.Max {
 			return fmt.Sprintf("「%s」不能大于 %v", capability.Key, *capability.Max), "RANGE_OUT_OF_BOUNDS", false
+		}
+		if capability.Step != nil && *capability.Step > 0 {
+			base := 0.0
+			if capability.Min != nil {
+				base = *capability.Min
+			}
+			units := (n - base) / *capability.Step
+			if math.Abs(units-math.Round(units)) > 1e-6 {
+				return fmt.Sprintf("「%s」不符合步长 %v", capability.Key, *capability.Step), "RANGE_OUT_OF_BOUNDS", false
+			}
 		}
 	case "enum":
 		s, ok := value.(string)

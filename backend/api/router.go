@@ -6,10 +6,12 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/google/uuid"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/api/gen"
 )
@@ -31,13 +33,17 @@ func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
 	r.Use(middleware.Recoverer)
-	// 临时：把 /api 的写请求与失败请求打一行日志，排查"点了没反应"。
+	// 日志保留接口、耗时与状态码，不记录正文、Cookie、查询参数或口令。
 	r.Use(logRequests(s.log))
 
 	// 先挡跨站写请求，再谈有没有会话：否则攻击者能从 401/403 的差异里
 	// 探出"这个会话是不是还有效"。
+	r.Use(s.protect)
+	r.Use(s.guardDeployment)
 	r.Use(requireCsrfHeader)
 	r.Use(s.requireSession)
+	r.Use(s.sharedBudget)
+	r.Use(s.trackEdits)
 
 	// 默认的 ErrorHandlerFunc 会 http.Error 出纯文本，前端 JSON.parse 直接抛
 	// SyntaxError（例如 /api/walls/not-a-uuid）。统一成契约里的错误封套。
@@ -50,12 +56,32 @@ func (s *Server) Router() http.Handler {
 
 	// 底图字节不走生成代码：一个 200 响应可能带三种 content type，
 	// 契约里写出来只会让 codegen 生成难用的 union。鉴权链是同一个。
+	r.Get("/api/public/config", s.PublicConfig)
+	r.Get("/api/readyz", s.readiness)
+	r.Post("/api/household/panels", s.createPanel)
+	r.Post("/api/auth/panel", s.pairPanel)
+	r.Get("/api/panel", s.panelLamps)
+	r.Post("/api/panel", s.panelLamps)
+	r.Post("/api/auth/logout-all", s.logoutAll)
+	s.accessRoutes(r)
+	r.Get("/api/household/quiet", s.quiet)
+	r.Put("/api/household/quiet", s.quiet)
+	r.Get("/api/household/inbox", s.inbox)
+	r.Post("/api/household/inbox", s.inbox)
+	r.Put("/api/household/inbox", s.inbox)
+	r.Put("/api/household/inbox/{id}", s.inbox)
+	r.Get("/api/items/{id}/safety", s.GetItemSafety)
+	r.Put("/api/items/{id}/safety", s.SetItemSafety)
 	r.Get("/api/plan/underlay/image", s.ServeUnderlayImage)
 	r.Get("/api/items/export", s.ExportItems)
 	r.Post("/api/items/import", s.ImportItems)
 	r.Get("/api/sim/config", s.GetSimConfig)
 	r.Put("/api/sim/config", s.UpdateSimConfig)
 	r.Get("/api/wall/snapshot", s.GetWallSnapshot)
+	r.Post("/api/auth/register", s.Register)
+	r.Post("/api/household/bind", s.BindHousehold)
+	r.Post("/api/household/invite-token/rotate", s.RotateHouseholdInviteToken)
+	r.Get("/api/household/members", s.ListHouseholdMembers)
 	r.Get("/ws/state", func(w http.ResponseWriter, r *http.Request) {
 		if s.ws == nil {
 			writeError(w, http.StatusServiceUnavailable, gen.INTERNAL, "实时推送未就绪")
@@ -63,6 +89,9 @@ func (s *Server) Router() http.Handler {
 		}
 		s.ws.ServeWS(w, r)
 	})
+	if s.staticDir != "" {
+		r.NotFound(s.serveStaticSPA)
+	}
 	return r
 }
 
@@ -103,24 +132,50 @@ func logRequests(log interface {
 				return
 			}
 			if rec.status >= 400 {
-				log.WarnContext(r.Context(), "请求失败", "method", r.Method, "path", r.URL.Path, "status", rec.status, "ms", elapsed.Milliseconds())
+				log.WarnContext(r.Context(), "请求失败", "method", r.Method, "path", safePath(r), "status", rec.status, "ms", elapsed.Milliseconds())
 				return
 			}
-			log.InfoContext(r.Context(), "请求已处理", "method", r.Method, "path", r.URL.Path, "status", rec.status, "ms", elapsed.Milliseconds())
+			log.InfoContext(r.Context(), "请求已处理", "method", r.Method, "path", safePath(r), "status", rec.status, "ms", elapsed.Milliseconds())
 		})
 	}
 }
 
+func safePath(r *http.Request) string {
+	if strings.HasPrefix(r.URL.Path, "/api/mijia/qr-sessions/") {
+		return "/api/mijia/qr-sessions/{id}"
+	}
+	if len(r.URL.Path) > 180 {
+		return "/other"
+	}
+	return r.URL.Path
+}
+
 var publicPaths = map[string]bool{
 	"/api/healthz":       true,
+	"/api/readyz":        true,
 	"/api/auth/login":    true,
+	"/api/auth/register": true,
+	"/api/auth/panel":    true,
 	"/api/auth/logout":   true,
-	"/api/wall/snapshot": true,
+	"/api/public/config": true,
+}
+
+var unboundMemberAllowedPaths = map[string]bool{
+	"/api/auth/me":         true,
+	"/api/auth/logout":     true,
+	"/api/household/bind":  true,
+	"/api/auth/logout-all": true,
 }
 
 func (s *Server) requireSession(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if publicPaths[r.URL.Path] {
+		if publicPaths[r.URL.Path] || (r.URL.Path == "/api/wall/snapshot" && s.options.Demo) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if s.staticDir != "" && (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+			!strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api" &&
+			!strings.HasPrefix(r.URL.Path, "/ws/") && r.URL.Path != "/ws" {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -144,6 +199,35 @@ func (s *Server) requireSession(next http.Handler) http.Handler {
 			writeError(w, http.StatusInternalServerError, gen.INTERNAL, "服务内部错误")
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), accountKey{}, acct)))
+		sid := strings.Split(c.Value, ".")[2]
+		valid, err := s.current(r.Context(), acct, sid)
+		if err != nil {
+			writeError(w, 503, gen.INTERNAL, "暂时无法验证会话")
+			return
+		}
+		if !valid {
+			writeError(w, 401, gen.UNAUTHENTICATED, "会话已结束或授权已过期")
+			return
+		}
+		// 普通成员尚未绑定家庭时，禁止访问除身份查询/登出/绑定家庭外的任何系统接口
+		if _, multiHousehold := s.accounts.(HouseholdStore); multiHousehold && acct.HouseholdID == nil && !unboundMemberAllowedPaths[r.URL.Path] {
+			writeError(w, http.StatusForbidden, gen.FORBIDDEN, "请先绑定家庭组后再使用系统")
+			return
+		}
+		s.touchUserActivity(r.Context(), uuid.UUID(acct.ID), false)
+		ctx, err := s.accessContext(r.Context(), acct, sid)
+		if err != nil {
+			writeError(w, 503, gen.INTERNAL, "家庭时区配置有误")
+			return
+		}
+		if r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/api/items/") && strings.HasSuffix(r.URL.Path, "/commands") {
+			ctx = context.WithValue(ctx, confirmedDeviceKey{}, r.Header.Get("X-Confirm-Device"))
+		}
+		r = r.WithContext(ctx)
+		if !s.permitPath(r, acct) {
+			writeError(w, 403, gen.FORBIDDEN, "当前身份没有这项权限")
+			return
+		}
+		next.ServeHTTP(w, r)
 	})
 }

@@ -15,6 +15,7 @@ import (
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/api/gen"
 	itemstore "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
+	"github.com/jackc/pgx/v5"
 )
 
 type exportItemRecord struct {
@@ -174,20 +175,59 @@ func (s *Server) ImportItems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	byName := make(map[string]itemstore.Item, len(existingItems))
+	ambiguousItems := make(map[string]bool)
 	for _, it := range existingItems {
-		byName[strings.TrimSpace(it.Name)] = it
+		name := strings.TrimSpace(it.Name)
+		if _, exists := byName[name]; exists {
+			ambiguousItems[name] = true
+		}
+		byName[name] = it
 	}
 
 	roomHashByName := make(map[string]string)
-	if roomNames, err := s.plan.LoadRoomNames(r.Context()); err == nil {
-		for _, rm := range roomNames {
-			if strings.TrimSpace(rm.Name) != "" {
-				roomHashByName[strings.TrimSpace(rm.Name)] = rm.Hash
+	knownRooms := make(map[string]bool)
+	roomNames, err := s.plan.LoadRoomNames(r.Context())
+	if err != nil {
+		writeError(w, 500, gen.INTERNAL, "无法核实本家庭的房间，未导入")
+		return
+	}
+	for _, rm := range roomNames {
+		knownRooms[rm.Hash] = true
+		name := strings.TrimSpace(rm.Name)
+		if name != "" {
+			if _, exists := roomHashByName[name]; exists {
+				roomHashByName[name] = ""
+			} else {
+				roomHashByName[name] = rm.Hash
 			}
 		}
 	}
 
-	typeCache := make(map[string]ItemType)
+	// Resolve every lookup before starting the batch. From this point the
+	// import must never borrow a second connection while holding its first.
+	types, err := s.itemTypes.ListItemTypes(r.Context())
+	if err != nil {
+		writeError(w, 500, gen.INTERNAL, "读取导入模板失败")
+		return
+	}
+	typeCache := make(map[string]ItemType, len(types))
+	for _, typ := range types {
+		typeCache[typ.Key] = typ
+	}
+	ctx := r.Context()
+	var batch pgx.Tx
+	if items, ok := s.items.(*itemstore.Items); ok {
+		ctx, batch, err = items.BeginBatch(ctx)
+		if err != nil {
+			if errors.Is(err, itemstore.ErrLayoutChanged) {
+				writeStaleLayout(w)
+				return
+			}
+			writeError(w, 500, gen.INTERNAL, "启动导入失败")
+			return
+		}
+		defer batch.Rollback(ctx)
+	}
 	for i, rec := range records {
 		rowNum := rec.RowNum
 		if rowNum <= 0 {
@@ -211,37 +251,43 @@ func (s *Server) ImportItems(w http.ResponseWriter, r *http.Request) {
 			report.Errors = append(report.Errors, importRowError{Row: rowNum, Message: "坐标须在 0–5000 cm 范围内"})
 			continue
 		}
+		if rec.Rotation < 0 || rec.Rotation > 360 {
+			report.Errors = append(report.Errors, importRowError{Row: rowNum, Message: "旋转角度必须在 0–360 度之间"})
+			continue
+		}
 
 		typ, cached := typeCache[typeKey]
 		if !cached {
-			fetched, err := s.itemTypes.GetItemType(r.Context(), typeKey)
-			if err != nil {
-				if errors.Is(err, ErrItemTypeNotFound) {
-					report.Errors = append(report.Errors, importRowError{Row: rowNum, Message: fmt.Sprintf("类型 %q 不存在", typeKey)})
-					continue
-				}
-				report.Errors = append(report.Errors, importRowError{Row: rowNum, Message: "查询类型失败"})
-				continue
-			}
-			typ = fetched
-			typeCache[typeKey] = fetched
+			report.Errors = append(report.Errors, importRowError{Row: rowNum, Message: fmt.Sprintf("类型 %q 不存在", typeKey)})
+			continue
 		}
 
+		existing, dup := byName[name]
+		if dup && mode == "skip" {
+			report.Skipped++
+			continue
+		}
+		if dup && (ambiguousItems[name] || existing.TypeKey != typeKey) {
+			report.Errors = append(report.Errors, importRowError{Row: rowNum, Message: "存在多个同名物品或类型不符，请核实名称与类型后再覆盖"})
+			continue
+		}
 		var roomHash *string
 		if h := strings.TrimSpace(rec.RoomHash); h != "" {
-			roomHash = &h
-		} else if rn := strings.TrimSpace(rec.RoomName); rn != "" {
-			if h, ok := roomHashByName[rn]; ok {
-				hCopy := h
-				roomHash = &hCopy
-			}
-		}
-
-		if existing, dup := byName[name]; dup {
-			if mode == "skip" {
-				report.Skipped++
+			if !knownRooms[h] {
+				report.Errors = append(report.Errors, importRowError{Row: rowNum, Message: "本家庭没有该房间，请核实户型后再导入"})
 				continue
 			}
+			roomHash = &h
+		} else if rn := strings.TrimSpace(rec.RoomName); rn != "" {
+			h := roomHashByName[rn]
+			if h == "" {
+				report.Errors = append(report.Errors, importRowError{Row: rowNum, Message: "房间不存在或存在同名房间，请核实后再导入"})
+				continue
+			}
+			roomHash = &h
+		}
+
+		if dup {
 			upd := itemstore.ItemUpdate{
 				ID:          existing.ID,
 				NameSet:     true,
@@ -255,9 +301,9 @@ func (s *Server) ImportItems(w http.ResponseWriter, r *http.Request) {
 				upd.RoomSet = true
 				upd.RoomHash = *roomHash
 			}
-			updated, err := s.items.UpdateItem(r.Context(), upd)
+			updated, err := s.items.UpdateItem(ctx, upd)
 			if err != nil {
-				report.Errors = append(report.Errors, importRowError{Row: rowNum, Message: "覆盖更新失败：" + err.Error()})
+				report.Errors = append(report.Errors, importRowError{Row: rowNum, Message: "覆盖更新失败，请核对物品和房间"})
 				continue
 			}
 			byName[name] = updated
@@ -269,7 +315,7 @@ func (s *Server) ImportItems(w http.ResponseWriter, r *http.Request) {
 		if typ.Kind == "device" {
 			states = initialStates(typ.Capabilities)
 		}
-		created, err := s.items.CreateItem(r.Context(), itemstore.ItemCreate{
+		created, err := s.items.CreateItem(ctx, itemstore.ItemCreate{
 			TypeKey:  typeKey,
 			Name:     name,
 			RoomHash: roomHash,
@@ -280,13 +326,22 @@ func (s *Server) ImportItems(w http.ResponseWriter, r *http.Request) {
 			States:   states,
 		})
 		if err != nil {
-			report.Errors = append(report.Errors, importRowError{Row: rowNum, Message: "创建失败：" + err.Error()})
+			report.Errors = append(report.Errors, importRowError{Row: rowNum, Message: "创建失败，请核对物品和房间"})
 			continue
 		}
 		byName[name] = created
 		report.Created++
 	}
 
+	if batch != nil {
+		if err := batch.Commit(ctx); err != nil {
+			writeError(w, 500, gen.INTERNAL, "未能确认批量导入结果，请刷新后核实")
+			return
+		}
+	}
+	if report.Created > 0 || report.Updated > 0 {
+		s.invalidateButlerWhitelist()
+	}
 	writeJSON(w, http.StatusOK, report)
 }
 

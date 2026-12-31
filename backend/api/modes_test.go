@@ -10,11 +10,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/control/controltest"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestModesListGetAndPermissions(t *testing.T) {
+	controltest.Scope(t)
 	h := newTestServer(t)
 
 	// 未登录拒绝
@@ -50,6 +52,7 @@ func TestModesListGetAndPermissions(t *testing.T) {
 }
 
 func TestModeRunStreamsRunStepsOverWSAndCompletes(t *testing.T) {
+	controltest.Scope(t)
 	h := newTestServer(t)
 	srv := httptest.NewServer(h)
 	defer srv.Close()
@@ -64,7 +67,7 @@ func TestModeRunStreamsRunStepsOverWSAndCompletes(t *testing.T) {
 
 	// 触发「离家」模式（3 action + 1 delay）
 	w := do(t, h, http.MethodPost, "/api/modes/00000000-0000-4000-8000-000000000502/run",
-		`{"requestId":"`+uuid.NewString()+`"}`, cookie)
+		`{"requestId":"`+uuid.NewString()+`","confirmHousehold":true}`, cookie)
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("POST /api/modes/{id}/run 应 202，实际 %d：%s", w.Code, w.Body.String())
 	}
@@ -155,10 +158,15 @@ func TestModeRunStreamsRunStepsOverWSAndCompletes(t *testing.T) {
 }
 
 func TestModeRunCancelEndpoint(t *testing.T) {
+	controltest.Scope(t)
 	h := newTestServer(t)
 	cookie := loginAs(t, h, "zhang")
 
 	w := do(t, h, http.MethodPost, "/api/modes/00000000-0000-4000-8000-000000000502/run", "", cookie)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("未确认全家离家应返回 409，实际 %d", w.Code)
+	}
+	w = do(t, h, http.MethodPost, "/api/modes/00000000-0000-4000-8000-000000000502/run", `{"confirmHousehold":true}`, cookie)
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("启动执行应 202，实际 %d", w.Code)
 	}
@@ -182,6 +190,7 @@ func TestModeRunCancelEndpoint(t *testing.T) {
 }
 
 func TestModeRunGuardRejectedReturnsCancelledAndReason(t *testing.T) {
+	controltest.Scope(t)
 	h := newTestServer(t)
 	cookie := loginAs(t, h, "zhang")
 
@@ -240,6 +249,7 @@ func TestModeRunGuardRejectedReturnsCancelledAndReason(t *testing.T) {
 }
 
 func TestModeRunSingleConflictReturns409(t *testing.T) {
+	controltest.Scope(t)
 	h := newTestServer(t)
 	cookie := loginAs(t, h, "zhang")
 
@@ -278,6 +288,7 @@ func TestModeRunSingleConflictReturns409(t *testing.T) {
 }
 
 func TestSimEnvPermissionsAndComfortSeasonSwitch(t *testing.T) {
+	controltest.Scope(t)
 	h := newTestServer(t)
 	adminCookie := loginAs(t, h, "zhang")
 	memberCookie := loginAs(t, h, "li")
@@ -297,9 +308,9 @@ func TestSimEnvPermissionsAndComfortSeasonSwitch(t *testing.T) {
 	}
 	defer pool.Close()
 	_, _ = pool.Exec(context.Background(),
-		`UPDATE capability_state SET value = '32'::jsonb, updated_at = now() - interval '5 minutes' WHERE item_id = '00000000-0000-4000-8000-000000000304' AND capability_key = 'temperature'`)
+		`UPDATE capability_state SET value = '32'::jsonb, updated_at = now() WHERE item_id = '00000000-0000-4000-8000-000000000304' AND capability_key = 'temperature'`)
 	_, _ = pool.Exec(context.Background(),
-		`UPDATE capability_state SET value = '75'::jsonb, updated_at = now() - interval '5 minutes' WHERE item_id = '00000000-0000-4000-8000-000000000304' AND capability_key = 'humidity'`)
+		`UPDATE capability_state SET value = '75'::jsonb, updated_at = now() WHERE item_id = '00000000-0000-4000-8000-000000000304' AND capability_key = 'humidity'`)
 	_, _ = pool.Exec(context.Background(),
 		`UPDATE capability_state SET value = 'true'::jsonb, updated_at = now() WHERE item_id = '00000000-0000-4000-8000-000000000306' AND capability_key = 'occupied'`)
 	_, _ = pool.Exec(context.Background(),
@@ -360,6 +371,7 @@ func TestSimEnvPermissionsAndComfortSeasonSwitch(t *testing.T) {
 }
 
 func TestModeCRUDValidationAndPermissions(t *testing.T) {
+	controltest.Scope(t)
 	h := newTestServer(t)
 	adminCookie := loginAs(t, h, "zhang")
 	memberCookie := loginAs(t, h, "li")

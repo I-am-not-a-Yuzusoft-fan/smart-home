@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/policy"
+	itemstore "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 	storegen "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store/gen"
 )
 
@@ -46,16 +47,17 @@ const (
 
 // RunStepMessage 是经由 WS 广播的单个步骤进度事件，与 04-详细设计说明书 §3.2 对应。
 type RunStepMessage struct {
-	RunID      uuid.UUID
-	NodeID     string
-	Path       string
-	Alias      string
-	Status     string
-	Error      string
-	Note       string
-	RunStatus  string
-	StartedAt  *time.Time
-	FinishedAt *time.Time
+	HouseholdID uuid.UUID
+	RunID       uuid.UUID
+	NodeID      string
+	Path        string
+	Alias       string
+	Status      string
+	Error       string
+	Note        string
+	RunStatus   string
+	StartedAt   *time.Time
+	FinishedAt  *time.Time
 }
 
 type RunStepBroadcaster interface {
@@ -107,45 +109,32 @@ type RunDetail struct {
 	Reason string
 }
 
-type activeRun struct {
-	modeID uuid.UUID
-	cancel context.CancelFunc
-	done   chan struct{}
+type branchCondition struct {
+	guard   *ModeGuard
+	matched bool
 }
-
 type stackFrame struct {
-	node ModeNode
-	path string
+	node     ModeNode
+	path     string
+	branches []branchCondition
 }
 
-// ModeRunner 负责场景执行生命周期：守卫校验、建 run、DFS 显式栈幂等推进、超时与并发控制。
 type ModeRunner struct {
 	pool           *pgxpool.Pool
 	commands       CommandHandler
 	broadcaster    RunStepBroadcaster
 	simEnv         *SimEnvStore
-	yields         *YieldStore
+	authorize      Authorizer
 	maxRunDuration time.Duration
 
-	mu           sync.Mutex
-	active       map[uuid.UUID]*activeRun
-	activeByMode map[uuid.UUID]uuid.UUID
-	advanceLock  map[uuid.UUID]*sync.Mutex
-	modeLock     map[uuid.UUID]*sync.Mutex
+	// Local handles only shorten in-process waits. Database rows arbitrate
+	// ownership, restart and cancellation across revisions.
+	mu     sync.Mutex
+	active map[uuid.UUID]context.CancelFunc
 }
 
 func NewModeRunner(pool *pgxpool.Pool, commands CommandHandler, broadcaster RunStepBroadcaster) *ModeRunner {
-	return &ModeRunner{
-		pool:           pool,
-		commands:       commands,
-		broadcaster:    broadcaster,
-		simEnv:         NewSimEnvStore(),
-		maxRunDuration: DefaultMaxRunDuration,
-		active:         make(map[uuid.UUID]*activeRun),
-		activeByMode:   make(map[uuid.UUID]uuid.UUID),
-		advanceLock:    make(map[uuid.UUID]*sync.Mutex),
-		modeLock:       make(map[uuid.UUID]*sync.Mutex),
-	}
+	return &ModeRunner{pool: pool, commands: commands, broadcaster: broadcaster, simEnv: NewSimEnvStore(), maxRunDuration: DefaultMaxRunDuration, active: make(map[uuid.UUID]context.CancelFunc)}
 }
 
 func (r *ModeRunner) SetSimEnv(env *SimEnvStore) {
@@ -155,7 +144,9 @@ func (r *ModeRunner) SetSimEnv(env *SimEnvStore) {
 }
 
 func (r *ModeRunner) SetYields(store *YieldStore) {
-	r.yields = store
+	if h, ok := r.commands.(interface{ SetYields(*YieldStore) }); ok {
+		h.SetYields(store)
+	}
 }
 
 // SetMaxRunDuration 允许测试注入短超时，默认 5 分钟。
@@ -165,34 +156,43 @@ func (r *ModeRunner) SetMaxRunDuration(d time.Duration) {
 	}
 }
 
-func (r *ModeRunner) lockForRun(runID uuid.UUID) *sync.Mutex {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	m, ok := r.advanceLock[runID]
-	if !ok {
-		m = &sync.Mutex{}
-		r.advanceLock[runID] = m
-	}
-	return m
-}
-
-func (r *ModeRunner) lockForMode(modeID uuid.UUID) *sync.Mutex {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	m, ok := r.modeLock[modeID]
-	if !ok {
-		m = &sync.Mutex{}
-		r.modeLock[modeID] = m
-	}
-	return m
-}
-
 func (r *ModeRunner) ListModes(ctx context.Context) ([]storegen.Mode, error) {
-	return storegen.New(r.pool).ListModes(ctx)
+	if itemstore.Restricted(ctx) {
+		return nil, ErrForbidden
+	}
+	hh := pgUUID(itemstore.HouseholdFrom(ctx))
+	rows, err := r.pool.Query(ctx, `
+		SELECT id, name, definition, run_mode, enabled, created_by, created_at, updated_at
+		FROM mode
+		WHERE household_id = $1
+		ORDER BY created_at, id
+	`, hh)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]storegen.Mode, 0)
+	for rows.Next() {
+		var m storegen.Mode
+		if err := rows.Scan(&m.ID, &m.Name, &m.Definition, &m.RunMode, &m.Enabled, &m.CreatedBy, &m.CreatedAt, &m.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
 }
 
 func (r *ModeRunner) GetMode(ctx context.Context, id uuid.UUID) (storegen.Mode, error) {
-	m, err := storegen.New(r.pool).GetMode(ctx, pgUUID(id))
+	if itemstore.Restricted(ctx) {
+		return storegen.Mode{}, ErrForbidden
+	}
+	hh := pgUUID(itemstore.HouseholdFrom(ctx))
+	var m storegen.Mode
+	err := r.pool.QueryRow(ctx, `
+		SELECT id, name, definition, run_mode, enabled, created_by, created_at, updated_at
+		FROM mode
+		WHERE id = $1 AND household_id = $2
+	`, pgUUID(id), hh).Scan(&m.ID, &m.Name, &m.Definition, &m.RunMode, &m.Enabled, &m.CreatedBy, &m.CreatedAt, &m.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return storegen.Mode{}, ErrModeNotFound
 	}
@@ -229,6 +229,9 @@ func isUniqueViolation(err error) bool {
 }
 
 func (r *ModeRunner) CreateMode(ctx context.Context, in ModeWriteInput) (storegen.Mode, error) {
+	if itemstore.Restricted(ctx) {
+		return storegen.Mode{}, ErrForbidden
+	}
 	in, err := normalizeModeWriteInput(in)
 	if err != nil {
 		return storegen.Mode{}, err
@@ -236,14 +239,16 @@ func (r *ModeRunner) CreateMode(ctx context.Context, in ModeWriteInput) (storege
 	if err := ValidateModeDefinition(ctx, r.pool, in.Definition); err != nil {
 		return storegen.Mode{}, err
 	}
-	m, err := storegen.New(r.pool).InsertMode(ctx, storegen.InsertModeParams{
-		Name:       in.Name,
-		Definition: in.Definition,
-		RunMode:    in.RunMode,
-		Enabled:    in.Enabled,
-		CreatedBy:  pgUUID(in.CreatedBy),
-		CreatedAt:  pgTime(time.Now()),
-	})
+	hh := pgUUID(itemstore.HouseholdFrom(ctx))
+	now := pgTime(time.Now())
+	var m storegen.Mode
+	err = r.pool.QueryRow(ctx, `
+		INSERT INTO mode (household_id, name, definition, run_mode, enabled, created_by, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+		RETURNING id, name, definition, run_mode, enabled, created_by, created_at, updated_at
+	`, hh, in.Name, in.Definition, in.RunMode, in.Enabled, pgUUID(in.CreatedBy), now).Scan(
+		&m.ID, &m.Name, &m.Definition, &m.RunMode, &m.Enabled, &m.CreatedBy, &m.CreatedAt, &m.UpdatedAt,
+	)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return storegen.Mode{}, ErrModeNameConflict
@@ -254,6 +259,9 @@ func (r *ModeRunner) CreateMode(ctx context.Context, in ModeWriteInput) (storege
 }
 
 func (r *ModeRunner) UpdateMode(ctx context.Context, id uuid.UUID, in ModeWriteInput) (storegen.Mode, error) {
+	if itemstore.Restricted(ctx) {
+		return storegen.Mode{}, ErrForbidden
+	}
 	in, err := normalizeModeWriteInput(in)
 	if err != nil {
 		return storegen.Mode{}, err
@@ -261,14 +269,21 @@ func (r *ModeRunner) UpdateMode(ctx context.Context, id uuid.UUID, in ModeWriteI
 	if err := ValidateModeDefinition(ctx, r.pool, in.Definition); err != nil {
 		return storegen.Mode{}, err
 	}
-	m, err := storegen.New(r.pool).UpdateMode(ctx, storegen.UpdateModeParams{
-		ID:         pgUUID(id),
-		Name:       in.Name,
-		Definition: in.Definition,
-		RunMode:    in.RunMode,
-		Enabled:    in.Enabled,
-		UpdatedAt:  pgTime(time.Now()),
-	})
+	hh := pgUUID(itemstore.HouseholdFrom(ctx))
+	var m storegen.Mode
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return storegen.Mode{}, err
+	}
+	defer tx.Rollback(ctx)
+	err = tx.QueryRow(ctx, `
+		UPDATE mode
+		SET name = $2, definition = $3, run_mode = $4, enabled = $5, updated_at = clock_timestamp()
+		WHERE id = $1 AND household_id = $6
+		RETURNING id, name, definition, run_mode, enabled, created_by, created_at, updated_at
+	`, pgUUID(id), in.Name, in.Definition, in.RunMode, in.Enabled, hh).Scan(
+		&m.ID, &m.Name, &m.Definition, &m.RunMode, &m.Enabled, &m.CreatedBy, &m.CreatedAt, &m.UpdatedAt,
+	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return storegen.Mode{}, ErrModeNotFound
@@ -278,34 +293,47 @@ func (r *ModeRunner) UpdateMode(ctx context.Context, id uuid.UUID, in ModeWriteI
 		}
 		return storegen.Mode{}, err
 	}
+	ids, err := stopModeRuns(ctx, tx, id, "场景已变更或停用，已停止余下步骤")
+	if err != nil {
+		return storegen.Mode{}, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return storegen.Mode{}, err
+	}
+	for _, id := range ids {
+		r.interrupt(id)
+	}
 	return m, nil
 }
 
-func (r *ModeRunner) DeleteMode(ctx context.Context, id uuid.UUID) error {
-	r.mu.Lock()
-	prevRunID, hasActive := r.activeByMode[id]
-	r.mu.Unlock()
-	if hasActive {
-		_, _ = r.Cancel(ctx, prevRunID)
-	}
-	rows, err := storegen.New(r.pool).DeleteMode(ctx, pgUUID(id))
-	if err != nil {
-		return err
-	}
-	if rows == 0 {
-		return ErrModeNotFound
-	}
-	return nil
-}
-
 func (r *ModeRunner) GetRun(ctx context.Context, runID uuid.UUID) (RunDetail, error) {
+	if itemstore.Restricted(ctx) {
+		return RunDetail{}, ErrForbidden
+	}
+	var stale bool
+	hh := pgUUID(itemstore.HouseholdFrom(ctx))
 	q := storegen.New(r.pool)
-	run, err := q.GetRun(ctx, pgUUID(runID))
+	var run storegen.Run
+	err := r.pool.QueryRow(ctx, `
+		SELECT id, mode_id, status, definition_snapshot, triggered_by, source, started_at, finished_at,
+ status='running' AND coalesce(deadline_at,started_at+interval '5 minutes')<clock_timestamp()-interval '5 seconds'
+		FROM run
+		WHERE id = $1 AND household_id = $2
+	`, pgUUID(runID), hh).Scan(
+		&run.ID, &run.ModeID, &run.Status, &run.DefinitionSnapshot,
+		&run.TriggeredBy, &run.Source, &run.StartedAt, &run.FinishedAt, &stale,
+	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return RunDetail{}, ErrRunNotFound
 	}
 	if err != nil {
 		return RunDetail{}, err
+	}
+	if stale {
+		if err := r.endOutstanding(ctx, runID, RunStatusFailed, "执行超时或实例中断，请核对设备后重试"); err != nil {
+			return RunDetail{}, err
+		}
+		return r.GetRun(ctx, runID)
 	}
 	steps, err := q.ListRunSteps(ctx, pgUUID(runID))
 	if err != nil {
@@ -320,9 +348,9 @@ func deriveRunReason(status string, steps []storegen.RunStep) string {
 			return st.Error.String
 		}
 	}
-	if status == RunStatusFailed {
+	if status != RunStatusRunning {
 		for _, st := range steps {
-			if st.Status == StepStatusFailed && st.Error.Valid && st.Error.String != "" {
+			if (st.Status == StepStatusFailed || st.Status == StepStatusSkipped) && st.Error.Valid && st.Error.String != "" {
 				return st.Error.String
 			}
 		}
@@ -330,434 +358,159 @@ func deriveRunReason(status string, steps []storegen.RunStep) string {
 	return ""
 }
 
-// Start 校验并发模式与顶层守卫，创建一条 run 并在后台异步推进。
-func (r *ModeRunner) Start(ctx context.Context, modeID uuid.UUID, triggeredBy uuid.UUID, source string) (RunDetail, error) {
-	if source == "" {
-		source = "manual"
-	}
-	q := storegen.New(r.pool)
-	mode, err := q.GetMode(ctx, pgUUID(modeID))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return RunDetail{}, ErrModeNotFound
-	}
-	if err != nil {
-		return RunDetail{}, err
-	}
-
-	if !mode.Enabled {
-		return RunDetail{}, ErrModeDisabled
-	}
-	if mode.RunMode != "restart" && mode.RunMode != "single" {
-		return RunDetail{}, ErrRunModeUnsupported
-	}
-
-	var def ModeDefinition
-	if err := json.Unmarshal(mode.Definition, &def); err != nil {
-		return RunDetail{}, fmt.Errorf("解析场景定义失败: %w", err)
-	}
-
-	// 顶层守卫校验：不满足时不执行任何动作，记录 cancelled 与原因并返回。
-	if def.Guard != nil {
-		ok, reason := r.evaluateGuard(ctx, def.Guard)
-		if !ok {
-			return r.recordGuardRejectedRun(ctx, modeID, mode.Definition, triggeredBy, source, reason)
-		}
-	}
-
-	// 并发控制（按 modeID 串行化 Start，消除 single/restart 的 TOCTOU 竞态）
-	modeMu := r.lockForMode(modeID)
-	modeMu.Lock()
-	defer modeMu.Unlock()
-
-	r.mu.Lock()
-	prevRunID, hasActive := r.activeByMode[modeID]
-	r.mu.Unlock()
-	if hasActive {
-		if mode.RunMode == "single" {
-			return RunDetail{}, ErrModeAlreadyRunning
-		}
-		// restart：取消旧执行并等待其落库收尾
-		_, _ = r.Cancel(ctx, prevRunID)
-	}
-
-	// FR-5.9：确认可以启动执行后，再清除本次涉及（且未禁用）设备/能力的手动接管让位标记。
-	if r.yields != nil {
-		r.yields.ClearMany(collectModeYieldKeys(def.Steps))
-	}
-
-	runID := uuid.New()
-	now := time.Now()
-	run, err := q.InsertRun(ctx, storegen.InsertRunParams{
-		ID:                 pgUUID(runID),
-		ModeID:             pgUUID(modeID),
-		Status:             RunStatusRunning,
-		DefinitionSnapshot: mode.Definition,
-		TriggeredBy:        pgUUID(triggeredBy),
-		Source:             source,
-		StartedAt:          pgTime(now),
-	})
-	if err != nil {
-		return RunDetail{}, err
-	}
-
-	steps := make([]storegen.RunStep, 0, len(def.Steps))
-	for i, node := range def.Steps {
-		path := fmt.Sprintf("%03d", i)
-		st, err := q.UpsertRunStep(ctx, storegen.UpsertRunStepParams{
-			RunID:  pgUUID(runID),
-			NodeID: node.NodeID,
-			Path:   path,
-			Alias:  pgText(node.Alias),
-			Status: StepStatusPending,
-		})
-		if err != nil {
-			return RunDetail{}, err
-		}
-		steps = append(steps, st)
-	}
-
-	runCtx, cancel := context.WithTimeout(context.Background(), r.maxRunDuration)
-	ar := &activeRun{modeID: modeID, cancel: cancel, done: make(chan struct{})}
-	r.mu.Lock()
-	r.active[runID] = ar
-	r.activeByMode[modeID] = runID
-	r.mu.Unlock()
-
-	go func() {
-		defer func() {
-			cancel()
-			r.mu.Lock()
-			delete(r.active, runID)
-			if r.activeByMode[modeID] == runID {
-				delete(r.activeByMode, modeID)
-			}
-			delete(r.advanceLock, runID)
-			r.mu.Unlock()
-			close(ar.done)
-		}()
-		_ = r.Advance(runCtx, runID)
-	}()
-
-	return RunDetail{Run: run, Steps: steps}, nil
-}
-
-func (r *ModeRunner) recordGuardRejectedRun(
-	ctx context.Context,
-	modeID uuid.UUID,
-	definition json.RawMessage,
-	triggeredBy uuid.UUID,
-	source string,
-	reason string,
-) (RunDetail, error) {
-	q := storegen.New(r.pool)
-	runID := uuid.New()
-	now := time.Now()
-	_, err := q.InsertRun(ctx, storegen.InsertRunParams{
-		ID:                 pgUUID(runID),
-		ModeID:             pgUUID(modeID),
-		Status:             RunStatusRunning,
-		DefinitionSnapshot: definition,
-		TriggeredBy:        pgUUID(triggeredBy),
-		Source:             source,
-		StartedAt:          pgTime(now),
-	})
-	if err != nil {
-		return RunDetail{}, err
-	}
-	if err := q.CompleteRun(ctx, storegen.CompleteRunParams{
-		ID:         pgUUID(runID),
-		Status:     RunStatusCancelled,
-		FinishedAt: pgTime(now),
-	}); err != nil {
-		return RunDetail{}, err
-	}
-	if err := r.saveAndBroadcast(ctx, RunStepMessage{
-		RunID:      runID,
-		NodeID:     GuardNodeID,
-		Path:       "000",
-		Alias:      "守卫条件检查",
-		Status:     StepStatusSkipped,
-		Error:      reason,
-		RunStatus:  RunStatusCancelled,
-		StartedAt:  &now,
-		FinishedAt: &now,
-	}); err != nil {
-		return RunDetail{}, err
-	}
-	return r.GetRun(ctx, runID)
-}
-
-// Cancel 取消正在运行的执行，等待收尾落库后返回最新详情。
-func (r *ModeRunner) Cancel(ctx context.Context, runID uuid.UUID) (RunDetail, error) {
-	r.mu.Lock()
-	ar := r.active[runID]
-	r.mu.Unlock()
-
-	if ar != nil {
-		ar.cancel()
-		select {
-		case <-ar.done:
-		case <-ctx.Done():
-			return RunDetail{}, ctx.Err()
-		}
-		return r.GetRun(ctx, runID)
-	}
-
-	detail, err := r.GetRun(ctx, runID)
-	if err != nil {
-		return RunDetail{}, err
-	}
-	if detail.Run.Status == RunStatusRunning {
-		if err := storegen.New(r.pool).CompleteRun(ctx, storegen.CompleteRunParams{
-			ID:         pgUUID(runID),
-			Status:     RunStatusCancelled,
-			FinishedAt: pgTime(time.Now()),
-		}); err != nil {
-			return RunDetail{}, err
-		}
-		return r.GetRun(ctx, runID)
-	}
-	return detail, nil
-}
-
-// Advance 使用深度优先显式栈幂等推进一次执行：同一 runID 互斥，已完成节点不重复执行。
 func (r *ModeRunner) Advance(ctx context.Context, runID uuid.UUID) error {
-	runMu := r.lockForRun(runID)
-	runMu.Lock()
-	defer runMu.Unlock()
-
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, r.maxRunDuration)
-		defer cancel()
-	}
-
-	q := storegen.New(r.pool)
-	run, err := q.GetRun(ctx, pgUUID(runID))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrRunNotFound
-	}
-	if err != nil {
+	ctx, cancel := context.WithTimeout(ctx, r.maxRunDuration)
+	defer cancel()
+	readCtx, done := context.WithTimeout(context.WithoutCancel(ctx), finishTimeout)
+	defer done()
+	detail, err := r.GetRun(readCtx, runID)
+	if err != nil || detail.Run.Status != RunStatusRunning {
 		return err
 	}
-	if run.Status != RunStatusRunning {
-		return nil
-	}
-
-	var def ModeDefinition
-	if err := json.Unmarshal(run.DefinitionSnapshot, &def); err != nil {
+	tag, err := r.pool.Exec(readCtx, `UPDATE run SET executor_id=$3 WHERE id=$1 AND household_id=$2 AND status='running' AND executor_id IS NULL`, runID, itemstore.HouseholdFrom(ctx), uuid.New())
+	if err != nil || tag.RowsAffected() != 1 {
 		return err
 	}
-
-	existingSteps, err := q.ListRunSteps(ctx, pgUUID(runID))
-	if err != nil {
+	done()
+	var def struct {
+		ModeDefinition
+		Targets map[string]string `json:"_controlTargets"`
+	}
+	if err = json.Unmarshal(detail.Run.DefinitionSnapshot, &def); err != nil {
 		return err
 	}
-	doneNodes := make(map[string]bool, len(existingSteps))
-	for _, st := range existingSteps {
-		if st.Status == StepStatusOK || st.Status == StepStatusFailed || st.Status == StepStatusSkipped {
-			doneNodes[st.NodeID] = true
-		}
+	if def.Targets == nil {
+		return r.endOutstanding(ctx, runID, RunStatusFailed, "历史场景缺少设备版本，请重新预览后执行")
 	}
-
-	var triggeredBy uuid.UUID
-	if run.TriggeredBy.Valid {
-		triggeredBy = uuid.UUID(run.TriggeredBy.Bytes)
+	actor := uuid.UUID(detail.Run.TriggeredBy.Bytes)
+	if !detail.Run.TriggeredBy.Valid || actor == uuid.Nil {
+		return ErrForbidden
 	}
 	defaultContinue := def.Defaults != nil && def.Defaults.ContinueOnError
-
-	stack := make([]stackFrame, 0, len(def.Steps))
-	stack = pushChildren(stack, def.Steps, "")
-
+	completed := make(map[string]bool)
+	for _, st := range detail.Steps {
+		completed[st.NodeID] = st.Status == StepStatusOK || st.Status == StepStatusFailed || st.Status == StepStatusSkipped
+	}
+	stack := pushChildren(nil, def.Steps, "", nil)
 	for len(stack) > 0 {
 		frame := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		node := frame.node
-
-		if doneNodes[node.NodeID] {
+		n := frame.node
+		if completed[n.NodeID] {
 			continue
 		}
-
-		if ctx.Err() != nil {
-			return r.terminateOnContextErr(ctx.Err(), runID, frame, stack, doneNodes, nil)
-		}
-
-		if node.Enabled != nil && !*node.Enabled {
-			now := time.Now()
-			runStatus := RunStatusRunning
-			if len(stack) == 0 {
-				runStatus = RunStatusOK
-				if err := q.CompleteRun(context.Background(), storegen.CompleteRunParams{
-					ID: pgUUID(runID), Status: runStatus, FinishedAt: pgTime(now),
-				}); err != nil {
-					return err
-				}
-			}
-			if err := r.saveAndBroadcast(context.Background(), RunStepMessage{
-				RunID: runID, NodeID: node.NodeID, Path: frame.path, Alias: node.Alias,
-				Status: StepStatusSkipped, Error: "步骤已禁用", RunStatus: runStatus,
-				StartedAt: &now, FinishedAt: &now,
-			}); err != nil {
+		started := time.Now()
+		step := RunStepMessage{HouseholdID: itemstore.HouseholdFrom(ctx), RunID: runID, NodeID: n.NodeID, Path: frame.path, Alias: n.Alias, StartedAt: &started, Status: StepStatusRunning, RunStatus: RunStatusRunning}
+		var branch []ModeNode
+		abort := false
+		if n.Enabled != nil && !*n.Enabled {
+			step.Status = StepStatusSkipped
+			step.Error = "步骤已禁用"
+		} else if ctx.Err() == nil {
+			if err := r.saveAndBroadcast(ctx, step, nil); err != nil {
 				return err
 			}
-			doneNodes[node.NodeID] = true
-			continue
-		}
-
-		startedAt := time.Now()
-		if err := r.saveAndBroadcast(context.Background(), RunStepMessage{
-			RunID: runID, NodeID: node.NodeID, Path: frame.path, Alias: node.Alias,
-			Status: StepStatusRunning, RunStatus: RunStatusRunning, StartedAt: &startedAt,
-		}); err != nil {
-			return err
-		}
-
-		var stepStatus string
-		var stepErr string
-		var stepNote string
-		abort := false
-
-		switch node.Type {
-		case "delay":
-			if node.Ms > 0 {
-				timer := time.NewTimer(time.Duration(node.Ms) * time.Millisecond)
+			step.Status = StepStatusOK
+			switch n.Type {
+			case "delay":
+				timer := time.NewTimer(time.Duration(n.Ms) * time.Millisecond)
 				select {
 				case <-timer.C:
-					stepStatus = StepStatusOK
 				case <-ctx.Done():
 					timer.Stop()
-					return r.terminateOnContextErr(ctx.Err(), runID, frame, stack, doneNodes, &startedAt)
 				}
-			} else {
-				stepStatus = StepStatusOK
-			}
-		case "action":
-			if node.ValueFrom == "comfort" {
-				if node.ItemID == nil {
-					stepStatus = StepStatusFailed
-					stepErr = "舒适温控动作缺少目标空调设备"
-					abort = !shouldContinue(node, defaultContinue)
-				} else {
-					stepStatus, stepErr, stepNote, abort = r.executeComfortAction(ctx, runID, node, triggeredBy, defaultContinue)
-					if ctx.Err() != nil {
-						return r.terminateOnContextErr(ctx.Err(), runID, frame, stack, doneNodes, &startedAt)
-					}
-				}
-			} else if node.ItemID == nil || node.Capability == "" {
-				stepStatus = StepStatusFailed
-				stepErr = "动作节点缺少设备或能力配置"
-				abort = !shouldContinue(node, defaultContinue)
-			} else {
-				reqID := uuid.NewSHA1(uuid.NameSpaceOID, []byte(runID.String()+":"+node.NodeID))
-				_, cmdErr := r.commands.Handle(ctx, Command{
-					RequestID:     reqID,
-					ItemID:        *node.ItemID,
-					CapabilityKey: node.Capability,
-					Value:         node.Value,
-					Source:        "automation",
-					CreatedBy:     triggeredBy,
-				})
-				if cmdErr != nil {
-					if ctx.Err() != nil {
-						return r.terminateOnContextErr(ctx.Err(), runID, frame, stack, doneNodes, &startedAt)
-					}
-					var ce *CommandError
-					if errors.As(cmdErr, &ce) && ce.Code == "NOT_FOUND" {
-						// SRS 异常边界：引用的设备已被删除，执行时跳过并提示。
-						stepStatus = StepStatusSkipped
-						stepErr = "引用的设备已被删除，已跳过"
+			case "choose":
+				matched, reason, known := r.evaluateGuard(ctx, n.When, actor, def.Targets)
+				if known {
+					if matched {
+						branch = n.Then
 					} else {
-						stepStatus = StepStatusFailed
-						stepErr = cmdErr.Error()
-						abort = !shouldContinue(node, defaultContinue)
+						branch = n.Else
 					}
+				}
+				if len(branch) > 0 {
+					conditions := append(append([]branchCondition(nil), frame.branches...), branchCondition{n.When, matched})
+					stack = pushChildren(stack, branch, frame.path, conditions)
 				} else {
-					stepStatus = StepStatusOK
+					step.Status = StepStatusSkipped
+					step.Error = reason
 				}
-			}
-		case "choose":
-			ok, reason := r.evaluateGuard(ctx, node.When)
-			if ctx.Err() != nil {
-				return r.terminateOnContextErr(ctx.Err(), runID, frame, stack, doneNodes, &startedAt)
-			}
-			var branch []ModeNode
-			if ok {
-				branch = node.Then
-			} else {
-				branch = node.Else
-			}
-			if len(branch) > 0 {
-				// 预先为命中分支写入 pending 步骤并逆序压栈，确保前端时间线立即可见
-				for j, child := range branch {
-					childPath := frame.path + "." + fmt.Sprintf("%03d", j)
-					if _, err := q.UpsertRunStep(context.Background(), storegen.UpsertRunStepParams{
-						RunID:  pgUUID(runID),
-						NodeID: child.NodeID,
-						Path:   childPath,
-						Alias:  pgText(child.Alias),
-						Status: StepStatusPending,
-					}); err != nil {
-						return err
+			case "action":
+				// Re-evaluate the selected branch as well as the top-level guard.
+				// Never switch to an unpreviewed branch on missing or stale data.
+				recheck := func(ctx context.Context) error {
+					if valid, reason, _ := r.evaluateGuard(ctx, def.Guard, actor, def.Targets); !valid {
+						return conflict(reason)
+					}
+					for _, b := range frame.branches {
+						matched, _, known := r.evaluateGuard(ctx, b.guard, actor, def.Targets)
+						if !known || matched != b.matched {
+							return conflict("分支条件已变化或读数失效，已停止")
+						}
+					}
+					return nil
+				}
+				switch err := recheck(ctx); {
+				case err != nil:
+					step.Status, step.Error, abort = StepStatusSkipped, err.Error(), true
+				case n.ItemID == nil:
+					step.Status, step.Error, abort = StepStatusFailed, "缺少目标设备", true
+				case n.ValueFrom == "comfort":
+					step.Status, step.Error, step.Note, abort = r.executeComfortAction(ctx, runID, n, actor, defaultContinue, recheck)
+				default:
+					req := uuid.NewSHA1(uuid.NameSpaceOID, []byte(runID.String()+":"+n.NodeID))
+					_, err := r.commands.Handle(ctx, Command{RunID: runID, RequestID: req, ItemID: *n.ItemID, CapabilityKey: n.Capability, Value: n.Value, Source: "automation", CreatedBy: actor, BeforeDispatch: recheck})
+					if err != nil {
+						var ce *CommandError
+						step.Status, step.Error, abort = StepStatusFailed, "设备操作失败", !shouldContinue(n, defaultContinue)
+						if errors.As(err, &ce) {
+							step.Error = ce.Message
+							switch ce.Code {
+							case "NOT_FOUND":
+								step.Status, step.Error, abort = StepStatusSkipped, "引用的设备已被删除，已跳过", false
+							case "CONFLICT":
+								step.Status = StepStatusSkipped
+							case "FORBIDDEN", "DEVICE_TIMEOUT":
+								abort = true
+							}
+						}
 					}
 				}
-				stack = pushChildren(stack, branch, frame.path)
-				stepStatus = StepStatusOK
-			} else {
-				stepStatus = StepStatusSkipped
-				if !ok && reason != "" {
-					stepErr = reason
-				}
+			default:
+				step.Status, step.Error, abort = StepStatusFailed, "不支持的节点类型", true
 			}
-		default:
-			stepStatus = StepStatusSkipped
-			stepErr = "不支持的节点类型: " + node.Type
 		}
-
-		finishedAt := time.Now()
-		runStatus := RunStatusRunning
-		if abort {
-			runStatus = RunStatusFailed
-		} else if len(stack) == 0 {
-			runStatus = RunStatusOK
+		finished := time.Now()
+		step.FinishedAt = &finished
+		switch {
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+			branch = nil
+			step.Status, step.Error, step.RunStatus = StepStatusFailed, "timeout，执行超时，请核对已发指令", RunStatusFailed
+		case ctx.Err() != nil:
+			branch = nil
+			step.Status, step.Error, step.RunStatus = StepStatusSkipped, "执行已取消", RunStatusCancelled
+		case abort:
+			step.RunStatus = RunStatusFailed
+		case len(stack) == 0:
+			step.RunStatus = RunStatusOK
 		}
-		if err := r.saveAndBroadcast(context.Background(), RunStepMessage{
-			RunID: runID, NodeID: node.NodeID, Path: frame.path, Alias: node.Alias,
-			Status: stepStatus, Error: stepErr, Note: stepNote, RunStatus: runStatus,
-			StartedAt: &startedAt, FinishedAt: &finishedAt,
-		}); err != nil {
+		if err := r.saveAndBroadcast(ctx, step, branch); err != nil {
 			return err
 		}
-		doneNodes[node.NodeID] = true
-
-		if abort {
-			if err := r.skipStack(runID, stack, doneNodes, "前置步骤失败，已中止", RunStatusFailed); err != nil {
-				return err
-			}
-			return q.CompleteRun(context.Background(), storegen.CompleteRunParams{
-				ID: pgUUID(runID), Status: RunStatusFailed, FinishedAt: pgTime(finishedAt),
-			})
-		}
-		if runStatus == RunStatusOK {
-			if err := q.CompleteRun(context.Background(), storegen.CompleteRunParams{
-				ID: pgUUID(runID), Status: RunStatusOK, FinishedAt: pgTime(finishedAt),
-			}); err != nil {
-				return err
-			}
+		completed[n.NodeID] = true
+		if step.RunStatus != RunStatusRunning {
+			return nil
 		}
 	}
-
-	return q.CompleteRun(context.Background(), storegen.CompleteRunParams{
-		ID: pgUUID(runID), Status: RunStatusOK, FinishedAt: pgTime(time.Now()),
-	})
+	return r.endOutstanding(ctx, runID, RunStatusOK, "已执行")
 }
-
-func pushChildren(stack []stackFrame, nodes []ModeNode, prefix string) []stackFrame {
+func pushChildren(stack []stackFrame, nodes []ModeNode, prefix string, conditions []branchCondition) []stackFrame {
 	for i := len(nodes) - 1; i >= 0; i-- {
 		p := fmt.Sprintf("%03d", i)
 		if prefix != "" {
 			p = prefix + "." + p
 		}
-		stack = append(stack, stackFrame{node: nodes[i], path: p})
+		stack = append(stack, stackFrame{node: nodes[i], path: p, branches: conditions})
 	}
 	return stack
 }
@@ -769,129 +522,67 @@ func shouldContinue(node ModeNode, defaultContinue bool) bool {
 	return defaultContinue
 }
 
-// terminateOnContextErr 区分超时（DeadlineExceeded -> failed/timeout + 剩余 skipped）与主动取消（cancelled + 全部 skipped）。
-func (r *ModeRunner) terminateOnContextErr(
-	ctxErr error,
-	runID uuid.UUID,
-	current stackFrame,
-	remaining []stackFrame,
-	doneNodes map[string]bool,
-	startedAt *time.Time,
-) error {
-	now := time.Now()
-	if errors.Is(ctxErr, context.DeadlineExceeded) {
-		stStart := startedAt
-		if stStart == nil {
-			stStart = &now
-		}
-		if !doneNodes[current.node.NodeID] {
-			if err := r.saveAndBroadcast(context.Background(), RunStepMessage{
-				RunID: runID, NodeID: current.node.NodeID, Path: current.path, Alias: current.node.Alias,
-				Status: StepStatusFailed, Error: "timeout：执行超过最大时限", RunStatus: RunStatusFailed,
-				StartedAt: stStart, FinishedAt: &now,
-			}); err != nil {
-				return err
-			}
-			doneNodes[current.node.NodeID] = true
-		}
-		if err := r.skipStack(runID, remaining, doneNodes, "执行超时，已终止", RunStatusFailed); err != nil {
-			return err
-		}
-		return storegen.New(r.pool).CompleteRun(context.Background(), storegen.CompleteRunParams{
-			ID: pgUUID(runID), Status: RunStatusFailed, FinishedAt: pgTime(now),
-		})
+func (r *ModeRunner) evaluateGuard(ctx context.Context, g *ModeGuard, actor uuid.UUID, versions map[string]string) (bool, string, bool) {
+	if g == nil {
+		return true, "", true
 	}
-
-	all := append(remaining, current)
-	if err := r.skipStack(runID, all, doneNodes, "已取消", RunStatusCancelled); err != nil {
-		return err
+	for _, c := range g.All {
+		ok, reason, known := r.evaluateCondition(ctx, c, actor, versions)
+		if !ok {
+			return false, reason, known
+		}
 	}
-	return storegen.New(r.pool).CompleteRun(context.Background(), storegen.CompleteRunParams{
-		ID: pgUUID(runID), Status: RunStatusCancelled, FinishedAt: pgTime(now),
-	})
+	if len(g.Any) == 0 {
+		return true, "", true
+	}
+	known := true
+	var reasons []string
+	for _, c := range g.Any {
+		ok, reason, valid := r.evaluateCondition(ctx, c, actor, versions)
+		if ok {
+			return true, "", true
+		}
+		known = known && valid
+		reasons = append(reasons, reason)
+	}
+	return false, strings.Join(reasons, "；"), known
 }
 
-// skipStack 按执行顺序（栈顶到栈底）把剩余未执行节点全部标为 skipped 并广播。
-func (r *ModeRunner) skipStack(runID uuid.UUID, stack []stackFrame, doneNodes map[string]bool, reason string, runStatus string) error {
-	now := time.Now()
-	for i := len(stack) - 1; i >= 0; i-- {
-		frame := stack[i]
-		if doneNodes[frame.node.NodeID] {
-			continue
-		}
-		if err := r.saveAndBroadcast(context.Background(), RunStepMessage{
-			RunID: runID, NodeID: frame.node.NodeID, Path: frame.path, Alias: frame.node.Alias,
-			Status: StepStatusSkipped, Error: reason, RunStatus: runStatus,
-			StartedAt: &now, FinishedAt: &now,
-		}); err != nil {
-			return err
-		}
-		doneNodes[frame.node.NodeID] = true
+func (r *ModeRunner) evaluateCondition(ctx context.Context, cond ModeCondition, actor uuid.UUID, versions map[string]string) (bool, string, bool) {
+	if !itemstore.CanViewItem(ctx, cond.ItemID) || r.authorize != nil && r.authorize(ctx, actor, cond.ItemID, cond.Capability, nil) != nil {
+		return false, "无权读取守卫条件", false
 	}
-	return nil
-}
-
-// evaluateGuard 统一求值顶层 guard 与 choose.when；传感器读数缺失按不成立处理并给出具体原因。
-func (r *ModeRunner) evaluateGuard(ctx context.Context, guard *ModeGuard) (bool, string) {
-	if guard == nil {
-		return true, ""
-	}
-	if len(guard.All) > 0 {
-		for _, cond := range guard.All {
-			ok, reason := r.evaluateCondition(ctx, cond)
-			if !ok {
-				return false, reason
-			}
-		}
-	}
-	if len(guard.Any) > 0 {
-		var reasons []string
-		matched := false
-		for _, cond := range guard.Any {
-			ok, reason := r.evaluateCondition(ctx, cond)
-			if ok {
-				matched = true
-				break
-			}
-			reasons = append(reasons, reason)
-		}
-		if !matched {
-			return false, "任一守卫条件均未满足：" + strings.Join(reasons, "；")
-		}
-	}
-	return true, ""
-}
-
-func (r *ModeRunner) evaluateCondition(ctx context.Context, cond ModeCondition) (bool, string) {
-	q := storegen.New(r.pool)
-	label := cond.ItemID.String()
-	if item, err := q.GetItem(ctx, pgUUID(cond.ItemID)); err == nil && item.Name != "" {
-		label = item.Name
-	}
-	state, err := q.GetState(ctx, storegen.GetStateParams{
-		ItemID:        pgUUID(cond.ItemID),
-		CapabilityKey: cond.Capability,
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, fmt.Sprintf("守卫条件不满足：「%s」的 %s 读数缺失", label, cond.Capability)
-	}
+	var label, stamp string
+	var encoded []byte
+	var stale bool
+	err := r.pool.QueryRow(ctx, `SELECT i.name,s.value,left(i.type_key,7)='sensor_' AND (
+     s.source<>'device' OR s.updated_at NOT BETWEEN now()-interval '60 seconds' AND now()+interval '2 seconds'
+     OR coalesce(d.simulated_until<=now(),false)),`+targetDigest+`
+  FROM capability_state s JOIN item i ON s.item_id=i.id
+  JOIN item_type t ON t.key=i.type_key
+  LEFT JOIN control_device d ON d.item_id=i.id
+  WHERE i.household_id=$1 AND i.id=$2 AND s.capability_key=$3`, itemstore.HouseholdFrom(ctx), cond.ItemID, cond.Capability).Scan(&label, &encoded, &stale, &stamp)
 	if err != nil {
-		return false, fmt.Sprintf("守卫条件不满足：读取「%s」的 %s 失败", label, cond.Capability)
+		return false, "守卫条件读数缺失或不可用", false
 	}
-
+	if versions[cond.ItemID.String()] != stamp {
+		return false, "守卫条件所用设备已变更", false
+	}
+	if stale {
+		return false, "守卫条件读数已过期", false
+	}
 	var actual any
-	if err := json.Unmarshal(state.Value, &actual); err != nil || actual == nil || actual == "unavailable" {
-		return false, fmt.Sprintf("守卫条件不满足：「%s」的 %s 读数缺失或不可用", label, cond.Capability)
+	if json.Unmarshal(encoded, &actual) != nil || actual == nil || actual == "unavailable" {
+		return false, "守卫条件读数缺失或不可用", false
 	}
-
 	ok, err := compareValues(actual, cond.Op, cond.Value)
 	if err != nil {
-		return false, fmt.Sprintf("守卫条件不满足：「%s」的 %s 无法比较（%v）", label, cond.Capability, err)
+		return false, "守卫条件读数无法比较", false
 	}
 	if !ok {
-		return false, fmt.Sprintf("守卫条件不满足：「%s」的 %s 当前为 %v（要求 %s %v）", label, cond.Capability, actual, cond.Op, cond.Value)
+		return false, fmt.Sprintf("「%s」的 %s 不满足条件", label, cond.Capability), true
 	}
-	return true, ""
+	return true, "", true
 }
 
 func compareValues(actual any, op string, expected any) (bool, error) {
@@ -915,11 +606,19 @@ func compareValues(actual any, op string, expected any) (bool, error) {
 			return false, fmt.Errorf("不支持的运算符 %s", op)
 		}
 	}
+	switch actual.(type) {
+	case bool, string:
+		if fmt.Sprintf("%T", actual) != fmt.Sprintf("%T", expected) {
+			return false, errors.New("读数类型不匹配")
+		}
+	default:
+		return false, errors.New("无效读数")
+	}
 	switch op {
 	case "==":
-		return fmt.Sprintf("%v", actual) == fmt.Sprintf("%v", expected), nil
+		return actual == expected, nil
 	case "!=":
-		return fmt.Sprintf("%v", actual) != fmt.Sprintf("%v", expected), nil
+		return actual != expected, nil
 	default:
 		return false, fmt.Errorf("非数值类型不支持运算符 %s", op)
 	}
@@ -952,18 +651,23 @@ func (r *ModeRunner) executeComfortAction(
 	node ModeNode,
 	triggeredBy uuid.UUID,
 	defaultContinue bool,
+	recheck func(context.Context) error,
 ) (status, errMsg, note string, abort bool) {
-	q := storegen.New(r.pool)
-	acItem, err := q.GetItem(ctx, pgUUID(*node.ItemID))
+	var room pgtype.Text
+	var zone string
+	err := r.pool.QueryRow(ctx, "SELECT i.room_hash,h.time_zone FROM item i JOIN household h ON h.id=i.household_id WHERE i.id=$1 AND i.household_id=$2 AND i.type_key='ac'", *node.ItemID, itemstore.HouseholdFrom(ctx)).Scan(&room, &zone)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return StepStatusSkipped, "引用的设备已被删除，已跳过", "", false
 	}
 	if err != nil {
-		return StepStatusFailed, err.Error(), "", !shouldContinue(node, defaultContinue)
+		return StepStatusFailed, "读取空调失败", "", !shouldContinue(node, defaultContinue)
 	}
 
-	indoorTemp, indoorRH := r.readRoomTempHumidity(ctx, acItem.RoomHash)
-	acStates, _ := q.ListStatesByItem(ctx, pgUUID(*node.ItemID))
+	indoorTemp, indoorRH := r.readRoomTempHumidity(ctx, room)
+	acStates, err := r.commands.ListStates(ctx, *node.ItemID)
+	if err != nil {
+		return StepStatusFailed, "读取空调状态失败", "", true
+	}
 	var currentOn bool
 	var currentMode string
 	var currentTarget *float64
@@ -994,7 +698,10 @@ func (r *ModeRunner) executeComfortAction(
 	}
 
 	now := time.Now()
-	env := r.simEnv.Get(now)
+	if loc, err := time.LoadLocation(zone); err == nil {
+		now = now.In(loc)
+	}
+	env := r.simEnv.Scoped(ctx).Get(now)
 	// 若用户刚刚通过 /api/sim/env 切换了季节或室外环境，不受旧季节的 60 秒最小切换间隔阻塞。
 	effectiveLastSwitch := lastSwitchAt
 	if lastSwitchAt != nil && !env.UpdatedAt.IsZero() && env.UpdatedAt.After(*lastSwitchAt) {
@@ -1022,7 +729,7 @@ func (r *ModeRunner) executeComfortAction(
 		if currentOn {
 			reqID := uuid.NewSHA1(uuid.NameSpaceOID, []byte(runID.String()+":"+node.NodeID+":on"))
 			if _, cmdErr := r.commands.Handle(ctx, Command{
-				RequestID: reqID, ItemID: *node.ItemID, CapabilityKey: "on", Value: false, Source: "automation", CreatedBy: triggeredBy,
+				RequestID: reqID, RunID: runID, ItemID: *node.ItemID, CapabilityKey: "on", Value: false, Source: "automation", CreatedBy: triggeredBy, BeforeDispatch: recheck,
 			}); cmdErr != nil {
 				return StepStatusFailed, cmdErr.Error(), dec.Reason, !shouldContinue(node, defaultContinue)
 			}
@@ -1048,7 +755,7 @@ func (r *ModeRunner) executeComfortAction(
 		for _, c := range cmds {
 			reqID := uuid.NewSHA1(uuid.NameSpaceOID, []byte(runID.String()+":"+node.NodeID+":"+c.suffix))
 			if _, cmdErr := r.commands.Handle(ctx, Command{
-				RequestID: reqID, ItemID: *node.ItemID, CapabilityKey: c.key, Value: c.val, Source: "automation", CreatedBy: triggeredBy,
+				RequestID: reqID, RunID: runID, ItemID: *node.ItemID, CapabilityKey: c.key, Value: c.val, Source: "automation", CreatedBy: triggeredBy, BeforeDispatch: recheck,
 			}); cmdErr != nil {
 				return StepStatusFailed, cmdErr.Error(), dec.Reason, !shouldContinue(node, defaultContinue)
 			}
@@ -1057,42 +764,14 @@ func (r *ModeRunner) executeComfortAction(
 	default:
 		return StepStatusOK, "", dec.Reason, false
 	}
-}
 
-func collectModeYieldKeys(nodes []ModeNode) []YieldKey {
-	var out []YieldKey
-	for _, n := range nodes {
-		if n.Enabled != nil && !*n.Enabled {
-			continue
-		}
-		if n.Type == "action" && n.ItemID != nil {
-			if n.ValueFrom == "comfort" {
-				out = append(out,
-					YieldKey{ItemID: *n.ItemID, CapabilityKey: "on"},
-					YieldKey{ItemID: *n.ItemID, CapabilityKey: "mode"},
-					YieldKey{ItemID: *n.ItemID, CapabilityKey: "target_temp"},
-				)
-			} else if n.Capability != "" {
-				out = append(out, YieldKey{ItemID: *n.ItemID, CapabilityKey: n.Capability})
-			}
-		}
-		if len(n.Then) > 0 {
-			out = append(out, collectModeYieldKeys(n.Then)...)
-		}
-		if len(n.Else) > 0 {
-			out = append(out, collectModeYieldKeys(n.Else)...)
-		}
-	}
-	return out
 }
-
 func (r *ModeRunner) readRoomTempHumidity(ctx context.Context, roomHash pgtype.Text) (*float64, *float64) {
-	readings, _ := readRoomEnvReadings(ctx, r.pool, roomHash, true)
+	readings, _ := readRoomEnvReadings(ctx, r.pool, roomHash)
 	return readings.Temperature, readings.Humidity
 }
 
-// saveAndBroadcast 严格遵循 ADR 0002 单一写入点：先落库成功，再由 Broadcaster 广播。
-func (r *ModeRunner) saveAndBroadcast(ctx context.Context, msg RunStepMessage) error {
+func stepParams(msg RunStepMessage) storegen.UpsertRunStepParams {
 	var startPG, finishPG pgtype.Timestamptz
 	if msg.StartedAt != nil {
 		startPG = pgTime(*msg.StartedAt)
@@ -1100,7 +779,7 @@ func (r *ModeRunner) saveAndBroadcast(ctx context.Context, msg RunStepMessage) e
 	if msg.FinishedAt != nil {
 		finishPG = pgTime(*msg.FinishedAt)
 	}
-	if _, err := storegen.New(r.pool).UpsertRunStep(ctx, storegen.UpsertRunStepParams{
+	return storegen.UpsertRunStepParams{
 		RunID:      pgUUID(msg.RunID),
 		NodeID:     msg.NodeID,
 		Path:       msg.Path,
@@ -1110,7 +789,39 @@ func (r *ModeRunner) saveAndBroadcast(ctx context.Context, msg RunStepMessage) e
 		Note:       pgText(msg.Note),
 		StartedAt:  startPG,
 		FinishedAt: finishPG,
-	}); err != nil {
+	}
+}
+func (r *ModeRunner) saveAndBroadcast(ctx context.Context, msg RunStepMessage, children []ModeNode) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishTimeout)
+	defer cancel()
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var active bool
+	err = tx.QueryRow(ctx, `SELECT status='running' FROM run WHERE id=$1 AND household_id=$2 FOR UPDATE`, msg.RunID, itemstore.HouseholdFrom(ctx)).Scan(&active)
+	if err != nil {
+		return err
+	}
+	if !active {
+		return errRunEnded
+	}
+	q := storegen.New(tx)
+	if _, err = q.UpsertRunStep(ctx, stepParams(msg)); err != nil {
+		return err
+	}
+	for j, child := range children {
+		if _, err = q.UpsertRunStep(ctx, storegen.UpsertRunStepParams{RunID: pgUUID(msg.RunID), NodeID: child.NodeID, Path: fmt.Sprintf("%s.%03d", msg.Path, j), Alias: pgText(child.Alias), Status: StepStatusPending}); err != nil {
+			return err
+		}
+	}
+	if msg.RunStatus != RunStatusRunning {
+		if err = stopRun(ctx, tx, msg.RunID, msg.RunStatus, "前置步骤未完成，已中止"); err != nil {
+			return err
+		}
+	}
+	if err = tx.Commit(ctx); err != nil {
 		return err
 	}
 	if r.broadcaster != nil {

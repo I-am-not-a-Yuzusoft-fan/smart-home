@@ -28,7 +28,7 @@ function openAssetDB(): Promise<IDBDatabase> {
   })
 }
 
-export async function saveAssetBlob(key: string, blob: Blob): Promise<void> {
+export async function saveAssetBlob<T = Blob>(key: string, blob: T): Promise<void> {
   const db = await openAssetDB()
   try {
     await new Promise<void>((resolve, reject) => {
@@ -42,13 +42,13 @@ export async function saveAssetBlob(key: string, blob: Blob): Promise<void> {
   }
 }
 
-export async function loadAssetBlob(key: string): Promise<Blob | null> {
+export async function loadAssetBlob<T = Blob>(key: string): Promise<T | null> {
   const db = await openAssetDB()
   try {
     return await new Promise((resolve, reject) => {
       const tx = db.transaction(IDB_STORE, 'readonly')
       const req = tx.objectStore(IDB_STORE).get(key)
-      req.onsuccess = () => resolve((req.result as Blob | undefined) ?? null)
+      req.onsuccess = () => resolve((req.result as T | undefined) ?? null)
       req.onerror = () => reject(req.error)
     })
   } finally {
@@ -113,6 +113,18 @@ function savePrefs(prefs: PersistedPrefs) {
   }
 }
 
+function contrastForeground(hex: string): string {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim())
+  if (!m) return '#ffffff'
+  const n = parseInt(m[1], 16)
+  const [r, g, b] = [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((c) => {
+    const v = c / 255
+    return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)
+  })
+  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+  return lum > 0.36 ? '#0f172a' : '#ffffff'
+}
+
 export function applyThemeToDocument(theme: ThemeId, overrides: CustomThemeOverrides) {
   if (typeof document === 'undefined') return
   const root = document.documentElement
@@ -120,10 +132,12 @@ export function applyThemeToDocument(theme: ThemeId, overrides: CustomThemeOverr
 
   if (overrides.accent) {
     root.style.setProperty('--accent', overrides.accent)
+    root.style.setProperty('--accent-foreground', contrastForeground(overrides.accent))
     root.style.setProperty('--canvas-selection', overrides.accent)
     root.style.setProperty('--canvas-wall-selected', overrides.accent)
   } else {
     root.style.removeProperty('--accent')
+    root.style.removeProperty('--accent-foreground')
     root.style.removeProperty('--canvas-selection')
     root.style.removeProperty('--canvas-wall-selected')
   }

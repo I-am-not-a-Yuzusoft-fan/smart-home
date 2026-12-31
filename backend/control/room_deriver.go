@@ -36,6 +36,8 @@ type Result struct {
 	// OpenWalls 是没有参与任何闭合区域的墙数：有墙却推不出房间时，
 	// 前端据此提示「还没围成闭合区域」，而不是静默显示空白。
 	OpenWalls int
+	// OpenIndices 指向传入的原始墙数组，便于调用方合并同一弧墙的采样段。
+	OpenIndices []int
 }
 
 // Derive 从端点与墙推房间。
@@ -55,7 +57,8 @@ func Derive(corners []Point, walls []Wall) Result {
 
 	// 只保留两端都存在的墙（脏数据不该让推导崩掉）。
 	valid := make([]Wall, 0, len(walls))
-	for _, w := range walls {
+	origins := make([]int, 0, len(walls))
+	for i, w := range walls {
 		if _, ok := byID[w.A]; !ok {
 			continue
 		}
@@ -66,6 +69,7 @@ func Derive(corners []Point, walls []Wall) Result {
 			continue // 自环不是墙
 		}
 		valid = append(valid, w)
+		origins = append(origins, i)
 	}
 
 	// 平面化：一面墙的中间可能落着别的墙的端点（用户画内墙时接在外墙上）。
@@ -84,13 +88,13 @@ func Derive(corners []Point, walls []Wall) Result {
 			usedOrigin[o] = true
 		}
 	}
-	open := 0
-	for _, ok := range usedOrigin {
+	var open []int
+	for i, ok := range usedOrigin {
 		if !ok {
-			open++
+			open = append(open, origins[i])
 		}
 	}
-	return Result{Rings: rings, OpenWalls: open}
+	return Result{Rings: rings, OpenWalls: len(open), OpenIndices: open}
 }
 
 // edge 是平面化之后的一条线段，origin 指向它来自哪一面用户画的墙。

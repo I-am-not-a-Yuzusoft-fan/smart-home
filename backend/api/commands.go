@@ -27,7 +27,11 @@ type CommandHandler interface {
 }
 
 func (s *Server) SendItemCommand(w http.ResponseWriter, r *http.Request, id openapi_types.UUID) {
-	var body gen.CommandInput
+	var body struct {
+		gen.CommandInput
+		ExpectedUpdatedAt *time.Time      `json:"expectedUpdatedAt"`
+		DepartureRoom     json.RawMessage `json:"departureRoomHash"`
+	}
 	if !decodeJSONBody(w, r, &body) {
 		return
 	}
@@ -41,13 +45,30 @@ func (s *Server) SendItemCommand(w http.ResponseWriter, r *http.Request, id open
 		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "会话用户数据无效")
 		return
 	}
-	result, err := s.commands.Handle(r.Context(), control.Command{
-		RequestID:     uuid.UUID(body.RequestId),
-		ItemID:        uuid.UUID(id),
-		CapabilityKey: body.CapabilityKey,
-		Value:         body.Value,
-		CreatedBy:     accountID,
-	})
+	cmd := control.Command{
+		ExpectedUpdatedAt: body.ExpectedUpdatedAt,
+		RequestID:         uuid.UUID(body.RequestId),
+		ItemID:            uuid.UUID(id),
+		CapabilityKey:     body.CapabilityKey,
+		Value:             body.Value,
+		CreatedBy:         accountID,
+	}
+	if body.DepartureRoom != nil {
+		var room string
+		if json.Unmarshal(body.DepartureRoom, &room) != nil || strings.TrimSpace(room) == "" || len(room) > 128 || body.ExpectedUpdatedAt == nil {
+			writeError(w, 409, gen.CONFLICT, "请刷新后重新核对离家灯光和房间")
+			return
+		}
+		if body.Value != false || body.CapabilityKey != "on" {
+			writeError(w, 403, gen.FORBIDDEN, "此操作只可关闭选定的仿真灯")
+			return
+		}
+		// A departure selection may not take over even the same user's manual hold.
+		cmd.Source = "automation"
+		cmd.SimulatorOnly = true
+		cmd.DepartureRoom = room
+	}
+	result, err := s.commands.Handle(r.Context(), cmd)
 	if err != nil {
 		var commandErr *control.CommandError
 		if errors.As(err, &commandErr) {
@@ -55,6 +76,8 @@ func (s *Server) SendItemCommand(w http.ResponseWriter, r *http.Request, id open
 			status := http.StatusBadRequest
 			code := gen.VALIDATIONFAILED
 			switch commandErr.Code {
+			case "FORBIDDEN":
+				status, code = http.StatusForbidden, gen.FORBIDDEN
 			case "NOT_FOUND":
 				status, code = http.StatusNotFound, gen.NOTFOUND
 			case "RANGE_OUT_OF_BOUNDS":
@@ -83,6 +106,10 @@ func (s *Server) SendItemCommand(w http.ResponseWriter, r *http.Request, id open
 }
 
 func (s *Server) ListCommandLogs(w http.ResponseWriter, r *http.Request, params gen.ListCommandLogsParams) {
+	if itemstore.Restricted(r.Context()) {
+		writeError(w, http.StatusForbidden, gen.FORBIDDEN, "当前授权不允许查看家庭日志")
+		return
+	}
 	limit := int32(50)
 	if params.Limit != nil {
 		if *params.Limit < 1 || *params.Limit > 200 {
@@ -136,6 +163,10 @@ func (s *Server) ListCommandLogs(w http.ResponseWriter, r *http.Request, params 
 }
 
 func (s *Server) ListItemHistory(w http.ResponseWriter, r *http.Request, id openapi_types.UUID, params gen.ListItemHistoryParams) {
+	if !itemstore.CanViewItem(r.Context(), id) {
+		writeError(w, http.StatusForbidden, gen.FORBIDDEN, "当前授权不允许查看设备")
+		return
+	}
 	if _, err := s.items.GetItem(r.Context(), uuid.UUID(id)); err != nil {
 		if errors.Is(err, itemstore.ErrItemNotFound) {
 			writeError(w, http.StatusNotFound, gen.NOTFOUND, "物品不存在")
@@ -196,6 +227,10 @@ func (s *Server) ListItemHistory(w http.ResponseWriter, r *http.Request, id open
 }
 
 func (s *Server) ListItemStates(w http.ResponseWriter, r *http.Request, id openapi_types.UUID) {
+	if !itemstore.CanViewItem(r.Context(), id) {
+		writeError(w, http.StatusForbidden, gen.FORBIDDEN, "当前授权不允许查看设备")
+		return
+	}
 	if _, err := s.items.GetItem(r.Context(), uuid.UUID(id)); err != nil {
 		if errors.Is(err, itemstore.ErrItemNotFound) {
 			writeError(w, http.StatusNotFound, gen.NOTFOUND, "物品不存在")

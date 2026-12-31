@@ -38,12 +38,12 @@ func (s *Server) AdvanceSimulation(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) GetSimEnv(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) GetSimEnv(w http.ResponseWriter, r *http.Request) {
 	if s.simEnv == nil {
 		writeError(w, http.StatusServiceUnavailable, gen.INTERNAL, "仿真环境未就绪")
 		return
 	}
-	writeJSON(w, http.StatusOK, simEnvToGen(s.simEnv.Get(time.Now())))
+	writeJSON(w, http.StatusOK, simEnvToGen(s.simEnv.Scoped(r.Context()).Get(time.Now())))
 }
 
 func (s *Server) UpdateSimEnv(w http.ResponseWriter, r *http.Request) {
@@ -78,7 +78,7 @@ func (s *Server) UpdateSimEnv(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "outdoorHumidity 必须在 0 到 100 之间")
 		return
 	}
-	snap := s.simEnv.Set(string(body.Season), body.OutdoorTemp, body.OutdoorHumidity, time.Now())
+	snap := s.simEnv.Scoped(r.Context()).Set(string(body.Season), body.OutdoorTemp, body.OutdoorHumidity, time.Now())
 	writeJSON(w, http.StatusOK, simEnvToGen(snap))
 }
 

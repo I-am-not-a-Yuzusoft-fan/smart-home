@@ -1,0 +1,34 @@
+# Allow only build inputs. Never upload a worktree .git pointer, secrets,
+# local models, database files, logs, test reports or prebuilt executables.
+**
+!.gcloudignore
+!Dockerfile
+!.dockerignore
+!backend/
+!backend/**/
+!backend/**/*.go
+!backend/go.mod
+!backend/go.sum
+backend/**/*_test.go
+backend/cmd/microbench/
+!frontend/
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/tsconfig.json
+!frontend/index.html
+!frontend/vite.config.ts
+!frontend/src/
+!frontend/src/**
+!frontend/public/
+!frontend/public/models/
+!frontend/public/models/*.glb
+!frontend/public/underlays/
+!frontend/public/underlays/**
+!frontend/public/textures/
+!frontend/public/textures/**
+!sql/
+!sql/0*.sql
+**/.env*
+**/.cache/
+**/node_modules/
+**/*.test.*

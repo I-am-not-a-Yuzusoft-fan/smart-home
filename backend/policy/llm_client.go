@@ -13,6 +13,9 @@ import (
 	"time"
 )
 
+// DefaultLLMModel 是 DeepSeek V4.1 Flash 的官方 API 名称。
+const DefaultLLMModel = "deepseek-flash"
+
 // LLMConfig 支持任意 OpenAI 兼容 Chat Completions 协议（默认 DeepSeek）。
 // 借鉴 eidolon-sc-ios/ChatProtocol.swift，不锁死单一模型厂商。
 type LLMConfig struct {
@@ -40,7 +43,7 @@ func LoadLLMConfigFromEnv() LLMConfig {
 		model = strings.TrimSpace(os.Getenv("DEEPSEEK_MODEL"))
 	}
 	if model == "" {
-		model = "deepseek-chat"
+		model = DefaultLLMModel
 	}
 	return LLMConfig{
 		BaseURL: strings.TrimRight(baseURL, "/"),
@@ -101,18 +104,28 @@ const intentSystemPrompt = `你是一个智能家居语音指令解析器与看�
 前面的用户消息仅用于理解当前上下文；只解析最后一条用户消息，输出一个 json 对象，字段如下：
 {
   "room": "房间名（如 客厅/卧室，若说'这个房间'/'这里'填 '__THIS_ROOM__'，未提及填空串）",
-  "device": "设备名或类别（如 空调/主灯/灯/窗帘/门锁，若说'它'填 '__IT__'，未提及填空串）",
-  "action": "必须是以下之一：turn_on | turn_off | set_brightness | set_color_temp | set_temp | set_mode | set_position | lock | unlock | delete | unknown",
-  "params": {"value": "具体参数值（如 26、70、'cool'、true/false，无则空对象）"},
+  "device": "设备名或类别（如 空调/主灯/米家台灯/窗帘/门锁，若说'它'填 '__IT__'，未提及填空串）",
+  "itemIds": ["若下方提供了当前设备白名单且能明确判断目标设备，填入对应的精确 id；若目标确实存在歧义（如只说'开灯'且有多盏灯）或白名单中不存在，则留空数组 []"],
+  "action": "必须是以下之一：turn_on | turn_off | set_brightness | set_volume | set_color_temp | set_temp | set_mode | set_position | lock | unlock | delete | unknown",
+  "params": {"value": "数值应为 JSON 数字，亮度、音量、窗帘开度用 0 到 100 的百分数，静音为 0，色温用 K。具体参数值（如 26、70、'cool'、true/false，无则空对象）"},
   "batch": false,
   "emotion": "必须是以下之一：中性 | 不满 | 害羞 | 请求 | 困惑 | 惊讶",
   "reply": "一句不超过 28 字的简短中文回复"
 }`
 
+// 家居指令和探针只需要简短 JSON，避免思考过程耗尽输出预算。
+func (c *LLMClient) thinkingMode() *typeOption {
+	if c.cfg.Model == DefaultLLMModel || c.cfg.Model == "deepseek-v4-pro" {
+		return &typeOption{Type: "disabled"}
+	}
+	return nil
+}
+
 type chatRequest struct {
+	Thinking       *typeOption   `json:"thinking,omitempty"`
 	Model          string        `json:"model"`
 	Messages       []chatMessage `json:"messages"`
-	ResponseFormat *respFormat   `json:"response_format,omitempty"`
+	ResponseFormat *typeOption   `json:"response_format,omitempty"`
 	MaxTokens      int           `json:"max_tokens,omitempty"`
 	Temperature    float64       `json:"temperature"`
 }
@@ -122,7 +135,7 @@ type chatMessage struct {
 	Content string `json:"content"`
 }
 
-type respFormat struct {
+type typeOption struct {
 	Type string `json:"type"`
 }
 
@@ -140,12 +153,42 @@ func (c *LLMClient) ParseUtterance(ctx context.Context, utterance string) (Parse
 }
 
 // ParseUtteranceWithHistory sends at most five user inputs total, including the
-// current utterance. Device inventory and command state remain local.
+// current utterance.
 func (c *LLMClient) ParseUtteranceWithHistory(ctx context.Context, history []string, utterance string) (ParsedIntent, error) {
+	return c.ParseUtteranceWithWhitelist(ctx, history, utterance, nil)
+}
+
+// ParseUtteranceWithWhitelist 在系统提示中附带当前实时设备白名单（仅 id/房间/名称/类型，不含任何凭据或 IP），
+// 让外部大模型能够结合语义精准判断目标设备，再由本地策略层二次校验白名单与参数安全边界。
+func (c *LLMClient) ParseUtteranceWithWhitelist(ctx context.Context, history []string, utterance string, devices []DeviceSnapshot) (ParsedIntent, error) {
 	if !c.Configured() {
 		return ParsedIntent{}, errors.New("LLM_NOT_CONFIGURED")
 	}
-	messages := []chatMessage{{Role: "system", Content: intentSystemPrompt}}
+	sysPrompt := intentSystemPrompt
+	if len(devices) > 0 {
+		var b strings.Builder
+		b.WriteString(intentSystemPrompt)
+		b.WriteString("\n\n当前户型可控设备白名单（仅可从以下 id 选择，严禁编造）：\n")
+		for _, d := range devices {
+			room := d.RoomName
+			if room == "" {
+				room = "未分区"
+			}
+			b.WriteString("- id=")
+			b.WriteString(d.ID)
+			b.WriteString(" | 房间=")
+			b.WriteString(room)
+			b.WriteString(" | 名称=")
+			b.WriteString(d.Name)
+			if d.TypeName != "" && d.TypeName != d.Name {
+				b.WriteString(" | 类型=")
+				b.WriteString(d.TypeName)
+			}
+			b.WriteByte('\n')
+		}
+		sysPrompt = b.String()
+	}
+	messages := []chatMessage{{Role: "system", Content: sysPrompt}}
 	if len(history) > 4 {
 		history = history[len(history)-4:]
 	}
@@ -156,9 +199,10 @@ func (c *LLMClient) ParseUtteranceWithHistory(ctx context.Context, history []str
 	}
 	messages = append(messages, chatMessage{Role: "user", Content: strings.TrimSpace(utterance)})
 	payload, err := json.Marshal(chatRequest{
+		Thinking:       c.thinkingMode(),
 		Model:          c.cfg.Model,
 		Messages:       messages,
-		ResponseFormat: &respFormat{Type: "json_object"},
+		ResponseFormat: &typeOption{Type: "json_object"},
 		MaxTokens:      320,
 		Temperature:    0.1,
 	})
@@ -219,6 +263,7 @@ func (c *LLMClient) Probe(ctx context.Context) ProbeResult {
 	}
 	start := time.Now()
 	payload, _ := json.Marshal(chatRequest{
+		Thinking:    c.thinkingMode(),
 		Model:       c.cfg.Model,
 		Messages:    []chatMessage{{Role: "user", Content: "ping, reply ok in json: {\"ok\":true}"}},
 		MaxTokens:   16,
@@ -243,7 +288,8 @@ func (c *LLMClient) Probe(ctx context.Context) ProbeResult {
 		}
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	elapsed = time.Since(start).Milliseconds()
 	if resp.StatusCode != http.StatusOK {
 		return ProbeResult{
 			OK:           false,
@@ -253,6 +299,10 @@ func (c *LLMClient) Probe(ctx context.Context) ProbeResult {
 			Model:        c.cfg.Model,
 			Detail:       fmt.Sprintf("服务返回 HTTP %d，请检查密钥或额度", resp.StatusCode),
 		}
+	}
+	var decoded chatResponse
+	if readErr != nil || json.Unmarshal(body, &decoded) != nil || len(decoded.Choices) == 0 || strings.TrimSpace(decoded.Choices[0].Message.Content) == "" {
+		return ProbeResult{Configured: true, Model: c.cfg.Model, StatusCode: resp.StatusCode, Milliseconds: elapsed, Detail: "模型未返回有效内容，请检查模型配置"}
 	}
 	return ProbeResult{
 		OK:           true,

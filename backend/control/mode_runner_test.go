@@ -4,12 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/control/controltest"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -71,19 +71,7 @@ func (c *countingCommandHandler) count() int {
 
 func openTestPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		if os.Getenv("CI") != "" {
-			t.Fatal("CI 上必须设置 TEST_DATABASE_URL")
-		}
-		t.Skip("未设置 TEST_DATABASE_URL，跳过需要数据库的测试")
-	}
-	pool, err := pgxpool.New(context.Background(), dsn)
-	if err != nil {
-		t.Fatalf("连接数据库失败: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	return pool
+	return controltest.Open(t)
 }
 
 func TestModeRunnerActionDelayAndIdempotentAdvance(t *testing.T) {
@@ -97,7 +85,7 @@ func TestModeRunnerActionDelayAndIdempotentAdvance(t *testing.T) {
 	leaveModeID := uuid.MustParse("00000000-0000-4000-8000-000000000502")
 	adminID := uuid.MustParse("00000000-0000-4000-8000-000000000001")
 
-	detail, err := runner.Start(context.Background(), leaveModeID, adminID, "manual")
+	detail, err := runner.StartWithRequest(context.Background(), leaveModeID, adminID, "manual", control.StartRequest{RequestID: uuid.New(), ConfirmHousehold: true})
 	if err != nil {
 		t.Fatalf("Start 失败: %v", err)
 	}
@@ -150,7 +138,7 @@ func TestModeRunnerCancelDuringDelay(t *testing.T) {
 	leaveModeID := uuid.MustParse("00000000-0000-4000-8000-000000000502")
 	adminID := uuid.MustParse("00000000-0000-4000-8000-000000000001")
 
-	detail, err := runner.Start(context.Background(), leaveModeID, adminID, "manual")
+	detail, err := runner.StartWithRequest(context.Background(), leaveModeID, adminID, "manual", control.StartRequest{RequestID: uuid.New(), ConfirmHousehold: true})
 	if err != nil {
 		t.Fatalf("Start 失败: %v", err)
 	}
@@ -186,10 +174,14 @@ func TestModeRunnerAdvanceSkipsAlreadyCompletedNode(t *testing.T) {
 	q := storegen.New(pool)
 	leaveModeID := uuid.MustParse("00000000-0000-4000-8000-000000000502")
 	adminID := uuid.MustParse("00000000-0000-4000-8000-000000000001")
-	mode, err := runner.GetMode(context.Background(), leaveModeID)
+	// Use a real admission snapshot. A bare mode definition does not prove
+	// which device bindings were authorized when a run started.
+	origin := control.NewModeRunner(pool, cmdInner, nil)
+	original, err := origin.StartWithRequest(context.Background(), leaveModeID, adminID, "manual", control.StartRequest{ConfirmHousehold: true})
 	if err != nil {
-		t.Fatalf("GetMode 失败: %v", err)
+		t.Fatalf("StartWithRequest 失败: %v", err)
 	}
+	waitRunDone(t, origin, uuid.UUID(original.Run.ID.Bytes), 5*time.Second)
 
 	runID := uuid.New()
 	now := time.Now()
@@ -197,7 +189,7 @@ func TestModeRunnerAdvanceSkipsAlreadyCompletedNode(t *testing.T) {
 		ID:                 pgtype.UUID{Bytes: runID, Valid: true},
 		ModeID:             pgtype.UUID{Bytes: leaveModeID, Valid: true},
 		Status:             control.RunStatusRunning,
-		DefinitionSnapshot: mode.Definition,
+		DefinitionSnapshot: original.Run.DefinitionSnapshot,
 		TriggeredBy:        pgtype.UUID{Bytes: adminID, Valid: true},
 		Source:             "manual",
 		StartedAt:          pgtype.Timestamptz{Time: now, Valid: true},
@@ -524,11 +516,21 @@ func TestModeRunnerOfflineContinueAbortAndDeletedItem(t *testing.T) {
 	}
 }
 
+func TestModeRunnerTimeoutBeforeFirstRead(t *testing.T) {
+	// 让启动后的上下文在读取执行快照前到期，不能遗留 running 和 pending。
+	checkModeTimeout(t, time.Nanosecond)
+}
+
 func TestModeRunnerTimeoutTerminatesRemainingSteps(t *testing.T) {
+	checkModeTimeout(t, 120*time.Millisecond)
+}
+
+func checkModeTimeout(t *testing.T, timeout time.Duration) {
+	t.Helper()
 	pool := openTestPool(t)
 	cmdHandler := control.NewCommandHandler(pool, device.NewSimulatorAdapter(5*time.Millisecond, 0), time.Second)
 	runner := control.NewModeRunner(pool, cmdHandler, nil)
-	runner.SetMaxRunDuration(120 * time.Millisecond)
+	runner.SetMaxRunDuration(timeout)
 
 	lightID := uuid.MustParse("00000000-0000-4000-8000-000000000301")
 	adminID := uuid.MustParse("00000000-0000-4000-8000-000000000001")
@@ -545,7 +547,7 @@ func TestModeRunnerTimeoutTerminatesRemainingSteps(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start 失败: %v", err)
 	}
-	// 超时本身是 120ms；`go test ./...` 并行跑其它包时 DB/CPU 负载会把落库推后，
+	// `go test ./...` 并行跑其它包时 DB/CPU 负载会把落库推后，
 	// 这里只等任务结束再断言，不限制它必须在 5s 内完成。
 	final := waitRunDone(t, runner, uuid.UUID(detail.Run.ID.Bytes), 15*time.Second)
 	if final.Run.Status != control.RunStatusFailed {

@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device"
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 )
 
 // ProbeOutcome 是控制层对外的连接探测视图（隔离接口层与设备层）。
@@ -30,7 +31,10 @@ func (h *Handler) Probe(ctx context.Context, driver string, binding map[string]a
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, h.timeout)
 	defer cancel()
-	result, err := prober.Probe(probeCtx, driver, device.Binding(binding))
+	if err := h.verifyDiagnosticBinding(probeCtx, driver, binding); err != nil {
+		return ProbeOutcome{}, err
+	}
+	result, err := prober.Probe(probeCtx, driver, scopedBinding(binding, store.HouseholdFrom(ctx)))
 	if err != nil {
 		return ProbeOutcome{}, mapProbeError(err)
 	}
@@ -45,7 +49,10 @@ func (h *Handler) Pair(ctx context.Context, driver string, binding map[string]an
 	}
 	pairCtx, cancel := context.WithTimeout(ctx, h.timeout)
 	defer cancel()
-	result, err := pairer.Pair(pairCtx, driver, device.Binding(binding), setupCode)
+	if err := h.verifyDiagnosticBinding(pairCtx, driver, binding); err != nil {
+		return ProbeOutcome{}, err
+	}
+	result, err := pairer.Pair(pairCtx, driver, scopedBinding(binding, store.HouseholdFrom(ctx)), setupCode)
 	if err != nil {
 		return ProbeOutcome{}, mapProbeError(err)
 	}

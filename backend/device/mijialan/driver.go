@@ -76,6 +76,28 @@ func (d *Driver) Open(_ context.Context, binding device.Binding) (device.Adapter
 	return NewAdapter(transport), nil
 }
 
+// PollState 实现 device.StatePoller：向米家台灯发送空命令触发只读 get_prop，
+// 用于定时同步物理开关或米家 App 侧的状态变化。
+func (d *Driver) PollState(ctx context.Context, binding device.Binding) (map[string]any, error) {
+	if err := validateProbeBinding(binding); err != nil {
+		return nil, err
+	}
+	transport := d.newTransport(binding)
+	if transport == nil {
+		return nil, errors.New("mijia-lan 传输未初始化")
+	}
+	defer func() { _ = transport.Close() }()
+	state, err := transport.Send(ctx, Command{})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"on":         state.Power,
+		"brightness": state.Brightness,
+		"color_temp": state.ColorTemp,
+	}, nil
+}
+
 func (d *Driver) Close() error { return nil }
 
 // validateProbeBinding 在通用绑定校验之外要求接入向导的三个必填项。

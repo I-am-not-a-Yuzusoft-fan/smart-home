@@ -3,132 +3,168 @@ package control
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	storegen "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store/gen"
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 )
 
 type SensorReporter struct {
 	pool        *pgxpool.Pool
 	broadcaster Broadcaster
 
-	// mu 保护 simulatedAt：5 秒上报 goroutine 与 HTTP tick handler 会并发访问。
-	mu          sync.Mutex
+	// Optional fixed clock for the deterministic curve tests.
 	simulatedAt time.Time
 }
 
 func NewSensorReporter(pool *pgxpool.Pool, broadcaster Broadcaster) *SensorReporter {
-	return &SensorReporter{pool: pool, broadcaster: broadcaster, simulatedAt: time.Now()}
+	return &SensorReporter{pool: pool, broadcaster: broadcaster}
 }
 
 func (r *SensorReporter) Report(ctx context.Context) error {
-	return r.apply(ctx, r.now())
+	rows, err := r.pool.Query(ctx, `SELECT DISTINCT i.household_id FROM item i JOIN item_type t ON i.type_key=t.key
+ WHERE t.driver='simulator' AND i.type_key IN ('sensor_th','sensor_lux','sensor_pir')`)
+	if err != nil {
+		return err
+	}
+	homes, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+	if err != nil {
+		return err
+	}
+	var failures error
+	for _, hh := range homes {
+		if err := r.Refresh(store.WithHousehold(ctx, hh)); err != nil {
+			failures = errors.Join(failures, err)
+		}
+	}
+	return failures
+}
+
+func (r *SensorReporter) Refresh(ctx context.Context) error {
+	_, err := r.apply(ctx, 0)
+	return err
 }
 
 func (r *SensorReporter) Advance(ctx context.Context, minutes int) (time.Time, error) {
-	r.mu.Lock()
-	r.simulatedAt = r.simulatedAt.Add(time.Duration(minutes) * time.Minute)
-	simTime := r.simulatedAt
-	r.mu.Unlock()
-	err := r.apply(ctx, simTime)
-	return simTime, err
+	if minutes < 1 || minutes > 1440 {
+		return time.Time{}, errors.New("仿真时长超出范围")
+	}
+	return r.apply(ctx, minutes)
 }
 
-// now 是模拟时钟的读入口；所有派生量都必须通过它取时间。
 func (r *SensorReporter) now() time.Time {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	if r.simulatedAt.IsZero() {
+		return time.Now()
+	}
 	return r.simulatedAt
 }
 
-func (r *SensorReporter) apply(ctx context.Context, simTime time.Time) error {
-	now := time.Now()
-	q := storegen.New(r.pool)
-	items, err := q.ListItems(ctx, storegen.ListItemsParams{})
-	if err != nil {
-		return err
-	}
+type simulatedItem struct {
+	ID   uuid.UUID
+	Kind string
+}
 
-	updates := make([]sensorUpdate, 0)
-	for _, item := range items {
-		switch item.TypeKey {
-		case "sensor_th":
-			// 日内正弦：9 点 25℃，15 点 28℃，凌晨 3 点 22℃；每小时约 0.8℃，
-			// 这样 tick 一小时在任一时段都能看出变化（旧实现按「当天第几分钟」线性衰减，白天会饱和）。
-			temp := math.Round(dailyCurveAt(simTime, 25, 3)*10) / 10
-			humidity := math.Round(dailyCurveAt(simTime, 55, -12)*10) / 10
-			updates = append(updates,
-				sensorUpdate{itemID: uuid.UUID(item.ID.Bytes), key: "temperature", value: temp},
-				sensorUpdate{itemID: uuid.UUID(item.ID.Bytes), key: "humidity", value: humidity},
-			)
-		case "sensor_lux":
-			updates = append(updates, sensorUpdate{itemID: uuid.UUID(item.ID.Bytes), key: "illuminance", value: illuminanceAt(simTime)})
-		case "sensor_pir":
-			updates = append(updates, sensorUpdate{itemID: uuid.UUID(item.ID.Bytes), key: "occupied", value: occupiedWindowAt(simTime)})
-		}
-	}
-
+func (r *SensorReporter) apply(ctx context.Context, minutes int) (time.Time, error) {
+	hh := store.HouseholdFrom(ctx)
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	txq := q.WithTx(tx)
-	for _, update := range updates {
-		value, _ := json.Marshal(update.value)
-		same := false
-		current, err := txq.GetState(ctx, storegen.GetStateParams{
-			ItemID: pgUUID(update.itemID), CapabilityKey: update.key,
-		})
-		if err == nil {
-			var old any
-			if json.Unmarshal(current.Value, &old) == nil {
-				same = jsonEqual(old, update.value)
-			}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, "INSERT INTO simulation_clock(household_id) VALUES($1) ON CONFLICT DO NOTHING", hh); err != nil {
+		return time.Time{}, err
+	}
+	var offset int64
+	var zone string
+	if err = tx.QueryRow(ctx, `SELECT c.offset_minutes,h.time_zone FROM simulation_clock c JOIN household h ON h.id=c.household_id
+  WHERE h.id=$1 FOR UPDATE OF c`, hh).Scan(&offset, &zone); err != nil {
+		return time.Time{}, err
+	}
+	if minutes != 0 {
+		offset += int64(minutes)
+		if _, err = tx.Exec(ctx, "UPDATE simulation_clock SET offset_minutes=$2 WHERE household_id=$1", hh, offset); err != nil {
+			return time.Time{}, err
 		}
-		// 即使读数没变也要刷新 updated_at：否则「最近更新时间」会一直停在首次上报，
-		// 前端的陈旧提示会把稳定的传感器误判成掉线。
-		if err := txq.UpsertState(ctx, storegen.UpsertStateParams{
-			ItemID: pgUUID(update.itemID), CapabilityKey: update.key,
-			Value: value, Source: "device", UpdatedAt: pgTime(now),
-		}); err != nil {
-			return err
+	}
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		return time.Time{}, err
+	}
+	simTime := r.now().In(loc).Add(time.Duration(offset) * time.Minute)
+	rows, err := tx.Query(ctx, `SELECT i.id,i.type_key FROM item i JOIN item_type t ON t.key=i.type_key
+ WHERE i.household_id=$1 AND t.driver='simulator' AND i.type_key IN ('sensor_th','sensor_lux','sensor_pir') ORDER BY i.id FOR SHARE OF i`, hh)
+	if err != nil {
+		return time.Time{}, err
+	}
+	sensors, err := pgx.CollectRows(rows, pgx.RowToStructByPos[simulatedItem])
+	if err != nil {
+		return time.Time{}, err
+	}
+	var updates []sensorUpdate
+	now := time.Now()
+	for _, sensor := range sensors {
+		if _, err = tx.Exec(ctx, "INSERT INTO control_device(item_id) VALUES($1) ON CONFLICT DO NOTHING", sensor.ID); err != nil {
+			return time.Time{}, err
 		}
-		if same {
+		var override *bool
+		var fresh bool
+		if err = tx.QueryRow(ctx, `SELECT CASE WHEN simulated_until>clock_timestamp() THEN simulated_occupied END,
+   coalesce(last_read_at>clock_timestamp()-interval '25 seconds',false) AND (simulated_until IS NULL OR simulated_until>clock_timestamp())
+   FROM control_device WHERE item_id=$1 FOR UPDATE`, sensor.ID).Scan(&override, &fresh); err != nil {
+			return time.Time{}, err
+		}
+		if fresh && minutes == 0 {
 			continue
 		}
-		if err := txq.InsertHistory(ctx, storegen.InsertHistoryParams{
-			ItemID: pgUUID(update.itemID), CapabilityKey: update.key,
-			Value: value, Source: "device", RecordedAt: pgTime(now),
-		}); err != nil {
-			return err
+		if sensor.Kind == "sensor_pir" && override == nil {
+			if _, err = tx.Exec(ctx, "UPDATE control_device SET simulated_until=NULL,simulated_occupied=NULL WHERE item_id=$1 AND simulated_until IS NOT NULL", sensor.ID); err != nil {
+				return time.Time{}, err
+			}
+		}
+		emit := func(k string, v any) {
+			updates = append(updates, sensorUpdate{householdID: hh, itemID: sensor.ID, key: k, value: v})
+		}
+		switch sensor.Kind {
+		case "sensor_th":
+			emit("temperature", math.Round(dailyCurveAt(simTime, 25, 3)*10)/10)
+			emit("humidity", math.Round(dailyCurveAt(simTime, 55, -12)*10)/10)
+		case "sensor_lux":
+			emit("illuminance", illuminanceAt(simTime))
+		case "sensor_pir":
+			occupied := occupiedWindowAt(simTime)
+			if override != nil {
+				occupied = *override
+			}
+			emit("occupied", occupied)
 		}
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return err
+	for _, u := range updates {
+		value, _ := json.Marshal(u.value)
+		if err = writeObservation(ctx, tx, u.itemID, u.key, value, "device", now); err != nil {
+			return time.Time{}, err
+		}
 	}
-	// 读数未变时不写 state_history（只存变化），但仍推送刷新后的 ts 给前端，
-	// 否则前端 liveStates 的 ts 超过 60 秒不刷新会把所有稳定传感器误判为不可用。
+	if err = tx.Commit(ctx); err != nil {
+		return time.Time{}, err
+	}
 	if r.broadcaster != nil {
-		for _, update := range updates {
-			r.broadcaster.Broadcast(StateMessage{
-				ItemID: update.itemID, CapabilityKey: update.key,
-				Value: update.value, Source: "device", UpdatedAt: now,
-			})
+		for _, u := range updates {
+			r.broadcaster.Broadcast(StateMessage{HouseholdID: u.householdID, ItemID: u.itemID, CapabilityKey: u.key, Value: u.value, Source: "device", UpdatedAt: now})
 		}
 	}
-	return nil
+	return simTime, nil
 }
 
 type sensorUpdate struct {
-	itemID uuid.UUID
-	key    string
-	value  any
+	householdID uuid.UUID
+	itemID      uuid.UUID
+	key         string
+	value       any
 }
 
 func hourOfDayAt(t time.Time) float64 {
@@ -169,10 +205,4 @@ func (r *SensorReporter) simulatedHour() int {
 
 func (r *SensorReporter) occupiedWindow() bool {
 	return occupiedWindowAt(r.now())
-}
-
-func jsonEqual(a, b any) bool {
-	av, _ := json.Marshal(a)
-	bv, _ := json.Marshal(b)
-	return string(av) == string(bv)
 }

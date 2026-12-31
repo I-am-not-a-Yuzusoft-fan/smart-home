@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 	storegen "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store/gen"
 )
 
@@ -31,7 +32,10 @@ func (p *PGItemTypes) ListItemTypes(ctx context.Context) ([]ItemType, error) {
 	}
 	out := make([]ItemType, 0, len(rows))
 	for _, row := range rows {
-		typ, err := itemTypeFromRow(row.Key, row.Kind, row.Name, row.Icons, row.DefaultWidth, row.DefaultDepth, row.Mount, row.Capabilities, row.CapabilitiesVersion, row.Driver)
+		if store.PublicTypeKey(ctx, row.Key) == "" {
+			continue
+		}
+		typ, err := itemTypeFromRow(store.PublicTypeKey(ctx, row.Key), row.Kind, row.Name, row.Icons, row.DefaultWidth, row.DefaultDepth, row.Mount, row.Capabilities, row.CapabilitiesVersion, row.Driver)
 		if err != nil {
 			return nil, err
 		}
@@ -41,14 +45,14 @@ func (p *PGItemTypes) ListItemTypes(ctx context.Context) ([]ItemType, error) {
 }
 
 func (p *PGItemTypes) GetItemType(ctx context.Context, key string) (ItemType, error) {
-	row, err := p.queries.GetItemType(ctx, key)
+	row, err := p.queries.GetItemType(ctx, store.StoredTypeKey(ctx, key))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ItemType{}, ErrItemTypeNotFound
 	}
 	if err != nil {
 		return ItemType{}, err
 	}
-	return itemTypeFromRow(row.Key, row.Kind, row.Name, row.Icons, row.DefaultWidth, row.DefaultDepth, row.Mount, row.Capabilities, row.CapabilitiesVersion, row.Driver)
+	return itemTypeFromRow(store.PublicTypeKey(ctx, row.Key), row.Kind, row.Name, row.Icons, row.DefaultWidth, row.DefaultDepth, row.Mount, row.Capabilities, row.CapabilitiesVersion, row.Driver)
 }
 
 func (p *PGItemTypes) CreateItemType(ctx context.Context, in ItemType) (ItemType, error) {
@@ -57,7 +61,7 @@ func (p *PGItemTypes) CreateItemType(ctx context.Context, in ItemType) (ItemType
 		return ItemType{}, err
 	}
 	row, err := p.queries.InsertItemType(ctx, storegen.InsertItemTypeParams{
-		Key:          in.Key,
+		Key:          store.StoredTypeKey(ctx, in.Key),
 		Kind:         in.Kind,
 		Name:         in.Name,
 		Icons:        toPGText(in.Icons),
@@ -74,7 +78,7 @@ func (p *PGItemTypes) CreateItemType(ctx context.Context, in ItemType) (ItemType
 		}
 		return ItemType{}, err
 	}
-	return itemTypeFromRow(row.Key, row.Kind, row.Name, row.Icons, row.DefaultWidth, row.DefaultDepth, row.Mount, row.Capabilities, row.CapabilitiesVersion, row.Driver)
+	return itemTypeFromRow(store.PublicTypeKey(ctx, row.Key), row.Kind, row.Name, row.Icons, row.DefaultWidth, row.DefaultDepth, row.Mount, row.Capabilities, row.CapabilitiesVersion, row.Driver)
 }
 
 func (p *PGItemTypes) UpdateItemType(ctx context.Context, key string, patch ItemTypePatch) (ItemType, error) {
@@ -87,7 +91,7 @@ func (p *PGItemTypes) UpdateItemType(ctx context.Context, key string, patch Item
 		capabilities = encoded
 	}
 	row, err := p.queries.UpdateItemType(ctx, storegen.UpdateItemTypeParams{
-		Key:             key,
+		Key:             store.StoredTypeKey(ctx, key),
 		NameSet:         patch.NameSet,
 		Name:            patch.Name,
 		IconsSet:        patch.IconsSet,
@@ -114,11 +118,11 @@ func (p *PGItemTypes) UpdateItemType(ctx context.Context, key string, patch Item
 	if err != nil {
 		return ItemType{}, err
 	}
-	return itemTypeFromRow(row.Key, row.Kind, row.Name, row.Icons, row.DefaultWidth, row.DefaultDepth, row.Mount, row.Capabilities, row.CapabilitiesVersion, row.Driver)
+	return itemTypeFromRow(store.PublicTypeKey(ctx, row.Key), row.Kind, row.Name, row.Icons, row.DefaultWidth, row.DefaultDepth, row.Mount, row.Capabilities, row.CapabilitiesVersion, row.Driver)
 }
 
 func (p *PGItemTypes) DeleteItemType(ctx context.Context, key string) (int64, error) {
-	deleted, err := p.queries.DeleteItemType(ctx, key)
+	deleted, err := p.queries.DeleteItemType(ctx, store.StoredTypeKey(ctx, key))
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23503" {
 		return 0, ErrItemTypeInUse
@@ -127,7 +131,7 @@ func (p *PGItemTypes) DeleteItemType(ctx context.Context, key string) (int64, er
 }
 
 func (p *PGItemTypes) CountItemsByType(ctx context.Context, key string) (int64, error) {
-	return p.queries.CountItemsByType(ctx, key)
+	return p.queries.CountItemsByType(ctx, store.StoredTypeKey(ctx, key))
 }
 
 func itemTypeFromRow(key, kind, name string, icons pgtype.Text, width, depth float64, mount string, rawCapabilities json.RawMessage, version int32, driver pgtype.Text) (ItemType, error) {
@@ -169,7 +173,7 @@ func fromPGText(v pgtype.Text) *string {
 // CountStateRowsForKey 统计某个类型下、某个能力 key 已有的状态行数。
 func (p *PGItemTypes) CountStateRowsForKey(ctx context.Context, typeKey, capabilityKey string) (int64, error) {
 	return p.queries.CountStateRowsForKey(ctx, storegen.CountStateRowsForKeyParams{
-		TypeKey:       typeKey,
+		TypeKey:       store.StoredTypeKey(ctx, typeKey),
 		CapabilityKey: capabilityKey,
 	})
 }

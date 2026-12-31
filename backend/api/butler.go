@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -235,16 +236,24 @@ func (b *butlerSessionStore) updateContext(userID uuid.UUID, conversationID stri
 
 // ProbeButler 非破坏性检测外部 LLM（DeepSeek / OpenAI 兼容）连通性。
 func (s *Server) ProbeButler(w http.ResponseWriter, r *http.Request) {
-	if s.llm == nil {
+	llm, _, err := s.modelFor(r)
+	if err != nil {
+		writeError(w, 500, gen.INTERNAL, "无法读取模型配置，请重新保存或清除")
+		return
+	}
+	if llm == nil {
 		writeJSON(w, http.StatusOK, policy.ProbeResult{
 			OK:         false,
 			Configured: false,
-			Model:      "deepseek-chat",
+			Model:      policy.DefaultLLMModel,
 			Detail:     "未启用外部 LLM 客户端，当前自动使用本地关键词降级解析器",
 		})
 		return
 	}
-	res := s.llm.Probe(r.Context())
+	if llm.Configured() && !s.externalBudget(w, r) {
+		return
+	}
+	res := llm.Probe(r.Context())
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -257,7 +266,7 @@ type butlerParseRequest struct {
 }
 
 // ParseButler 解析当前自然语言输入并完成本地白名单校验、指代消解、歧义反问与高危判定。
-// 遵循 SRS §4.5–4.6：只有显式授权后才向 LLM 发送最近五条会话输入；户型与设备数据只留在本机。
+// 逐句同意后仅发送本句和可见设备的临时代号、名称、类型名与房间名。澄清与受限账号仅在本服务解析。
 func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 	var req butlerParseRequest
 	if !decodeJSONBody(w, r, &req) {
@@ -287,40 +296,60 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "conversationId 无效")
 		return
 	}
-	// 桌面操作不能借用“打开”“删除”等家居动词，也不写入后续指代上下文。
-	if policy.IsDesktopRequest(utterance) {
+	devices, err := s.getButlerWhitelist(r.Context())
+	if err != nil {
+		s.log.ErrorContext(r.Context(), "构建管家设备白名单失败", "err", err)
+		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "读取本地设备列表失败")
+		return
+	}
+
+	conversationID = scopedConversation(r.Context(), acct, conversationID)
+	if ambiguousRooms(utterance, devices) {
+		writeJSON(w, 200, noActions("clarify", "涉及多个房间或重名房间，请只选一个目标，必要时在设备面板逐项核对。"))
+		return
+	}
+	if answer, ok := s.temperatureQuery(r.Context(), utterance, devices, acct); ok {
+		writeJSON(w, 200, answer)
+		return
+	}
+	single, exactSwitch := singleNamedSwitch(utterance, devices)
+	if !exactSwitch && needsClarification(utterance) {
+		writeJSON(w, 200, noActions("clarify", "请直接说出房间、设备和一个要执行的动作。排除、否定、疑问、延时和当前位置都需要先明确范围。"))
+		return
+	}
+	// 桌面操作不能借用“打开”“删除”等家居动词，也不写入后续指代上下文；结合实时白名单放行自定义设备名。
+	if policy.IsDesktopRequestWithDevices(utterance, devices) {
 		writeJSON(w, http.StatusOK, policy.IntentResolution{
 			Status: "rejected", Source: "keyword-fallback", Emotion: policy.EmotionConfused,
 			Actions: []policy.PlannedAction{}, Reply: "我只能控制智能家居设备和场景，无法操作电脑或应用。",
 		})
 		return
 	}
-	externalConsent := req.AllowExternalLLM && !req.ForceFallback
+	externalConsent := !exactSwitch && req.AllowExternalLLM && !req.ForceFallback && !acct.Policy.Restricted && strings.TrimSpace(req.ClarifyItemID) == ""
 	defer s.butlerSessions.appendTurn(userID, conversationID, utterance, externalConsent)
 
-	devices, err := s.buildDeviceSnapshots(r.Context())
-	if err != nil {
-		s.log.ErrorContext(r.Context(), "构建管家设备快照失败", "err", err)
-		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "读取本地设备列表失败")
-		return
-	}
-
-	var parsed policy.ParsedIntent
+	parsed := single
 	source := "keyword-fallback"
-	parsedOK := false
+	parsedOK := exactSwitch
 
-	if req.AllowExternalLLM && !req.ForceFallback && s.llm != nil && s.llm.Configured() {
-		if p, err := s.llm.ParseUtteranceWithHistory(r.Context(), s.butlerSessions.historyForExternalLLM(userID, conversationID), utterance); err == nil {
-			parsed = p
-			source = "deepseek"
-			parsedOK = true
-		} else {
-			s.log.InfoContext(r.Context(), "外部 LLM 解析失败，已自动降级至本地关键词解析", "err", err)
+	if externalConsent {
+		llm, _, _ := s.modelFor(r)
+		if llm.Configured() {
+			if !s.externalBudget(w, r) {
+				return
+			}
+			if p, err := privateIntent(r.Context(), llm, utterance, devices); err == nil {
+				parsed = p
+				source = "deepseek"
+				parsedOK = true
+			} else {
+				s.log.InfoContext(r.Context(), "外部 LLM 解析失败，已自动降级至本地关键词解析")
+			}
 		}
 	}
 
 	if !parsedOK {
-		if p, ok := policy.KeywordParse(utterance); ok {
+		if p, ok := policy.KeywordParseWithDevices(utterance, devices); ok {
 			parsed = p
 			source = "keyword-fallback"
 			parsedOK = true
@@ -337,6 +366,8 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 			Examples: []string{
 				"把客厅空调调到 26 度",
 				"打开客厅主灯",
+				"书房台灯亮度调到 70%",
+				"客厅电视音量调到 32%",
 				"把卧室窗帘拉上",
 			},
 		})
@@ -345,23 +376,46 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 
 	// 若用户从歧义候选列表点选了明确设备，缩小本地匹配集到该单台设备
 	targetDevices := devices
-	if cid := strings.TrimSpace(req.ClarifyItemID); cid != "" {
-		filtered := make([]policy.DeviceSnapshot, 0, 1)
+	if s.db() != nil && parsed.Room != "" && parsed.Room != "__THIS_ROOM__" {
+		targetDevices = nil
 		for _, d := range devices {
+			if d.RoomName == parsed.Room {
+				targetDevices = append(targetDevices, d)
+			}
+		}
+		if len(targetDevices) == 0 {
+			writeJSON(w, 200, noActions("clarify", "未匹配到这个房间中的授权设备，请核对房间名称。"))
+			return
+		}
+	}
+	if cid := strings.TrimSpace(req.ClarifyItemID); cid != "" {
+		if exactSwitch && cid != single.ItemIDs[0] {
+			writeJSON(w, 200, noActions("clarify", "限定名称与所选设备不一致，请重新核对。"))
+			return
+		}
+		filtered := make([]policy.DeviceSnapshot, 0, 1)
+		for _, d := range targetDevices {
 			if d.ID == cid {
+				parsed.ItemIDs = nil
 				filtered = append(filtered, d)
 				parsed.Room = d.RoomName
 				parsed.Device = d.Name
 				break
 			}
 		}
-		if len(filtered) > 0 {
-			targetDevices = filtered
+		if len(filtered) == 0 {
+			writeJSON(w, 200, noActions("clarify", "所选设备已变化，请重新选择。"))
+			return
 		}
+		targetDevices = filtered
 	}
 
 	userCtx := s.butlerSessions.get(userID, conversationID)
 	if parsed.Action == "delete" {
+		if s.db() != nil || !s.options.Demo {
+			writeJSON(w, 200, noActions("rejected", "请管理员在设备或场景页面逐项核对后删除。"))
+			return
+		}
 		if acct.Role != "admin" {
 			writeJSON(w, http.StatusOK, policy.IntentResolution{
 				Status:  "rejected",
@@ -403,18 +457,8 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, policy.IntentResolution{Status: "confirm", Source: source, Intent: parsed, Actions: []policy.PlannedAction{}, HighRisk: true, HighRiskReason: "删除场景不可撤销，请再次确认。", Emotion: policy.EmotionSurprised, Reply: "即将删除「" + matchName + "」场景。确认后立即执行。", DangerousOperation: &policy.DangerousOperation{Token: token, Target: matchName + "场景", Count: 1}})
 			return
 		}
-		matches := make([]policy.DeviceSnapshot, 0)
 		wantRoom := strings.TrimSpace(parsed.Room)
-		for _, device := range targetDevices {
-			if wantRoom != "" && device.RoomName != wantRoom {
-				continue
-			}
-			if parsed.Batch && wantRoom != "" {
-				matches = append(matches, device)
-			} else if parsed.Device != "" && strings.Contains(strings.ToLower(device.Name), strings.ToLower(parsed.Device)) {
-				matches = append(matches, device)
-			}
-		}
+		matches := policy.MatchDevices(targetDevices, wantRoom, parsed.Device, parsed.Batch)
 		if len(matches) == 0 || (!parsed.Batch && len(matches) != 1) {
 			resolution := policy.ResolveIntent(parsed, source, targetDevices, userCtx)
 			writeJSON(w, http.StatusOK, resolution)
@@ -440,6 +484,24 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resolution := policy.ResolveIntent(parsed, source, targetDevices, userCtx)
+	if exactSwitch {
+		if resolution.Status != "confirm" || len(resolution.Actions) != 1 || resolution.Actions[0].ItemID != single.ItemIDs[0] || resolution.Actions[0].CapabilityKey != "on" || resolution.Actions[0].Value != (single.Action == "turn_on") {
+			writeJSON(w, 200, noActions("clarify", "无法确认唯一设备，请在面板核对。"))
+			return
+		}
+		resolution.Reply += " 本次仅操作所列一台设备，其他设备保持原状。"
+	}
+	if resolution.Status != "confirm" {
+		resolution.Actions = []policy.PlannedAction{}
+	}
+	if s.db() != nil && len(resolution.Actions) > 0 {
+		token, err := s.stageActions(r.Context(), acct, resolution.Actions, conversationID)
+		if err != nil {
+			writeJSON(w, 200, noActions("rejected", "请核对房间、设备状态及当前权限，单次最多 12 台。门锁和插座请由管理员在设备面板确认。"))
+			return
+		}
+		resolution.ConfirmationToken = token
+	}
 	writeJSON(w, http.StatusOK, resolution)
 }
 
@@ -450,6 +512,7 @@ type butlerExecuteAction struct {
 }
 
 type butlerExecuteRequest struct {
+	ConfirmationToken string                `json:"confirmationToken,omitempty"`
 	Actions           []butlerExecuteAction `json:"actions"`
 	ConfirmedHighRisk bool                  `json:"confirmedHighRisk,omitempty"`
 	ConversationID    string                `json:"conversationId"`
@@ -491,7 +554,12 @@ func (s *Server) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "conversationId 无效")
 		return
 	}
+	conversationID = scopedConversation(r.Context(), acct, conversationID)
 	if strings.TrimSpace(req.DeleteToken) != "" {
+		if s.db() != nil || !s.options.Demo {
+			writeError(w, 403, gen.FORBIDDEN, "请在管理页面核对后删除")
+			return
+		}
 		if !req.ConfirmedHighRisk {
 			writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "删除操作必须经过二次确认")
 			return
@@ -523,6 +591,7 @@ func (s *Server) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusConflict, gen.CONFLICT, "设备已变化，删除未能完成；未删除任何设备")
 				return
 			}
+			s.invalidateButlerWhitelist()
 			deleted += int(n)
 		}
 		reply := fmt.Sprintf("已删除%s（%d 个设备）。", op.target, deleted)
@@ -545,9 +614,18 @@ func (s *Server) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var reviewed []previewState
+	if s.db() != nil {
+		var err error
+		reviewed, err = s.consumeActions(r.Context(), acct, req, conversationID)
+		if err != nil {
+			writeError(w, 409, gen.CONFLICT, errPreview.Error())
+			return
+		}
+	}
 	// 预先读取设备名称与房间名，用于执行成功后更新指代上下文
 	devByID := make(map[string]policy.DeviceSnapshot)
-	if snaps, err := s.buildDeviceSnapshots(r.Context()); err == nil {
+	if snaps, err := s.getButlerWhitelist(r.Context()); err == nil {
 		for _, d := range snaps {
 			devByID[d.ID] = d
 		}
@@ -557,7 +635,19 @@ func (s *Server) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 	okCount := 0
 	var lastSuccess policy.SessionContext
 
-	for _, act := range req.Actions {
+	for i, act := range req.Actions {
+		var expected *time.Time
+		var check func(context.Context) error
+		if reviewed != nil {
+			check = func(ctx context.Context) error {
+				_, fresh, err := s.previewState(ctx, acct, []butlerExecuteAction{act}, conversationID)
+				if err != nil || len(fresh) != 1 || !reflect.DeepEqual(fresh[0], reviewed[i]) {
+					return &control.CommandError{Code: "CONFLICT", Message: "确认后的设备或权限已变化，请重新核对"}
+				}
+				return nil
+			}
+			expected = &reviewed[i].UpdatedAt
+		}
 		itemUUID, err := uuid.Parse(act.ItemID)
 		if err != nil {
 			results = append(results, butlerExecuteItemResult{
@@ -569,11 +659,15 @@ func (s *Server) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		res, err := s.commands.Handle(r.Context(), control.Command{
-			RequestID:     uuid.New(),
-			ItemID:        itemUUID,
-			CapabilityKey: act.CapabilityKey,
-			Value:         act.Value,
-			CreatedBy:     userID,
+			RequestID:         uuid.New(),
+			Source:            "automation",
+			UserConfirmedAI:   true,
+			ExpectedUpdatedAt: expected,
+			BeforeDispatch:    check,
+			ItemID:            itemUUID,
+			CapabilityKey:     act.CapabilityKey,
+			Value:             act.Value,
+			CreatedBy:         userID,
 		})
 		if err != nil {
 			errMsg := "命令执行失败"
@@ -632,7 +726,11 @@ func (s *Server) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 	default:
 		resp.Status = "rejected"
 		resp.Emotion = policy.EmotionDispleased
-		resp.Reply = "本次指令未通过控制层校验，已全部拦截。"
+		if len(results) == 1 && results[0].Error != "" {
+			resp.Reply = "指令执行失败：" + results[0].Error
+		} else {
+			resp.Reply = "本次指令未通过控制层校验，已全部拦截。"
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -650,7 +748,13 @@ func (s *Server) ListButlerSuggestions(w http.ResponseWriter, r *http.Request) {
 	}
 	userID := uuid.UUID(acct.ID)
 
-	rows, err := s.butler.ListRecentOkCommands(r.Context(), 30)
+	var rows []itemstore.ButlerCommandRow
+	var err error
+	if db, ok := s.butler.(*itemstore.ButlerStore); ok {
+		rows, err = db.PersonalCommands(r.Context(), 30, userID)
+	} else {
+		rows, err = s.butler.ListRecentOkCommands(r.Context(), 30)
+	}
 	if err != nil {
 		s.log.ErrorContext(r.Context(), "读取习惯日志失败", "err", err)
 		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "读取操作记录失败")
@@ -675,6 +779,10 @@ func (s *Server) ListButlerSuggestions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	zone, err := time.LoadLocation(acct.TimeZone)
+	if err != nil || acct.TimeZone == "" {
+		zone = time.UTC
+	}
 	inputs := make([]policy.HabitLogInput, 0, len(rows))
 	for _, row := range rows {
 		itemIDStr := row.ItemID.String()
@@ -692,7 +800,7 @@ func (s *Server) ListButlerSuggestions(w http.ResponseWriter, r *http.Request) {
 			CapName:       capName,
 			Unit:          unit,
 			Target:        row.Target,
-			CreatedAt:     row.CreatedAt,
+			CreatedAt:     row.CreatedAt.In(zone),
 		})
 	}
 
@@ -744,6 +852,64 @@ func (s *Server) dismissButlerSuggestionKey(w http.ResponseWriter, r *http.Reque
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// butlerWhitelistCache 按家庭组隔离缓存当前户型的可控制设备白名单；
+// 任何家具/设备、类型模板或房间名发生变更时自动失效并在下次解析时重建。
+type butlerWhitelistCache struct {
+	mu      sync.RWMutex
+	version uint64
+	entries map[uuid.UUID][]policy.DeviceSnapshot
+}
+
+func newButlerWhitelistCache() *butlerWhitelistCache {
+	return &butlerWhitelistCache{
+		entries: make(map[uuid.UUID][]policy.DeviceSnapshot),
+	}
+}
+
+func (s *Server) invalidateButlerWhitelist() {
+	if s == nil || s.butlerWhitelist == nil {
+		return
+	}
+	s.butlerWhitelist.mu.Lock()
+	s.butlerWhitelist.version++
+	s.butlerWhitelist.entries = make(map[uuid.UUID][]policy.DeviceSnapshot)
+	s.butlerWhitelist.mu.Unlock()
+}
+
+func (s *Server) getButlerWhitelist(ctx context.Context) ([]policy.DeviceSnapshot, error) {
+	if s.db() != nil || itemstore.Restricted(ctx) || s.butlerWhitelist == nil {
+		return s.buildDeviceSnapshots(ctx)
+	}
+	hhID := itemstore.HouseholdFrom(ctx)
+	s.butlerWhitelist.mu.RLock()
+	if cached, ok := s.butlerWhitelist.entries[hhID]; ok {
+		out := make([]policy.DeviceSnapshot, len(cached))
+		copy(out, cached)
+		s.butlerWhitelist.mu.RUnlock()
+		return out, nil
+	}
+	versionBefore := s.butlerWhitelist.version
+	s.butlerWhitelist.mu.RUnlock()
+
+	fresh, err := s.buildDeviceSnapshots(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	s.butlerWhitelist.mu.Lock()
+	// 仅在构建期间未发生新的家具/房间变更时写入缓存，避免旧快照覆盖新变更
+	if s.butlerWhitelist.version == versionBefore {
+		stored := make([]policy.DeviceSnapshot, len(fresh))
+		copy(stored, fresh)
+		if s.butlerWhitelist.entries == nil {
+			s.butlerWhitelist.entries = make(map[uuid.UUID][]policy.DeviceSnapshot)
+		}
+		s.butlerWhitelist.entries[hhID] = stored
+	}
+	s.butlerWhitelist.mu.Unlock()
+	return fresh, nil
+}
+
 func (s *Server) buildDeviceSnapshots(ctx context.Context) ([]policy.DeviceSnapshot, error) {
 	kind := "device"
 	items, err := s.items.ListItems(ctx, itemstore.ItemFilter{Kind: &kind})
@@ -793,6 +959,7 @@ func (s *Server) buildDeviceSnapshots(ctx context.Context) ([]policy.DeviceSnaps
 				Unit:     unit,
 				Min:      c.Min,
 				Max:      c.Max,
+				Step:     c.Step,
 				Writable: c.Writable,
 				Options:  opts,
 			})

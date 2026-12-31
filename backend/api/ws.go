@@ -5,18 +5,21 @@ import (
 	"encoding/json"
 	"net/http"
 	"sync"
-	"sync/atomic"
+
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/control"
+	itemstore "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 	storegen "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store/gen"
 )
 
 // StateEnvelope 是 WS 上唯一的消息形状：v 版本、seq 单调递增、type 与 payload 决定语义。
-// 契约见 docs/deliverables/04-详细设计说明书.md §3.2。
+// 契约见 docs/deliverables/04-详细设计说明书.md `3.2。
 type StateEnvelope struct {
 	V       int    `json:"v"`
 	Seq     uint64 `json:"seq"`
@@ -38,79 +41,75 @@ type snapshotPayload struct {
 	States []StateView `json:"states"`
 }
 
-// client 包一层写锁与初始化缓冲：ByteStream 的 WebSocket 不允许并发写，
-// 且连接在读库发送 snapshot 期间收到的增量必须先缓存在 pending 里，
-// 等 snapshot 写出后再按序补发，避免漏消息或误触发 seq 跳号。
+// Each connection owns a bounded mailbox. Only its writer handles I/O and
+// sequence numbers. Backpressure never holds another household's write lock.
 type client struct {
-	conn    *websocket.Conn
-	mu      sync.Mutex
-	ready   bool
-	pending []StateEnvelope
+	householdID uuid.UUID
+	queue       chan StateEnvelope
+	cancel      context.CancelFunc
 }
-
-func (c *client) writeLocked(env StateEnvelope) error {
-	data, err := json.Marshal(env)
-	if err != nil {
-		return err
-	}
-	// 单个慢连接不能拖住命令接口：每次写都有自己的截止时间。
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return c.conn.Write(ctx, websocket.MessageText, data)
-}
-
-func (c *client) send(env StateEnvelope) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.ready {
-		c.pending = append(c.pending, env)
-		return nil
-	}
-	return c.writeLocked(env)
-}
-
-func (c *client) sendSnapshotAndFlush(seq uint64, views []StateView) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err := c.writeLocked(StateEnvelope{V: 1, Seq: seq, Type: "snapshot", Payload: snapshotPayload{States: views}}); err != nil {
-		return err
-	}
-	for _, env := range c.pending {
-		if env.Seq <= seq {
-			continue
-		}
-		if err := c.writeLocked(env); err != nil {
-			return err
-		}
-	}
-	c.pending = nil
-	c.ready = true
-	return nil
-}
-
-func (c *client) sendError(seq uint64, code, message string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	_ = c.writeLocked(StateEnvelope{
-		V:       1,
-		Seq:     seq,
-		Type:    "error",
-		Payload: map[string]string{"code": code, "message": message},
-	})
-}
-
 type Hub struct {
-	queries *storegen.Queries
-	conns   sync.Map // *client -> struct{}
-	seq     atomic.Uint64
-
-	// broadcastMu 保证「取号 → 写连接/入缓冲」与「新连接取 seq 并注册」有序，
-	// 避免并发落库交错乱序，或新连接在读快照期间漏掉广播导致假跳号。
+	pool        *pgxpool.Pool
+	queries     *storegen.Queries
+	conns       sync.Map
 	broadcastMu sync.Mutex
+	onConnect   func()
+	validate    func(context.Context, Account, string) (bool, error)
 }
 
 func NewHub(queries *storegen.Queries) *Hub {
 	return &Hub{queries: queries}
+}
+
+// SetPool 注入数据库连接池以支持按家庭组隔离读取初始 WS 状态快照。
+func (h *Hub) SetPool(pool *pgxpool.Pool) {
+	h.pool = pool
+}
+
+// SetOnConnect 注册新客户端完成快照握手后的回调（例如立即触发一次真实设备状态轮询）。
+func (h *Hub) SetOnConnect(fn func()) {
+	h.broadcastMu.Lock()
+	h.onConnect = fn
+	h.broadcastMu.Unlock()
+}
+
+// HasSubscribers 返回当前是否至少有一个在线前端 WebSocket 连接。
+func (h *Hub) HasSubscribers() bool {
+	if h == nil {
+		return false
+	}
+	found := false
+	h.conns.Range(func(_, _ any) bool {
+		found = true
+		return false
+	})
+	return found
+}
+
+func (h *Hub) listHouseholdStates(ctx context.Context, hhID uuid.UUID) ([]storegen.CapabilityState, error) {
+	if h.pool != nil {
+		rows, err := h.pool.Query(ctx, `
+			SELECT cs.item_id, cs.capability_key, cs.value, cs.source, cs.updated_at
+			FROM capability_state cs
+			JOIN item i ON i.id = cs.item_id
+			WHERE i.household_id = $1
+			ORDER BY cs.item_id, cs.capability_key
+		`, pgtype.UUID{Bytes: hhID, Valid: true})
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		out := make([]storegen.CapabilityState, 0)
+		for rows.Next() {
+			var s storegen.CapabilityState
+			if err := rows.Scan(&s.ItemID, &s.CapabilityKey, &s.Value, &s.Source, &s.UpdatedAt); err != nil {
+				return nil, err
+			}
+			out = append(out, s)
+		}
+		return out, rows.Err()
+	}
+	return h.queries.ListAllStates(ctx)
 }
 
 func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
@@ -118,42 +117,126 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	defer conn.Close(websocket.StatusNormalClosure, "")
-	c := &client{conn: conn}
-
-	// 在 broadcastMu 下先取 seq 并注册连接（此时 c.ready=false，新广播会进入 c.pending），
-	// 再读库拼快照：这样读库期间产生的 seq > snapshot.seq 增量绝不会丢失。
-	h.broadcastMu.Lock()
-	seq := h.seq.Load()
+	defer conn.CloseNow()
+	ctx, cancel := context.WithCancel(conn.CloseRead(r.Context()))
+	defer cancel()
+	hh := itemstore.HouseholdFrom(ctx)
+	a, _ := AccountFrom(ctx)
+	sid, _ := ctx.Value(sessionKey{}).(string)
+	c := &client{householdID: hh, queue: make(chan StateEnvelope, 128), cancel: cancel}
+	// Register before the read. Timestamps suppress older queued events if
+	// the corresponding write was already visible in the snapshot.
 	h.conns.Store(c, struct{}{})
-	h.broadcastMu.Unlock()
 	defer h.conns.Delete(c)
-
-	states, err := h.queries.ListAllStates(r.Context())
-	if err != nil {
-		c.sendError(seq, "INTERNAL", "读取快照失败")
+	var seq uint64
+	write := func(kind string, p any) bool {
+		body, e := json.Marshal(StateEnvelope{V: 1, Seq: seq, Type: kind, Payload: p})
+		if e != nil {
+			return false
+		}
+		cctx, end := context.WithTimeout(ctx, 3*time.Second)
+		defer end()
+		if conn.Write(cctx, websocket.MessageText, body) != nil {
+			return false
+		}
+		seq++
+		return true
+	}
+	active := func() bool {
+		if h.validate == nil {
+			return true
+		}
+		qctx, end := context.WithTimeout(ctx, 2*time.Second)
+		defer end()
+		ok, e := h.validate(qctx, a, sid)
+		if e != nil {
+			return false
+		}
+		if !ok {
+			write("access_changed", struct{}{})
+			_ = conn.Close(websocket.StatusCode(4403), "access changed")
+		}
+		return ok
+	}
+	key := func(v StateView) string { return v.ItemID + ":" + v.CapabilityKey }
+	seen := map[string]time.Time{}
+	refresh := func(initial bool) bool {
+		qctx, end := context.WithTimeout(ctx, 3*time.Second)
+		defer end()
+		rows, e := h.listHouseholdStates(qctx, hh)
+		if e != nil {
+			return false
+		}
+		latest := make(map[string]time.Time, len(rows))
+		states := make([]StateView, 0, len(rows))
+		changed := initial
+		for _, row := range rows {
+			id := uuid.UUID(row.ItemID.Bytes)
+			if !itemstore.CanViewItem(ctx, id) {
+				continue
+			}
+			v := StateView{ItemID: id.String(), CapabilityKey: row.CapabilityKey, Source: row.Source, TS: row.UpdatedAt.Time}
+			if json.Unmarshal(row.Value, &v.Value) != nil {
+				continue
+			}
+			if !seen[key(v)].Equal(v.TS) {
+				changed = true
+			}
+			latest[key(v)] = v.TS
+			states = append(states, v)
+		}
+		if !active() {
+			return false
+		}
+		if !changed && len(latest) == len(seen) {
+			return true
+		}
+		seen = latest
+		return write("snapshot", snapshotPayload{States: states})
+	}
+	if !refresh(true) {
 		return
 	}
-	views := make([]StateView, 0, len(states))
-	for _, state := range states {
-		var value any
-		_ = json.Unmarshal(state.Value, &value)
-		views = append(views, StateView{
-			ItemID:        uuid.UUID(state.ItemID.Bytes).String(),
-			CapabilityKey: state.CapabilityKey,
-			Value:         value,
-			Source:        state.Source,
-			TS:            state.UpdatedAt.Time,
-		})
+	h.broadcastMu.Lock()
+	onConnect := h.onConnect
+	h.broadcastMu.Unlock()
+	if onConnect != nil {
+		go onConnect()
 	}
-	if err := c.sendSnapshotAndFlush(seq, views); err != nil {
-		return
-	}
-
+	// Reconcile external changes, e.g. a reconnect served by the other
+	// revision, and invalidate even idle sessions. No idle instance polling.
+	tick := time.NewTicker(1500 * time.Millisecond)
+	defer tick.Stop()
 	for {
-		// 只读不处理：这条通道是单向广播，读循环负责发现对端已经断开。
-		if _, _, err := conn.Read(r.Context()); err != nil {
+		select {
+		case <-ctx.Done():
 			return
+		case <-tick.C:
+			if !refresh(false) {
+				return
+			}
+		case event := <-c.queue:
+			if !active() {
+				return
+			}
+			switch v := event.Payload.(type) {
+			case StateView:
+				id, e := uuid.Parse(v.ItemID)
+				if e != nil || !itemstore.CanViewItem(ctx, id) {
+					continue
+				}
+				if ts, ok := seen[key(v)]; ok && v.TS.Before(ts) {
+					continue
+				}
+				seen[key(v)] = v.TS
+			case RunStepView:
+				if itemstore.Restricted(ctx) {
+					continue
+				}
+			}
+			if !write(event.Type, event.Payload) {
+				return
+			}
 		}
 	}
 }
@@ -172,9 +255,13 @@ type RunStepView struct {
 	FinishedAt *time.Time `json:"finishedAt,omitempty"`
 }
 
-// BroadcastRunStep 把场景步骤状态变化推给所有连接，与 state 共用同一单调 seq。
+// BroadcastRunStep 把场景步骤状态变化推给所属家庭的在线连接，与 state 共用同一单调 seq。
 func (h *Hub) BroadcastRunStep(message control.RunStepMessage) {
-	h.broadcast("run_step", RunStepView{
+	hhID := message.HouseholdID
+	if hhID == uuid.Nil {
+		hhID = itemstore.DefaultHouseholdID
+	}
+	h.broadcast(hhID, "run_step", RunStepView{
 		RunID:      message.RunID.String(),
 		NodeID:     message.NodeID,
 		Path:       message.Path,
@@ -188,9 +275,13 @@ func (h *Hub) BroadcastRunStep(message control.RunStepMessage) {
 	})
 }
 
-// Broadcast 把一次落库的结果推给所有连接。seq 在这里取号，保证与写出的顺序一致。
+// Broadcast 把一次落库的结果推给所属家庭的在线连接。编号由连接的写循环分配。
 func (h *Hub) Broadcast(message control.StateMessage) {
-	h.broadcast("state", StateView{
+	hhID := message.HouseholdID
+	if hhID == uuid.Nil {
+		hhID = itemstore.DefaultHouseholdID
+	}
+	h.broadcast(hhID, "state", StateView{
 		ItemID:        message.ItemID.String(),
 		CapabilityKey: message.CapabilityKey,
 		Value:         message.Value,
@@ -199,16 +290,18 @@ func (h *Hub) Broadcast(message control.StateMessage) {
 	})
 }
 
-func (h *Hub) broadcast(msgType string, payload any) {
-	h.broadcastMu.Lock()
-	defer h.broadcastMu.Unlock()
-	seq := h.seq.Add(1)
-	env := StateEnvelope{V: 1, Seq: seq, Type: msgType, Payload: payload}
-	h.conns.Range(func(key, _ any) bool {
-		c := key.(*client)
-		if err := c.send(env); err != nil {
-			h.conns.Delete(c)
-			_ = c.conn.Close(websocket.StatusNormalClosure, "")
+func (h *Hub) broadcast(targetHousehold uuid.UUID, msgType string, payload any) {
+	env := StateEnvelope{V: 1, Type: msgType, Payload: payload}
+	h.conns.Range(func(k, _ any) bool {
+		c := k.(*client)
+		if c.householdID == targetHousehold {
+			select {
+			case c.queue <- env:
+			default:
+				// A lagging client reconnects and receives a fresh snapshot.
+				h.conns.Delete(c)
+				c.cancel()
+			}
 		}
 		return true
 	})

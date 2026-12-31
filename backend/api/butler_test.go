@@ -237,7 +237,7 @@ func TestButlerRoomDeleteDoesNotPartiallyDeleteOnFailure(t *testing.T) {
 }
 
 func TestButlerOnlyCallsExternalLLMAfterExplicitConsent(t *testing.T) {
-	srv, _, _, cookie, _ := newButlerTestServer(t)
+	srv, _, _, cookie, privateID := newButlerTestServer(t)
 	calls := 0
 	var sentMessages []struct {
 		Content string `json:"content"`
@@ -294,12 +294,16 @@ func TestButlerOnlyCallsExternalLLMAfterExplicitConsent(t *testing.T) {
 	if len(sentMessages) != 2 || sentMessages[1].Content != "打开客厅主灯" {
 		t.Fatalf("unconsented turn leaked into external LLM request: %#v", sentMessages)
 	}
+	parse(`{"utterance":"打开客厅主灯","allowExternalLLM":true,"clarifyItemId":"` + privateID.String() + `"}`)
+	if calls != 1 {
+		t.Fatalf("clarification re-sent private input to the model: calls=%d", calls)
+	}
 	secondConsent := parse(`{"utterance":"调暗一点","conversationId":"consent-test","allowExternalLLM":true}`)
 	if calls != 2 || secondConsent.Source != "deepseek" {
 		t.Fatalf("second consented call failed: calls=%d source=%s", calls, secondConsent.Source)
 	}
-	if len(sentMessages) != 3 || sentMessages[1].Content != "打开客厅主灯" || sentMessages[2].Content != "调暗一点" {
-		t.Fatalf("external request did not include prior consented turn: %#v", sentMessages)
+	if len(sentMessages) != 2 || sentMessages[1].Content != "调暗一点" || strings.Contains(sentMessages[0].Content, privateID.String()) {
+		t.Fatalf("external request exposed history or real device ID: %#v", sentMessages)
 	}
 }
 
