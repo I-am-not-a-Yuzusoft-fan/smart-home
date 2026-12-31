@@ -33,7 +33,6 @@ type butlerSessionStore struct {
 	mu             sync.RWMutex
 	contexts       map[string]policy.SessionContext
 	contextUpdated map[string]time.Time
-	turns          map[string][]butlerTurn
 	deletions      map[string]pendingDeletion
 }
 
@@ -43,11 +42,6 @@ const (
 	maxPendingDeletions = 256
 )
 
-type butlerTurn struct {
-	utterance       string
-	externalConsent bool
-	at              time.Time
-}
 type pendingDeletion struct {
 	userID  uuid.UUID
 	itemIDs []uuid.UUID
@@ -60,7 +54,6 @@ func newButlerSessionStore() *butlerSessionStore {
 	return &butlerSessionStore{
 		contexts:       make(map[string]policy.SessionContext),
 		contextUpdated: make(map[string]time.Time),
-		turns:          make(map[string][]butlerTurn),
 		deletions:      make(map[string]pendingDeletion),
 	}
 }
@@ -71,20 +64,6 @@ func butlerSessionKey(userID uuid.UUID, conversationID string) string {
 
 func (b *butlerSessionStore) cleanupExpiredLocked(now time.Time) {
 	cutoff := now.Add(-butlerSessionTTL)
-	for key, turns := range b.turns {
-		fresh := make([]butlerTurn, 0, len(turns))
-		for _, turn := range turns {
-			if turn.at.After(cutoff) {
-				fresh = append(fresh, turn)
-			}
-		}
-		clear(turns)
-		if len(fresh) == 0 {
-			delete(b.turns, key)
-		} else {
-			b.turns[key] = fresh
-		}
-	}
 	for key, updated := range b.contextUpdated {
 		if !updated.After(cutoff) {
 			delete(b.contexts, key)
@@ -105,78 +84,20 @@ func (b *butlerSessionStore) cleanupExpired() {
 	b.cleanupExpiredLocked(time.Now())
 }
 
+// Keep only structured device references for local control. A separate
+// server-side transcript cannot track the tab's consent or cleared history.
 func (b *butlerSessionStore) limitSessionsLocked() {
-	for {
-		keys := make(map[string]struct{}, len(b.turns)+len(b.contextUpdated))
-		for key := range b.turns {
-			keys[key] = struct{}{}
-		}
-		for key := range b.contextUpdated {
-			keys[key] = struct{}{}
-		}
-		if len(keys) <= maxButlerSessions {
-			return
-		}
+	for len(b.contextUpdated) > maxButlerSessions {
 		var oldestKey string
 		var oldest time.Time
-		for key := range keys {
-			last := b.contextUpdated[key]
-			turns := b.turns[key]
-			if len(turns) > 0 && turns[len(turns)-1].at.After(last) {
-				last = turns[len(turns)-1].at
-			}
+		for key, last := range b.contextUpdated {
 			if oldestKey == "" || last.Before(oldest) {
 				oldestKey, oldest = key, last
 			}
 		}
-		clear(b.turns[oldestKey])
-		delete(b.turns, oldestKey)
 		delete(b.contexts, oldestKey)
 		delete(b.contextUpdated, oldestKey)
 	}
-}
-
-func (b *butlerSessionStore) history(userID uuid.UUID, conversationID string) []string {
-	return b.historyFiltered(userID, conversationID, false)
-}
-
-func (b *butlerSessionStore) historyForExternalLLM(userID uuid.UUID, conversationID string) []string {
-	return b.historyFiltered(userID, conversationID, true)
-}
-
-func (b *butlerSessionStore) historyFiltered(userID uuid.UUID, conversationID string, externalOnly bool) []string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.cleanupExpiredLocked(time.Now())
-	key := butlerSessionKey(userID, conversationID)
-	turns := b.turns[key]
-	matched := make([]string, 0, len(turns))
-	for _, turn := range turns {
-		if externalOnly && !turn.externalConsent {
-			continue
-		}
-		matched = append(matched, turn.utterance)
-	}
-	start := 0
-	if len(matched) > 5 {
-		start = len(matched) - 5
-	}
-	return matched[start:]
-}
-
-func (b *butlerSessionStore) appendTurn(userID uuid.UUID, conversationID, utterance string, externalConsent bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.cleanupExpiredLocked(time.Now())
-	key := butlerSessionKey(userID, conversationID)
-	turns := append(b.turns[key], butlerTurn{utterance: utterance, externalConsent: externalConsent, at: time.Now()})
-	if len(turns) > 5 {
-		copy(turns, turns[len(turns)-5:])
-		clear(turns[5:])
-		turns = turns[:5]
-	}
-	b.turns[key] = turns
-	b.limitSessionsLocked()
 }
 
 func (b *butlerSessionStore) stageDeletion(op pendingDeletion) string {
@@ -238,12 +159,12 @@ func (b *butlerSessionStore) updateContext(userID uuid.UUID, conversationID stri
 
 // ProbeButler 非破坏性检测外部 LLM（DeepSeek / OpenAI 兼容）连通性。
 func (s *Server) ProbeButler(w http.ResponseWriter, r *http.Request, params gen.ProbeButlerParams) {
-	llm, err := s.selectedModel(r, r.URL.Query().Get("provider"), r.URL.Query().Get("model"), params.Personal)
+	llm, err := s.selectedModel(r, r.URL.Query().Get("provider"), r.URL.Query().Get("model"), params.Personal, r.Header.Get("X-Model-Revision"))
 	if err != nil {
 		writeError(w, 409, gen.CONFLICT, "模型配置已变化，请重新选择")
 		return
 	}
-	if llm == nil {
+	if llm.LLMClient == nil {
 		writeJSON(w, http.StatusOK, policy.ProbeResult{
 			OK:         false,
 			Configured: false,
@@ -256,28 +177,33 @@ func (s *Server) ProbeButler(w http.ResponseWriter, r *http.Request, params gen.
 		return
 	}
 	res := llm.Probe(r.Context())
+	if !llm.current(s, r) {
+		writeError(w, 409, gen.CONFLICT, "模型配置已变化，请重新检测。")
+		return
+	}
 	writeJSON(w, http.StatusOK, res)
 }
 
 type butlerParseRequest struct {
-	PlacementContext   *placementContext `json:"placementContext,omitempty"`
-	FocusItem          int               `json:"focusItem,omitempty"`
-	ToolFeedback       string            `json:"toolFeedback,omitempty"`
-	CanvasImage        string            `json:"canvasImage,omitempty"`
-	CanvasImageConsent bool              `json:"canvasImageConsent,omitempty"`
-	FullEditor         bool              `json:"fullEditor,omitempty"`
-	Canvas             *gen.EditorCanvas `json:"canvas,omitempty"`
-	Direct             bool              `json:"direct,omitempty"`
-	ShareDevices       bool              `json:"shareDevices,omitempty"`
-	ExpectedPersonal   *bool             `json:"expectedPersonal,omitempty"`
-	History            []policy.ChatTurn `json:"history,omitempty"`
-	Utterance          string            `json:"utterance"`
-	ConversationID     string            `json:"conversationId"`
-	ExpectedProvider   string            `json:"expectedProvider,omitempty"`
-	ExpectedModel      string            `json:"expectedModel,omitempty"`
-	AllowExternalLLM   bool              `json:"allowExternalLLM,omitempty"`
-	ForceFallback      bool              `json:"forceFallback,omitempty"`
-	ClarifyItemID      string            `json:"clarifyItemId,omitempty"`
+	ExpectedKeyRevision string            `json:"expectedKeyRevision,omitempty"`
+	PlacementContext    *placementContext `json:"placementContext,omitempty"`
+	FocusItem           int               `json:"focusItem,omitempty"`
+	ToolFeedback        string            `json:"toolFeedback,omitempty"`
+	CanvasImage         string            `json:"canvasImage,omitempty"`
+	CanvasImageConsent  bool              `json:"canvasImageConsent,omitempty"`
+	FullEditor          bool              `json:"fullEditor,omitempty"`
+	Canvas              *gen.EditorCanvas `json:"canvas,omitempty"`
+	Direct              bool              `json:"direct,omitempty"`
+	ShareDevices        bool              `json:"shareDevices,omitempty"`
+	ExpectedPersonal    *bool             `json:"expectedPersonal,omitempty"`
+	History             []policy.ChatTurn `json:"history,omitempty"`
+	Utterance           string            `json:"utterance"`
+	ConversationID      string            `json:"conversationId"`
+	ExpectedProvider    string            `json:"expectedProvider,omitempty"`
+	ExpectedModel       string            `json:"expectedModel,omitempty"`
+	AllowExternalLLM    bool              `json:"allowExternalLLM,omitempty"`
+	ForceFallback       bool              `json:"forceFallback,omitempty"`
+	ClarifyItemID       string            `json:"clarifyItemId,omitempty"`
 }
 
 // ParseButler 解析当前自然语言输入并完成本地白名单校验、指代消解、歧义反问与高危判定。
@@ -285,7 +211,7 @@ type butlerParseRequest struct {
 func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 	var req butlerParseRequest
 	// The optional, separately consented JPEG can use at most 180 KiB.
-	const maxBody = 320 << 10
+	const maxBody = maxChatBody
 	reader := &io.LimitedReader{R: r.Body, N: maxBody + 1}
 	r.Body = struct {
 		io.Reader
@@ -294,7 +220,15 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 	if !decodeButlerParse(w, r, &req, maxBody) {
 		return
 	}
-	if (maxBody+1-reader.N)-int64(len(req.CanvasImage)) > 128<<10 {
+	if len(req.History) > policy.MaxHistoryTurns {
+		writeError(w, 400, gen.VALIDATIONFAILED, "对话超出当前标签页可发送的范围。")
+		return
+	}
+	size, ok := policy.HistorySize(req.ExpectedProvider, req.ExpectedModel, req.History)
+	if !req.Direct {
+		size = 0
+	}
+	if !ok || (maxBody+1-reader.N)-int64(len(req.CanvasImage)+size) > 128<<10 {
 		writeError(w, http.StatusRequestEntityTooLarge, gen.VALIDATIONFAILED, "请求内容过大，请减少附带内容后再试。")
 		return
 	}
@@ -382,14 +316,13 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	externalConsent := !exactSwitch && req.AllowExternalLLM && !req.ForceFallback && !acct.Policy.Restricted && strings.TrimSpace(req.ClarifyItemID) == ""
-	defer s.butlerSessions.appendTurn(userID, conversationID, utterance, externalConsent)
 
 	parsed := single
 	source := "keyword-fallback"
 	parsedOK := exactSwitch
 
 	if externalConsent {
-		llm, err := s.selectedModel(r, req.ExpectedProvider, req.ExpectedModel, req.ExpectedPersonal)
+		llm, err := s.selectedModel(r, req.ExpectedProvider, req.ExpectedModel, req.ExpectedPersonal, req.ExpectedKeyRevision)
 		if err != nil {
 			writeError(w, 409, gen.CONFLICT, "模型设置已更改，请重新确认外发。")
 			return
@@ -398,7 +331,12 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 			if !s.externalBudget(w, r) {
 				return
 			}
-			if p, err := privateIntent(r.Context(), llm, utterance, devices); err == nil {
+			p, err := privateIntent(r.Context(), llm.LLMClient, utterance, devices)
+			if !llm.current(s, r) {
+				writeError(w, 409, gen.CONFLICT, "模型设置已更改，请重新确认外发。")
+				return
+			}
+			if err == nil {
 				parsed = p
 				source = llm.Provider()
 				parsedOK = true

@@ -70,6 +70,7 @@ func (s *Server) SendItemCommand(w http.ResponseWriter, r *http.Request, id open
 	}
 	var result control.CommandResult
 	var verified *string
+	var observation *gen.CapabilityState
 	if r.Header.Get("X-Agent-Editor") == "1" {
 		// A confirmed command from the editor still goes through the normal
 		// access, manual hold, device and lease checks. Never trust a tab that
@@ -87,7 +88,7 @@ func (s *Server) SendItemCommand(w http.ResponseWriter, r *http.Request, id open
 		}
 		var receipt assistantReceipt
 		receipt, err = s.dispatchChecked(r.Context(), cmd)
-		result, verified = receipt.CommandResult, &receipt.Verified
+		result, verified, observation = receipt.CommandResult, &receipt.Verified, receipt.Observation
 	} else {
 		result, err = s.commands.Handle(r.Context(), cmd)
 	}
@@ -121,10 +122,11 @@ func (s *Server) SendItemCommand(w http.ResponseWriter, r *http.Request, id open
 		return
 	}
 	writeJSON(w, http.StatusAccepted, gen.CommandResult{
-		RequestId: openapi_types.UUID(result.RequestID),
-		Status:    gen.CommandResultStatusOk,
-		Value:     result.Value,
-		Verified:  verified,
+		RequestId:   openapi_types.UUID(result.RequestID),
+		Status:      gen.CommandResultStatusOk,
+		Value:       result.Value,
+		Verified:    verified,
+		Observation: observation,
 	})
 }
 

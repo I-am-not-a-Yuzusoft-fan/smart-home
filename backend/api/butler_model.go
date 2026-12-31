@@ -34,8 +34,9 @@ type modelSettings struct {
 }
 
 type personalModel struct {
-	Model  string
-	APIKey string
+	Revision string `json:",omitempty"`
+	Model    string
+	APIKey   string
 }
 
 func (m *modelSettings) path(r *http.Request) string {
@@ -164,6 +165,9 @@ func (s *Server) readModelSlot(r *http.Request, slot string) (*personalModel, er
 }
 
 func (s *Server) savePersonalModel(r *http.Request, cfg personalModel) error {
+	// A random revision, independent of the credential, is safe to return
+	// to the same account. Older encrypted entries stay readable.
+	cfg.Revision = uuid.NewString()
 	provider := policy.ModelProvider(cfg.Model)
 	slot, ok := credentialSlot(provider)
 	if !ok {
@@ -226,46 +230,82 @@ func (s *Server) clearModelSlot(r *http.Request, slot string) error {
 }
 
 func (s *Server) modelFor(r *http.Request) (*policy.LLMClient, bool, error) {
-	cfg, err := s.readPersonalModel(r)
-	if err != nil {
-		return nil, false, err
-	}
-	if cfg == nil {
-		return s.llm, false, nil
-	}
-	return policy.NewLLMClient(policy.OfficialModel(cfg.Model, cfg.APIKey)), true, nil
+	selection, err := s.selectedModel(r, "", "", nil, "")
+	return selection.LLMClient, selection.revision != "", err
 }
 
-// Resolve every call against the user's current credential. Never substitute
-// a different provider or billing source when a selection goes stale.
-func (s *Server) selectedModel(r *http.Request, provider, model string, personal *bool) (*policy.LLMClient, error) {
-	if provider == "" && model == "" && personal == nil {
-		client, _, err := s.modelFor(r)
-		return client, err
+func (cfg *personalModel) version() string {
+	if cfg == nil {
+		return ""
 	}
+	if cfg.Revision == "" {
+		return "prior"
+	}
+	return cfg.Revision
+}
+
+// Capture the actual revision even for an older client which did not send it.
+// Keep the chosen client for the entire tool chain. A second request, tab or
+// browser can rotate credentials while an upstream request is in flight.
+type boundModel struct {
+	*policy.LLMClient
+	provider string
+	revision string
+}
+
+func (m boundModel) current(s *Server, r *http.Request) bool {
+	var cfg *personalModel
+	var err error
+	if m.provider == "" {
+		cfg, err = s.readPersonalModel(r)
+	} else {
+		cfg, err = s.readProvider(r, m.provider)
+	}
+	return err == nil && cfg.version() == m.revision
+}
+
+func (s *Server) selectedModel(r *http.Request, provider, model string, personal *bool, expectedRevision string) (boundModel, error) {
+	implicit := provider == "" && model == "" && personal == nil && expectedRevision == ""
 	stale := errors.New("model selection no longer available")
-	if provider == "" || model == "" || (provider != "custom" && policy.ModelProvider(model) != provider) {
-		return nil, stale
+	if !implicit && (provider == "" || model == "" || provider != "custom" && policy.ModelProvider(model) != provider) {
+		return boundModel{}, stale
 	}
-	cfg, err := s.readProvider(r, provider)
+	var cfg *personalModel
+	var err error
+	if implicit {
+		cfg, err = s.readPersonalModel(r)
+	} else {
+		cfg, err = s.readProvider(r, provider)
+	}
 	if err != nil {
-		return nil, err
+		return boundModel{}, err
 	}
-	if personal != nil && *personal != (cfg != nil) {
-		return nil, stale
+	if (expectedRevision != "" && expectedRevision != cfg.version()) || (personal != nil && *personal != (cfg != nil)) {
+		return boundModel{}, stale
 	}
+	client := s.llm
 	if cfg != nil {
-		return policy.NewLLMClient(policy.OfficialModel(model, cfg.APIKey)), nil
+		if implicit {
+			model = cfg.Model
+		}
+		client = policy.NewLLMClient(policy.OfficialModel(model, cfg.APIKey))
+	} else if !implicit {
+		client = s.llm.SelectVersion(provider, model)
+		if client == nil {
+			return boundModel{}, stale
+		}
 	}
-	if c := s.llm.SelectVersion(provider, model); c != nil {
-		return c, nil
-	}
-	return nil, stale
+	return boundModel{client, provider, cfg.version()}, nil
 }
 
 func modelStatus(c *policy.LLMClient, personal bool) gen.ButlerModelStatus {
 	models := policy.VisionModels(c.Provider())
-	return gen.ButlerModelStatus{Model: c.Model(), Provider: c.Provider(), Configured: c.Configured(), Personal: personal, Vision: c.Vision(), VisionModels: &models}
+	window, bytes := policy.ConversationBudget(c.Provider(), c.Model())
+	status := gen.ButlerModelStatus{Model: c.Model(), Provider: c.Provider(), Configured: c.Configured(), Personal: personal, Vision: c.Vision(), VisionModels: &models, HistoryBytes: &bytes}
+	if window > 0 {
+		status.ContextTokens = &window
+	}
+	return status
 }
 
 func (s *Server) GetButlerModel(w http.ResponseWriter, r *http.Request) {
@@ -281,6 +321,8 @@ func (s *Server) GetButlerModel(w http.ResponseWriter, r *http.Request) {
 		opt := modelStatus(policy.NewLLMClient(policy.OfficialModel(model, "")), false)
 		if cfg != nil {
 			opt = modelStatus(policy.NewLLMClient(policy.OfficialModel(cfg.Model, cfg.APIKey)), true)
+			version := cfg.version()
+			opt.KeyRevision = &version
 			if !active.Personal {
 				active = opt
 			}

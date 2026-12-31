@@ -18,25 +18,30 @@ import (
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/api/gen"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/homeharness"
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/policy"
 )
 
 // Consent covers this request only, including at most one tool observation
 // or layout repair. The model never receives a session, DB ID or write token.
 type inferenceInput struct {
-	EditingRoutineID *uuid.UUID        `json:"editingRoutineId,omitempty"`
-	Canvas           *gen.EditorCanvas `json:"canvas,omitempty"`
-	Mode             string            `json:"mode"`
-	Personal         *bool             `json:"personal,omitempty"`
-	Provider         string            `json:"provider"`
-	Model            string            `json:"model"`
-	Prompt           string            `json:"prompt"`
-	Consent          bool              `json:"consent"`
-	Inventory        bool              `json:"inventory"`
-	Memory           bool              `json:"memory"`
-	History          []string          `json:"history"`
-	Draft            *agentPlan        `json:"draft"`
-	Image            string            `json:"image"`
-	ImageConsent     bool              `json:"imageConsent"`
+	ExpectedKeyRevision string            `json:"expectedKeyRevision,omitempty"`
+	ContextRoutineID    *uuid.UUID        `json:"contextRoutineId,omitempty"`
+	Dialogue            bool              `json:"dialogue,omitempty"`
+	EditingRoutineID    *uuid.UUID        `json:"editingRoutineId,omitempty"`
+	EditingPreview      *routineRevision  `json:"editingPreview,omitempty"`
+	Canvas              *gen.EditorCanvas `json:"canvas,omitempty"`
+	Mode                string            `json:"mode"`
+	Personal            *bool             `json:"personal,omitempty"`
+	Provider            string            `json:"provider"`
+	Model               string            `json:"model"`
+	Prompt              string            `json:"prompt"`
+	Consent             bool              `json:"consent"`
+	Inventory           bool              `json:"inventory"`
+	Memory              bool              `json:"memory"`
+	History             []string          `json:"history"`
+	Draft               *agentPlan        `json:"draft"`
+	Image               string            `json:"image"`
+	ImageConsent        bool              `json:"imageConsent"`
 }
 
 // Sharing the editor grants a layout-only item index for moves, never a state lookup.
@@ -49,6 +54,7 @@ type inferenceJob struct {
 	account        Account
 	data           agentDashboard
 	layoutRevision int64
+	priorPreview   *dotRoutine
 }
 
 func strictJSON(r io.Reader, dst any) bool {
@@ -59,12 +65,16 @@ func strictJSON(r io.Reader, dst any) bool {
 
 func (s *Server) infer(w http.ResponseWriter, r *http.Request) {
 	var in inferenceInput
-	if !strictJSON(http.MaxBytesReader(w, r.Body, 256<<10), &in) || !validCanvas(in.Canvas) || len(in.Image) > 180<<10 || len(in.History) > 4 || strings.TrimSpace(in.Prompt) == "" || utf8.RuneCountInString(in.Prompt) > 500 || (in.Mode != "agent" && in.Mode != "dot") {
+	if !strictJSON(http.MaxBytesReader(w, r.Body, maxChatBody), &in) || !validCanvas(in.Canvas) || len(in.Image) > 180<<10 || len(in.History) > policy.MaxHistoryTurns || strings.TrimSpace(in.Prompt) == "" || utf8.RuneCountInString(in.Prompt) > 500 || (in.Mode != "agent" && in.Mode != "dot") {
 		writeError(w, 400, gen.VALIDATIONFAILED, "任务格式或附件大小无效。")
 		return
 	}
+	if _, ok := policy.HistorySize(in.Provider, in.Model, in.History); !ok {
+		writeError(w, 413, gen.VALIDATIONFAILED, "本轮对话超过模型可接收的历史容量，请减少附带内容。")
+		return
+	}
 	for _, line := range in.History {
-		if utf8.RuneCountInString(line) > 500 {
+		if utf8.RuneCountInString(line) > maxDotTurnRunes || strings.TrimSpace(line) == "" {
 			writeError(w, 400, gen.VALIDATIONFAILED, "对话过长。")
 			return
 		}
@@ -114,6 +124,11 @@ func (s *Server) infer(w http.ResponseWriter, r *http.Request) {
 			}
 			if len(j.data.Items) > 100 {
 				return nil, agentInvalid("清单超过 100 件，请取消分享清单。")
+			}
+		}
+		if in.EditingPreview != nil {
+			if err := j.takePreview(a); err != nil {
+				return nil, err
 			}
 		}
 		return j, nil
@@ -180,9 +195,7 @@ func previewJPEG(data string) (string, error) {
 }
 
 func (s *Server) runInference(w http.ResponseWriter, r *http.Request, accounts *PGAccounts, j *inferenceJob) {
-	wait, cancelWait := context.WithTimeout(r.Context(), time.Second)
-	release, err := s.modelTasks.acquire(wait)
-	cancelWait()
+	release, err := s.modelTasks.acquire(r.Context())
 	if err != nil {
 		writeError(w, 503, gen.INTERNAL, "模型繁忙，请稍后重试或使用本地处理。")
 		return
@@ -196,11 +209,22 @@ func (s *Server) runInference(w http.ResponseWriter, r *http.Request, accounts *
 		writeError(w, 400, gen.VALIDATIONFAILED, "图片无效或过大，请裁剪后重试。")
 		return
 	}
+	historyBytes, _ := policy.HistorySize(j.in.Provider, j.in.Model, j.in.History)
 	var feedback any
 	var evidence *modelObservation
+	var explain *proposalFeedback
+	finishRecovery := func(step int, raw json.RawMessage) {
+		out := j.recovery(explain, raw, evidence, step)
+		s.groundDotReply(ctx, j, &out)
+		if j.verify(ctx, r, accounts, s, nil) != nil {
+			writeError(w, 409, gen.CONFLICT, "权限或户型已变化，结果已丢弃。")
+			return
+		}
+		writeJSON(w, 200, out)
+	}
+	llm, e := s.selectedModel(r, j.in.Provider, j.in.Model, j.in.Personal, j.in.ExpectedKeyRevision)
 	for step := 1; step <= 2; step++ {
-		llm, e := s.selectedModel(r, j.in.Provider, j.in.Model, j.in.Personal)
-		if e != nil || !llm.Configured() || llm.Provider() != j.in.Provider || llm.Model() != j.in.Model || !agentEnabled() {
+		if e != nil || !llm.Configured() || llm.Provider() != j.in.Provider || llm.Model() != j.in.Model || !agentEnabled() || step > 1 && !llm.current(s, r) {
 			writeError(w, 409, gen.CONFLICT, "模型或渠道已更新，请重新预览。")
 			return
 		}
@@ -208,12 +232,20 @@ func (s *Server) runInference(w http.ResponseWriter, r *http.Request, accounts *
 			writeError(w, 400, gen.VALIDATIONFAILED, "此模型仅支持文字和几何数据。")
 			return
 		}
-		task, err := j.payload(feedback)
+		var task []byte
+		var system string
+		if explain != nil {
+			task, err = j.explanationTask(explain)
+			system = explainProposal
+		} else {
+			task, err = j.payload(feedback)
+			system = j.instructions()
+		}
 		if problem, ok := err.(*agentError); ok {
 			writeError(w, problem.status, problem.code, problem.message)
 			return
 		}
-		if err != nil || len(task) > 64<<10 {
+		if err != nil || len(task)-historyBytes > 64<<10 {
 			writeError(w, 400, gen.VALIDATIONFAILED, "外发上下文过大，请精简后重试。")
 			return
 		}
@@ -224,13 +256,46 @@ func (s *Server) runInference(w http.ResponseWriter, r *http.Request, accounts *
 		if !s.externalBudget(w, r) {
 			return
 		}
-		raw, err := llm.CompleteJSON(ctx, j.instructions(), string(task), image)
+		var raw json.RawMessage
+		if functions := j.dotFunctions(evidence != nil); explain == nil && len(functions) > 0 && llm.Provider() != "custom" {
+			raw, err = llm.CompleteWithTools(ctx, j.dotFunctionGuide(), string(task), functions)
+		} else {
+			raw, err = llm.CompleteJSON(ctx, system, string(task), image)
+		}
+		if ctx.Err() == nil && !llm.current(s, r) {
+			writeError(w, 409, gen.CONFLICT, "模型或密钥已变化，本轮结果已丢弃。")
+			return
+		}
 		if err != nil {
+			if reason := j.repairable(err); reason != nil {
+				if step == 1 {
+					explain = reason
+					continue
+				}
+				finishRecovery(step, nil)
+				return
+			}
 			writeError(w, 502, gen.INTERNAL, "模型不可用或未返回有效 JSON。没有执行操作，可改用本地处理。")
 			return
 		}
+		if explain != nil {
+			finishRecovery(step, raw)
+			return
+		}
 		proposal, observation, err := j.interpret(raw)
+		if err != nil {
+			if reason := j.repairable(err); reason != nil {
+				if step == 1 {
+					explain = reason
+					continue
+				}
+				finishRecovery(step, nil)
+				return
+			}
+		}
 		if err == nil {
+			proposal.Evidence = evidence
+			s.groundDotReply(ctx, j, &proposal)
 			err = j.verify(ctx, r, accounts, s, proposal.Draft)
 			var invalid *agentError
 			if err != nil && proposal.Draft != nil && errors.As(err, &invalid) && invalid.status == 400 {
@@ -241,9 +306,18 @@ func (s *Server) runInference(w http.ResponseWriter, r *http.Request, accounts *
 				return
 			}
 			if observation == nil {
+				if proposal.Tool == "switch" && s.relativeHalfConflict(ctx, j.account.HouseholdID, j.in.Prompt, proposal.ItemID, proposal.Capability, proposal.Value) {
+					proposal = inferenceResult{Tool: "reply", Text: relativeHalfFeedback}
+				}
 				proposal.Steps = step
-				proposal.Evidence = evidence
+				if proposal.Evidence == nil {
+					proposal.Evidence = evidence
+				}
 				writeJSON(w, 200, proposal)
+				return
+			}
+			if j.conversational() && step == 2 && evidence != nil {
+				finishRecovery(step, nil)
 				return
 			}
 			if proposal.Tool == "read" && step == 1 {

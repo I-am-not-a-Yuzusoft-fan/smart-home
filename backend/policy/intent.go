@@ -99,6 +99,7 @@ type ClarifyOption struct {
 
 // IntentResolution 是策略层对一条自然语言指令的完整判定结果。
 type IntentResolution struct {
+	ControlBlocked     bool                `json:"controlBlocked,omitempty"`
 	ConfirmationToken  string              `json:"confirmationToken,omitempty"`
 	Status             string              `json:"status"` // confirm | clarify | rejected | unparseable
 	Source             string              `json:"source"` // deepseek | keyword-fallback

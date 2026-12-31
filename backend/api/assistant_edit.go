@@ -27,6 +27,7 @@ const geometryGuide = `{"edit":{"op":"draw","room":{"name":"客厅","kind":"livi
 `
 
 const deviceGuide = `{"edit":{"op":"control","item":1,"capability":"on","value":true}} 操作任一设备的实际可写能力，必须由用户手动确认。catalog.writable 的格式为键:类型与可选范围，capability 只传冒号前的键，值使用正确类型。门锁和插座也只能用此方式提请管理员确认。不要把设备操作当作编辑物品。不要声称操作完成。
+刚移动或讨论了一件设备，用户接着说开启、关闭或调亮时，优先核对 focusItem 的身份、位置及可写能力。明确的控制请求请直接提交确认提案，无需文字询问是否执行。用户询问状态时只回答读数。量程一半是 50%，当前值减半是最新读数除以二，缺少基数则追问。
 `
 
 const answerGuide = `询问设备状态只依据当前物品 readings 中的读数，缺少的读数回答未知。不得输出成功说明、回执或撤回提示。

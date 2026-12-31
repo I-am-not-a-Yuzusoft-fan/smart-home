@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -176,6 +178,10 @@ func TestInferenceRefusesUnsupportedActionsAndMalformedOutput(t *testing.T) {
 }
 
 func TestInferenceMicroIsolation(t *testing.T) {
+	// This optional phase exercises the same 12 account boundaries near
+	// the provider budget. Keep fixtures out of ordinary small test runs.
+	const rounds = 180
+	long := os.Getenv("RUN_AGENT_LONG_HISTORY") == "1"
 	var inflight, peak, calls atomic.Int32
 	var clients []agentClient
 	for i := 0; i < 3; i++ {
@@ -194,6 +200,9 @@ func TestInferenceMicroIsolation(t *testing.T) {
 				// Match only the caller's private journal. The model never gets account IDs.
 				for n := 0; n < 12; n++ {
 					if strings.Contains(payload, fmt.Sprintf("user-%02d", n)) {
+						if long && (strings.Count(payload, "account-history-") != rounds || strings.Count(payload, fmt.Sprintf("account-history-%02d/", n)) != rounds || !strings.Contains(payload, "/000/") || !strings.Contains(payload, "/179/")) {
+							t.Error("history was lost or crossed accounts")
+						}
 						if strings.Count(payload, "secret-") != 1 || !strings.Contains(payload, fmt.Sprintf("secret-%02d", n)) {
 							t.Error("mixed account memory")
 						}
@@ -217,26 +226,48 @@ func TestInferenceMicroIsolation(t *testing.T) {
 			clients = append(clients, c)
 		}
 	}
+	bodies := make([]string, len(clients))
+	for n := range clients {
+		task := strings.Replace(dotTask, `"prompt":"明晚提醒我去上课"`, fmt.Sprintf(`"memory":true,"prompt":"user-%02d"`, n), 1)
+		if long {
+			var history []string
+			for row := range rounds {
+				history = append(history, fmt.Sprintf("用户 account-history-%02d/%03d/%s\n助手 %s", n, row, strings.Repeat("灯", 480), strings.Repeat("好", 970)))
+			}
+			raw, err := json.Marshal(history)
+			if err != nil {
+				t.Fatal(err)
+			}
+			task = strings.TrimSuffix(task, "}") + `,"history":` + string(raw) + "}"
+		}
+		bodies[n] = task
+	}
 	var wg sync.WaitGroup
-	start := time.Now()
+	elapsed := make([]time.Duration, 2*len(clients))
+	startAll := make(chan struct{})
 	for n, client := range clients {
-		for range 2 {
+		for tab := range 2 {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				task := strings.Replace(dotTask, `"prompt":"明晚提醒我去上课"`, fmt.Sprintf(`"memory":true,"prompt":"user-%02d"`, n), 1)
-				reply := client.request("POST", infer, task)
+				<-startAll
+				begin := time.Now()
+				reply := client.request("POST", infer, bodies[n])
+				elapsed[n*2+tab] = time.Since(begin)
 				if reply.Code != 200 || !strings.Contains(reply.Body.String(), fmt.Sprintf("ok-%02d", n)) {
 					t.Errorf("unexpected result for %d, status %d", n, reply.Code)
 				}
 			}()
 		}
 	}
+	start := time.Now()
+	close(startAll)
 	wg.Wait()
 	if calls.Load() != 24 || peak.Load() > 2 {
 		t.Fatalf("unexpected calls/peak: %d/%d", calls.Load(), peak.Load())
 	}
-	t.Logf("3 households, 12 accounts, 24 tasks with 20 ms fixture: peak %d, elapsed %v", peak.Load(), time.Since(start))
+	slices.Sort(elapsed)
+	t.Logf("3 households, 12 accounts, 24 tasks with 20 ms fixture: peak %d, elapsed %v; body=%d, p50=%s, p95=%s, max=%s", peak.Load(), time.Since(start), len(bodies[0]), elapsed[11], elapsed[22], elapsed[23])
 }
 func TestDotReadSharesOnlyRequestedScalarState(t *testing.T) {
 	a := agentSetup(t, "latest")

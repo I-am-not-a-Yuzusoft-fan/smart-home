@@ -1332,6 +1332,7 @@ paths:
         - { in: query, name: provider, schema: { type: string } }
         - { in: query, name: model, schema: { type: string } }
         - { in: query, name: personal, schema: { type: boolean } }
+        - { in: header, name: X-Model-Revision, description: 已选择的个人密钥版本，密钥变更时应重新选择, schema: { type: string } }
       responses:
         "200":
           description: 探针结果（含 ok/configured/milliseconds/model/detail）
@@ -1342,7 +1343,7 @@ paths:
     post:
       operationId: parseButler
       summary: 解析当前自然语言指令（E3）
-      description: 本地指令支持单次外发预览。直聊需明确授权和指定模型，仅随附同一模型本次直聊的最近四轮，可另行授权设备名称、类型、房间和临时代号。直聊不降级，设备操作须再次确认。
+      description: 本地指令支持单次外发预览。直聊需明确授权和指定模型，可按模型容量随附本次登录同一标签页的相关对话。不同供应商共用 API 历史，切换后须重新授权，可另行授权设备名称、类型、房间和临时代号。直聊不降级，设备操作须再次确认。
       requestBody:
         required: true
         content:
@@ -1377,9 +1378,11 @@ paths:
                     againstWall: { type: boolean }
                 toolFeedback: { type: string, minLength: 1, maxLength: 400, description: 已确认未执行的工具结果，本轮只能生成文字解释 }
                 expectedPersonal: { type: boolean }
+                expectedKeyRevision: { type: string, maxLength: 48, description: 确认外发时的个人模型配置版本 }
                 history:
                   type: array
-                  maxItems: 4
+                  description: 按所选模型的历史字节预算发送本次会话的完整问答，超出容量时优先保留最近对话和相关旧话题，历史不能代表当前授权。
+                  maxItems: 2048
                   items:
                     type: object
                     required: [user, assistant]
@@ -1405,7 +1408,7 @@ paths:
                   type: string
       responses:
         "200":
-          description: 解析与校验结果（confirm / clarify / rejected / unparseable / answer）。全程 AI 的文字答复可以带 subject，表示本轮画布讨论物品的序号，从 1 开始，不具备操作权限。
+          description: 解析与校验结果（confirm / clarify / rejected / unparseable / answer）。全程 AI 的文字答复可以带 subject，表示本轮画布讨论物品的序号，从 1 开始，不具备操作权限。controlBlocked 为真时禁止把本轮答复转成控制卡片。
         "400":
           $ref: "#/components/responses/InvalidRequest"
         "401":
@@ -1539,6 +1542,9 @@ components:
       required: [model, configured, personal, provider, vision]
       properties:
         chatScope: { type: string, description: 登录会话专属的非凭据标识，仅用于隔离当前标签页的聊天记录 }
+        keyRevision: { type: string, description: 个人模型配置的不透明版本号，保存配置后改变，不含密钥信息 }
+        contextTokens: { type: integer, description: 供应商公布的模型上下文或输入上限，未知时省略 }
+        historyBytes: { type: integer, description: 为当轮工具、画布和输出预留空间后的保守历史字节预算 }
         provider: { type: string }
         vision: { type: boolean }
         visionModels:
@@ -1614,6 +1620,8 @@ components:
           type: string
           enum: [ok]
         value: {}
+        observation:
+          $ref: '#/components/schemas/CapabilityState'
         verified:
           type: string
           description: 助手核对提交回执和当前状态后的来源，simulator 表示仿真，device 表示驱动回读，demo 表示演示。

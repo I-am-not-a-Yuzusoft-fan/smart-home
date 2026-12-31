@@ -1,6 +1,7 @@
 import type { EditorContext } from './editorContext.ts'
 import type { ButlerModelStatus } from '../../api/client.ts'
 import type { Draft } from './client.ts'
+import { dotTurns } from '../mascot/threadRecall.ts'
 import { readRaster } from './raster.ts'
 
 export type Inquiry = {
@@ -26,22 +27,35 @@ export function inferInput(
     model: target.model,
     provider: target.provider,
     personal: target.personal,
+    expectedKeyRevision: target.keyRevision,
     imageConsent: !!share.image,
     image: share.image ? image : undefined,
-    history: share.history ? history.slice(-4) : undefined,
+    history: share.history ? dotTurns(history, prompt, target.historyBytes) : undefined,
     inventory: !!share.inventory,
     memory: mode === 'dot' && !!share.memory,
   }
 }
-export type InferenceInput = ReturnType<typeof inferInput> & { editingRoutineId?: string }
+export type InferenceInput = ReturnType<typeof inferInput> & {
+  editingRoutineId?: string
+  editingPreview?: { token: string; draft: import('./client.ts').RoutineDraft }
+  contextRoutineId?: string
+  dialogue?: boolean
+}
 export type Proposal = {
   steps: number
   evidence?: { name: string; room?: string; readings: import('./client.ts').Reading[] }
 } & (
   | { tool: 'routine'; routine: import('./client.ts').RoutineDraft; text?: string; plannedAt?: string }
-  | { tool: 'reply'; text: string }
+  | {
+      tool: 'reply'
+      text: string
+      plannedAt?: string
+      clockReference?: { date: string; minute: number; clock: string }
+    }
   | { tool: 'check_home' }
   | { tool: 'list_routines' }
+  | { tool: 'task_result'; itemId?: string }
+  | { tool: 'follow_result'; itemId?: string }
   | { tool: 'layout'; draft: Draft; text?: string }
   | { tool: 'remember'; text: string }
   | { tool: 'remind'; text: string; minute: number; date?: string }

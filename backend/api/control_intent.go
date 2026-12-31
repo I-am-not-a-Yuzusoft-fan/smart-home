@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"maps"
 	"regexp"
 	"slices"
@@ -8,6 +9,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/google/uuid"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/policy"
 )
@@ -55,6 +58,67 @@ const controlUnit = `(%|℃|°c|摄氏度|度|k|档|挡|级)`
 
 var controlAmount = regexp.MustCompile(`(?:调[整高低亮暗]?到|调至|调成|设置?[为成到]|改[成为到]|开到|拉到|(?:亮度|温度|色温|音量|开合度|开启度|开度)为?|百分之)` + controlNumber + controlUnit + "?")
 var controlShortAmount = regexp.MustCompile(`(?:灯|空调|窗帘|电视|风扇|^)` + controlNumber + controlUnit)
+
+// Scan fractions before integer tokens. The 一 of 一半 or 一成 isn't a
+// request for brightness 1. Relative halves need a verified live baseline.
+var partLevel = regexp.MustCompile(`([一二两三四五六七八九十1-9])成(半)?`)
+var halfRelative = regexp.MustCompile(`(?:当前|原[来先]?|现在|刚才|现有)(?:的?(?:值|亮度|音量|开度))?的?一半|减半|(?:减|降|低|小|暗)(?:少|低)?一半`)
+
+// Relative percentages require a current numeric reading for the same
+// device. Never silently round a half step to a different level.
+func validRelativeHalf(prompt, key string, before, value any) bool {
+	if !halfRelative.MatchString(actionText(prompt)) {
+		return true
+	}
+	current, have := before.(float64)
+	proposed, number := value.(float64)
+	return (key == "brightness" || key == "position" || key == "volume") && have && number && current >= 0 && current <= 100 && proposed == current/2
+}
+
+func (s *Server) relativeHalfConflict(ctx context.Context, home *uuid.UUID, prompt, id, key string, value any) bool {
+	if !halfRelative.MatchString(actionText(prompt)) {
+		return false
+	}
+	// Read again after model I/O. A previous assistant sentence, a remembered
+	// percentage or a similar item's value is not a usable baseline.
+	if home != nil && s.db() != nil {
+		records, err := s.readForModel(ctx, *home, id)
+		if err != nil {
+			return true
+		}
+		for _, r := range records {
+			if r.Key == key {
+				before, _ := sharedReading(key, r.Value)
+				return !validRelativeHalf(prompt, key, before, value)
+			}
+		}
+		return true
+	}
+	return !validRelativeHalf(prompt, key, s.editorReadings(ctx)[id][key], value)
+}
+
+const relativeHalfFeedback = "未执行调节。我没能用这台设备的最新读数核实减半后的数值。你也可以直接指定目标百分比。"
+
+func fractionAmount(text string) (float64, bool) {
+	if halfRelative.MatchString(text) {
+		return 0, false
+	}
+	if strings.Contains(text, "一半") {
+		return 50, true
+	}
+	if m := partLevel.FindStringSubmatch(text); m != nil {
+		n, ok := controlLevel(m[1])
+		if ok {
+			n *= 10
+			if m[2] != "" {
+				n += 5
+			}
+			return n, true
+		}
+	}
+	return 0, false
+}
+
 var controlPowerOn = regexp.MustCompile(`打开|开启|开机|点亮|拉开|全开|解锁|(?:^|请|帮我|给我|现在|立即|马上)开|开(?:灯|风扇|空调|窗帘|电视|一下|[了吧]?$)`)
 var controlPowerOff = regexp.MustCompile(`关闭|关掉|关上|关机|熄灭|拉上|全关|上锁|锁上|(?:^|请|帮我|给我|现在|立即|马上)关|关(?:灯|风扇|空调|窗帘|电视|一下|[了吧]?$)`)
 var controlAdjustment = regexp.MustCompile(`调[整高低亮暗大小快慢暖冷强弱节至到为成速]|切换|设置|设[为到成]|改[为到成]|降[低到]|提[高升]|增[加大]|减[少小]|[高低大亮暗小暖冷快慢强弱](?:一?点儿?|一些)|最[大亮小暗高低强弱]|静音|[高低中]速`)
@@ -75,6 +139,9 @@ func requestsControl(prompt, name string) bool {
 		text = controlReport.ReplaceAllString(text, "")
 	}
 	text = strings.ReplaceAll(text, "开关", "")
+	if halfRelative.MatchString(text) || containsAny(text, "一半亮度", "一半音量", "亮度一半", "开到一半", "开一半", "开半扇") {
+		return true
+	}
 	if controlAdjustment.MatchString(text) || controlAmount.MatchString(text) || controlShortAmount.MatchString(text) ||
 		englishControl.MatchString(prompt) || englishOn.MatchString(prompt) || englishOff.MatchString(prompt) {
 		return true
@@ -139,6 +206,14 @@ func controlSettingConflict(prompt, kind, key string, value any, lo, hi *float64
 		}
 	}
 	var unit string
+	if n, ok := fractionAmount(text); ok {
+		if value != n || (key != "brightness" && key != "position" && key != "volume") {
+			return true
+		}
+		unit = "%"
+		// Keep validating the requested capability and any other numbers.
+		text = partLevel.ReplaceAllString(strings.ReplaceAll(text, "一半", ""), "")
+	}
 	amounts := controlAmount.FindAllStringSubmatch(text, 2)
 	if len(amounts) == 0 {
 		amounts = controlShortAmount.FindAllStringSubmatch(text, 2)

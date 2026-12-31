@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import type { Scene } from './sceneReferences'
 import type { WorkFocus } from './workMemory'
-import { describePlace, decodeFocus, markObserved } from './workMemory'
+import { canContinueControl, describePlace, decodeFocus, endControlFocus, liveFocus, markObserved } from './workMemory'
 import { workForTurn, groundCanvasEdit, carryProposal, acceptProposal } from './spatialIntent'
 
 const scene: Scene = {
@@ -35,14 +35,33 @@ const propose = (s: Scene, text: string, m: WorkFocus) => {
 }
 
 describe('工作记忆与当前画布对齐', () => {
+  it('关闭对话或重获模型授权时保留布局关系，短时设备焦点不能恢复', () => {
+    const live = liveFocus(goal)
+    expect(canContinueControl(live)).toBe(true)
+    for (const prior of [endControlFocus(live), decodeFocus(live)]) {
+      expect(canContinueControl(prior)).toBe(false)
+      expect(prior?.controlAt).toBeUndefined()
+      expect(propose(onFloor, '换到书桌右边', prior!)).toMatchObject({
+        item: 3,
+        near: 2,
+        relation: 'right',
+        onFloor: true,
+      })
+    }
+  })
+
   it('只保存描述性信息，既不存序号也不恢复写权限', () => {
     expect(
       decodeFocus({ ...goal, propose: { token: 'x' }, place: { ...goal.place, edit: 'delete', anchor: 4 } }),
-    ).toEqual(goal)
-    expect(decodeFocus({ id: 'lamp', place: { phase: 'approved', anchorId: 'stand' } })).toEqual({ id: 'lamp' })
+    ).toEqual({ ...goal, controlEnded: true })
+    expect(decodeFocus({ id: 'lamp', place: { phase: 'approved', anchorId: 'stand' } })).toEqual({
+      id: 'lamp',
+      controlEnded: true,
+    })
     expect(decodeFocus({ id: 'a'.repeat(129) })).toBeUndefined()
     expect(decodeFocus({ id: 'lamp', place: { phase: 'applied', anchorId: 'lamp', relation: 'left' } })).toEqual({
       id: 'lamp',
+      controlEnded: true,
     })
   })
   it('重新排序后按 ID 解析；删除参照物或撤销落地后不再声称已经执行', () => {

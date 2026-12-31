@@ -55,9 +55,17 @@ func TestHomeHarnessVerifiesBeforeSuccess(t *testing.T) {
 				var result struct {
 					Status, Verified string
 					Value            *bool
+					Observation      struct {
+						ItemId, CapabilityKey, Source, UpdatedAt string
+						Value                                    *bool
+					}
 				}
 				if err := json.Unmarshal([]byte(a.call(t, "POST", path, confirm, 200)), &result); err != nil || result.Status != "ok" || result.Verified != "simulator" || result.Value == nil || !*result.Value {
 					t.Fatalf("missing checked receipt %+v %v", result, err)
+				}
+				obs := result.Observation
+				if obs.ItemId != id.String() || obs.CapabilityKey != "on" || obs.Value == nil || !*obs.Value || obs.Source == "" || obs.UpdatedAt == "" {
+					t.Fatal("missing the same observation that proved the receipt", obs)
 				}
 			} else if s := a.call(t, "POST", path, confirm, 503); !strings.Contains(s, "核实") {
 				t.Fatal("未证实的结果不能报告成功", s)

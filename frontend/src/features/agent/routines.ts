@@ -7,17 +7,28 @@ import {
   type RoutineDraft,
   type RoutineAction,
 } from './client'
-import { schedule } from './intent'
+import {
+  afterDelay,
+  clock,
+  type ClockPeriod,
+  clockReading,
+  delay,
+  expired,
+  homeTime,
+  numberWord,
+  onceDate,
+} from './intent'
 
 export const repeatLabel = { daily: '每天', weekdays: '工作日', weekends: '周末', once: '仅一次' }
+export function routineTargetName({ room, name }: { room: string; name: string }) {
+  return !room || name.startsWith(room) ? name : room + '的' + name
+}
 export function describeRoutine(r: Routine) {
   return [
     r.title,
     repeatLabel[r.repeat],
     r.date,
-    ...r.actions.map(
-      (a, n) => minuteText(a.minute) + ' ' + onText(a.on) + (r.targets[n].room || '') + r.targets[n].name,
-    ),
+    ...r.actions.map((a, n) => minuteText(a.minute) + ' ' + onText(a.on) + routineTargetName(r.targets[n])),
   ]
     .filter(Boolean)
     .join(' · ')
@@ -54,6 +65,8 @@ const normalized = (text: string) =>
     .replace(/\s/g, '')
     .replace(/^\$routines/, '')
     .replace(/^(?:麻烦你?|请你|帮我|请(?!问)|给我)+/, '')
+    .replace(/^从现在(?:起|开始)(?:计时)?[,。]?/, '')
+    .replace(/^(?:(?:那就?|然后|好的?)[,。]?|你(?=到|等|在))+(?=请|帮我|到|等|在|[\d零一二两三四五六七八九十])/, '')
     .replace(/谢谢(?:你)?[!。]?$/, '')
     .replace(/每?周一到周五/g, '工作日')
     .replace(/每周末/g, '周末')
@@ -62,19 +75,58 @@ const normalized = (text: string) =>
     .replace(/今晚/g, '今天晚上')
     .replace(/明晚/g, '明天晚上')
     .replace(/明早/g, '明天早上')
-const clock = /(?:下午|上午|早上|中午|凌晨|晚上)?[\d一二两三四五六七八九十零]{1,3}(?::\d\d|[点时](?:半|\d{1,2}分?)?钟?)/
-const delay = /[\d一二两三四五六七八九十零]+(?:分钟|小时)后/
+    .replace(new RegExp('(' + clock.source + ')(?:的时候|时候?)', 'g'), '$1')
 const day = /明天|今天|后天|\d{4}-\d{2}-\d{2}/
 const isReminder = /提醒|记住|记得|记下|闹钟|叫我|通知我|喊我|建议我/
-export const reminderOnly = (s: string) => isReminder.test(s) && !s.startsWith('修改定时流程')
+// Even a duration we cannot schedule (seconds, missing anchor) must
+// prevent a timed control from falling through to an immediate switch.
+const durationUnit = /[\d零一二两三四五六七八九十百千万半]+个?半?(?:分钟|小时|秒钟?|刻钟)/
+export const reminderOnly = (s: string) => isReminder.test(s)
 export function hasRoutineTime(text: string) {
   const s = normalized(text).replace(/(高|低|大|小|亮|暗|暖|冷|快|慢|强|弱|柔和)一点/g, '$1')
   return (
     clock.test(s) ||
+    minuteOfHour.test(s) ||
+    explicitMinute.test(s) ||
     delay.test(s) ||
+    durationUnit.test(s) ||
     day.test(s) ||
     /每天|每日|工作日|周末|仅一次|每周|星期|礼拜|周[一二三四五六日天1-7]/.test(s)
   )
+}
+// A clock fragment like "十分钟后" is a duration. "十分的时候" inherits
+// the residential hour. Do not match the minute of 11:10 or words like 十分之一.
+const minuteOfHour =
+  /(?:^|等到|到|在|[,。]|(?:本|[这下]一?个?|每个?)小时的?)([\d零一二两三四五六七八九十百千万]+)分(?:的时候|时候|时|(?=[,。]|把|请|帮我|关|开|拉|打开|启动|熄灭|执行|提醒|再把|准时))/
+const explicitMinute = /[\d零一二两三四五六七八九十百千万]+分(?:的时候|时候|时)/
+const immediateStep =
+  /(?:现在|马上|立即|立刻|赶紧)(?:就|先|再|请|帮我|给我)*(?:(?:把|将)[^,。;!?]{1,40})?(?:开|关|拉开|拉上|打开|启动|停止|熄灭)/
+function withHomeHour(cal: Exclude<ReturnType<typeof calendar>, string>, data: Dashboard) {
+  const body = cal.body.replace(requestStart, '').replace(/^定时任务[,。]?/, '')
+  const ref = body.match(minuteOfHour)
+  if (!ref && !clock.test(body) && explicitMinute.test(body)) return '请说明完整的执行时刻。'
+  if (!ref) return cal
+  if (
+    (cal.date && cal.date !== '今天') ||
+    (cal.repeat && cal.repeat !== 'once') ||
+    /每个?小时/.test(body) ||
+    clock.test(body) ||
+    delay.test(body) ||
+    body.match(new RegExp(minuteOfHour, 'g'))?.length !== 1
+  )
+    return '请分别说明每一步的完整时刻。'
+  const n = numberWord(ref[1])
+  if (!Number.isInteger(n) || n < 0 || n > 59) return '分钟应在 0 到 59 之间。请说一下完整的时刻。'
+  const now = homeTime(data)
+  const slot = now.minute - (now.minute % 60) + n + (ref[0].startsWith('下') ? 60 : 0)
+  if (slot <= now.minute)
+    return '住宅现在是 ' + minuteText(now.minute) + '，本小时的 ' + minuteText(slot) + ' 已到。请说明目标时刻。'
+  if (slot >= 1440 && cal.date) return '下个小时已是明天，请确认执行日期和时刻。'
+  return {
+    body: body.replace(minuteOfHour, minuteText(slot % 1440)),
+    date: slot >= 1440 ? '明天' : '今天',
+    repeat: 'once' as const,
+  }
 }
 const event = /到家|回家|离家|出门/
 const completedEvent =
@@ -145,29 +197,12 @@ function calendar(s: string) {
   return { body, date: dates[0], repeat: repeats.values().next().value }
 }
 
-function onceDate(date: string | undefined, minute: number, data: Dashboard, endOfDay = false) {
-  const plan = schedule((date ?? '') + minuteText(minute) + '执行', data)
-  if (!plan || !('date' in plan) || typeof plan.date !== 'string') return
-  if (!date || !endOfDay) return plan.date
-  // "今晚十二点半" is 00:30 on the next residential calendar date.
-  const next = new Date(plan.date + 'T00:00:00Z')
-  if (!Number.isFinite(next.getTime())) return
-  next.setUTCDate(next.getUTCDate() + 1)
-  return next.toISOString().slice(0, 10)
-}
-
-type Period = 'arrival' | 'afternoon' | 'evening' | undefined
-function readTime(text: string, data: Dashboard, period: Period) {
-  const mark = text.match(clock)?.[0]
-  if (!mark) return
-  if (/^晚上/.test(mark)) period = 'evening'
-  else if (/^(?:下午|中午)/.test(mark)) period = 'afternoon'
-  else if (/^(?:早上|上午|凌晨|\d\d:)/.test(mark) || (period === 'arrival' && mark.includes(':'))) period = undefined
-  let minute = schedule(mark + '执行', data)?.minute ?? NaN
-  const endOfDay = period === 'evening' && minute >= 720 && minute < 780
-  if (endOfDay) minute -= 720
-  else if (period && minute < 720) minute += 720
-  return { minute, period, endOfDay }
+function readTime(text: string, period?: ClockPeriod) {
+  const match = text.match(clock)
+  if (!match) return
+  const at = clockReading(match, period)
+  if ('problem' in at) return { minute: NaN, period, endOfDay: false, problem: at.problem }
+  return { ...at, problem: undefined }
 }
 
 const clean = (s: string) => s.normalize('NFKC').replace(/[\s的·]/g, '')
@@ -234,12 +269,19 @@ function targets(phrase: string, items: AgentItem[], previous: AgentItem[] = [])
 const operation = /打开|开启|启动|拉开|全开|关闭|关掉|关上|停止|关停|熄灭|拉上|全关|开|关/
 const before = new RegExp('^(?:' + operation.source + ')')
 const after = new RegExp('(?:' + operation.source + ')$')
-function instruction(text: string) {
+function instruction(text: string, items: AgentItem[] = []) {
   const body = clean(text.replace(clock, ''))
-    .replace(/^(?:请你?|帮我|麻烦你?|给我|把|将|让|先|再|在|定时|自动|准时|只)+/, '')
+    .replace(/^(?:请你?|帮我|麻烦你?|给我|把|将|让|先|再|在|定时|自动|准时|执行|只)+/, '')
     .replace(/(?:时间|步骤|时候|吧|一下|在|了)+$/, '')
-  // Match verbs at the boundaries only. Names such as 玄关灯 are indivisible.
-  const verb = body.match(before) ?? body.match(after)
+  // Whole inventory names take precedence over verb fragments. In
+  // “把开关打开” the final verb is the command, not the first character.
+  const named = (name: string) => !!name && items.some((i) => clean(i.name) === name || clean(i.room + i.name) === name)
+  const start = body.match(before)
+  const end = body.match(after)
+  const leadingName = end && named(body.slice(0, end.index))
+  if (named(body) || (leadingName && start && named(body.slice(start[0].length))))
+    return { subject: body, on: undefined, ambiguousDirection: true }
+  const verb = leadingName ? end : (start ?? end)
   const subject = verb ? body.replace(verb.index === 0 ? before : after, '') : body
   return { subject: subject.replace(/^一下|在$/g, ''), on: verb ? /开|启动/.test(verb[0]) : undefined }
 }
@@ -315,6 +357,7 @@ const discussion =
   /不要|取消|暂停|别|假设|如果|如何|怎么|是否|吗|[?？]|能否|能不能|不(?:要|用|开|关|执行|启动)|还是|或者/
 const adjust = /亮度|调节|调低|调高|调到|调成|风速|温度|色温|音量|%/
 const missingTime = '请补充有效时间，例如“每天 9:00 关灯”。'
+const endOfWeekday = '晚上十二点已是次日，可能改变工作日或周末的范围。请说明是哪一天的凌晨，或指定日期。'
 const mismatch = '草案中的设备、时间或开关与要求不一致。请核对每个步骤，尚未发布。'
 const requestStart = /^(?:请|帮我|麻烦你?|配置|安排|设置|定制|重新来|重来|另建|新建|再设|再建|一套|一个)+/
 const sceneContext = /^(?:我|一般|通常|平时|下班|会|在|左右)*$/
@@ -390,28 +433,42 @@ function parsePlan(
   if (intent !== 'schedule')
     return checking && intent === 'present' ? '这句话没有要求建立定时任务，未发布任何操作。' : undefined
   s = s.replace(completedEvent, '')
-  const cal = calendar(s)
+  if (hasRoutineTime(s) && immediateStep.test(s)) return '请把即时控制和定时任务分开说明。还没有执行任何操作。'
+  const calendarRequest = calendar(s)
+  if (typeof calendarRequest === 'string') return calendarRequest
+  const cal = withHomeHour(calendarRequest, data)
   if (typeof cal === 'string') return cal
   if (discussion.test(s)) return '如需修改或暂停，请打开「定时任务」。未发布任何操作。'
   if (adjust.test(s)) return '定时任务目前支持开关与窗帘全开全关。请改为指定开关，或设置提醒。'
   const home = /到家|回家/.test(s)
   const away = /出门|离家/.test(s)
   const preset = home || away
-  if (preset && !sceneRequest.test(s) && !clock.test(s) && !delay.test(s))
+  if (preset && !sceneRequest.test(s) && !clock.test(cal.body) && !delay.test(cal.body))
     return '到家和离家事件暂时不能直接触发任务，请说明要在哪个时刻执行。'
   let body = cal.body
     .replace(/(?<![\d:])(\d{1,2})(?=回家|到家)/g, '$1点')
     .replace(/(?:回家|到家|离家|出门)(?:时|后|前)?/g, '')
     .replace(requestStart, '')
+    .replace(/^定时任务[,。]?/, '')
     .replace(/(?:定时)?(?:流程|方案|模式|任务)$/, '')
   const later = body.match(delay)?.[0]
-  const relative = later ? schedule(later + '执行', data) : undefined
-  const relativeDate = relative && 'date' in relative && typeof relative.date === 'string' ? relative.date : undefined
+  const anchoredDelay = later && body.startsWith(later)
+  const relative = later ? afterDelay(later, data) : undefined
+  const relativeDate = relative?.date
   if (later) {
+    const prefix = body.slice(0, body.indexOf(later))
     body = body.replace(delay, '')
-    if (!relativeDate || cal.repeat || clock.test(body) || delay.test(body))
-      return checking ? undefined : '请指定一个有效的延迟时间，或直接填写执行日期和时刻。'
-  }
+    if (
+      !relativeDate ||
+      cal.repeat ||
+      clock.test(body) ||
+      delay.test(body) ||
+      /[.负-]$/.test(prefix) ||
+      durationUnit.test(body)
+    )
+      return '请指定一个有效的延迟时间，或直接填写执行日期和时刻。'
+  } else if (!clock.test(body) && durationUnit.test(body) && !/提前|推迟/.test(body))
+    return '请说明几分钟后执行，或指定完整时刻。定时任务精确到分钟。'
   let minute = relative?.minute ?? (home ? 1020 : away ? 480 : undefined)
   const repeat = cal.repeat ?? (relative ? 'once' : (base?.repeat ?? (preset ? 'daily' : 'once')))
   let actions: RoutineAction[] = []
@@ -420,24 +477,37 @@ function parsePlan(
   if (previous.length !== priorIds.size) return '原任务中的设备已变化，请核对设备后再修改。'
   let unusedTime = false
   let incomplete = false
-  let period: Period = home ? 'arrival' : undefined
+  const unresolved: { minute: number; on?: boolean }[] = []
+  let period: ClockPeriod | undefined = home ? '下午' : undefined
   let endOfDay = false
   for (const clause of clauses(body)) {
-    const at = readTime(clause, data, period)
+    const at = readTime(clause, period)
     if (at) {
-      if (!Number.isFinite(at.minute)) return missingTime
-      if (unusedTime) return checking ? undefined : missingTime
+      if (at.problem) return at.problem
+      if (at.endOfDay && (repeat === 'weekdays' || repeat === 'weekends')) return endOfWeekday
+      if (unusedTime && minute !== at.minute) return '请补充前一个时刻需要操作的设备。'
       if (!actions.length) endOfDay = at.endOfDay
       period = at.period
       minute = at.minute
       unusedTime = true
     }
-    const { subject, on } = instruction(clause)
+    const { subject, on, ambiguousDirection } = instruction(clause, data.items)
+    if (ambiguousDirection) return '请说明要打开还是关闭这件设备。'
     if (on === undefined && (!subject || (preset && sceneContext.test(subject.replace(requestStart, ''))))) continue
     const items = subject ? targets(subject, data.items, previous) : previous
     unusedTime = false
     if (checking && (minute === undefined || on === undefined || (!Array.isArray(items) && !items.explicit))) {
-      // A model can resolve this clause. Keep the other clauses as hard constraints.
+      // One more step needs its own action or a separate timed request.
+      // A conversational aside supplies neither, even after a valid step.
+      const timedRequest = at && /^(?:请你?|帮我|麻烦你?|给我).+/.test(clause.replace(clock, ''))
+      if (
+        !editing &&
+        !preset &&
+        (!later || anchoredDelay) &&
+        minute !== undefined &&
+        (on !== undefined || timedRequest)
+      )
+        unresolved.push({ minute, on })
       incomplete = true
       previous = []
       continue
@@ -462,23 +532,55 @@ function parsePlan(
   // one-off would otherwise turn "on, then off" into "off, then on".
   if (repeat !== 'daily' && actions.some((a, n) => n > 0 && a.minute < 720 && actions[n - 1].minute >= 720))
     return '前后步骤可能跨越午夜。请分成两个任务，并分别说明日期和时刻。'
-  if (
-    checking &&
-    actions.some((a) => !checking.actions.some((b) => a.itemId === b.itemId && a.minute === b.minute && a.on === b.on))
-  )
-    return mismatch
-  if (incomplete) return
+  if (checking) {
+    // Consume named targets first. A single proposal cannot satisfy both a
+    // named lamp and another, unnamed one at the same time.
+    const remaining = [...checking.actions]
+    const required = [
+      ...actions,
+      ...unresolved.filter((a) => a.on !== undefined),
+      ...unresolved.filter((a) => a.on === undefined),
+    ]
+    for (const a of required) {
+      const index = remaining.findIndex(
+        (b) =>
+          (!('itemId' in a) || a.itemId === b.itemId) && a.minute === b.minute && (a.on === undefined || a.on === b.on),
+      )
+      if (index < 0) return mismatch
+      remaining.splice(index, 1)
+    }
+    if (!editing && required.length && remaining.length) return mismatch
+    // All steps now have unique matches. Apply normal calendar checks even
+    // when one of the names came from the model.
+    if (unresolved.length) actions = [...checking.actions]
+  }
+  if (incomplete && (!actions.length || editing)) {
+    // A model may identify an unfamiliar device description without
+    // changing the one unambiguous clock the family supplied.
+    const singleTime = body.match(new RegExp(clock, 'g'))?.length === 1 && !/提前|推迟|左右|之前|之后|以后/.test(body)
+    if (checking && !preset && !editing && minute !== undefined && (anchoredDelay || singleTime)) {
+      if (checking.actions.some((a) => a.minute !== minute)) return mismatch
+      if (repeat === 'once') {
+        const date = relativeDate ?? onceDate(cal.date, minute, data, endOfDay)
+        if (!date || expired(date, minute, data) || checking.date !== date || checking.repeat !== 'once')
+          return mismatch
+      }
+    }
+    return
+  }
   if (!actions.length && preset && minute !== undefined) {
     if (home && away) return '请分别说明到家和离家的步骤。'
     if (checking) return
     actions = defaultScene(data.items, home, minute)
-  } else if (unusedTime) return checking ? undefined : '请补充这个时刻需要操作的设备。'
+  } else if (unusedTime) return '请补充这个时刻需要操作的设备。'
   const problem = validate(actions)
   if (problem) return problem
   actions.sort((a, b) => a.minute - b.minute)
   const date =
     relativeDate ??
     (repeat === 'once' ? onceDate(cal.date ?? base?.date, actions[0].minute, data, endOfDay && !!cal.date) : undefined)
+  if (repeat === 'once' && (!date || expired(date, actions[0].minute, data)))
+    return '这个日期无效或执行时刻已到，请明确一个将来的日期和时刻。'
   const title = base
     ? revisedTitle(base, actions, data.items)
     : home
@@ -502,14 +604,14 @@ export function safeRoutineMismatch(
   editing = false,
 ): string | undefined {
   const s = normalized(prompt)
-  if (s.startsWith('修改定时流程')) return
+  if (!editing && s.startsWith('修改定时流程')) return '请先选择要修改的定时任务。原任务未变，未创建新任务。'
   const cal = calendar(s)
   if (typeof cal === 'string') return cal
   if (cal.repeat && cal.repeat !== proposed.repeat) return mismatch
   const required = parsePlan(s, data, { checking: proposed, editing })
   if (typeof required === 'string') return required
   if (!required) return cal.date && onceDate(cal.date, 0, data) !== proposed.date ? mismatch : undefined
-  if (required.date && required.date !== proposed.date) return mismatch
+  if (required.date && (required.date !== proposed.date || proposed.repeat !== 'once')) return mismatch
   if (required.actions.length !== proposed.actions.length) return mismatch
 }
 
@@ -562,10 +664,12 @@ export function refineRoutine(from: RoutineDraft, text: string, data: Dashboard)
     const parts = remove ? [clause.replace(omit, ''), ''] : clause.split(revise)
     if (parts.length > 2) return unclear
     const [old, change] = parts.length === 1 ? ['', parts[0]] : parts
-    const period = /到家|回家/.test(from.title) ? 'arrival' : undefined
-    const oldTime = readTime(old, data, period)?.minute
-    const updated = readTime(change, data, period)
+    const period = /到家|回家/.test(from.title) ? '下午' : undefined
+    const oldTime = readTime(old, period)?.minute
+    const updated = readTime(change, period)
+    if (updated?.problem) return updated.problem
     const newTime = updated?.minute
+    if (updated?.endOfDay && (repeat === 'weekdays' || repeat === 'weekends')) return endOfWeekday
     if (updated?.endOfDay) endOfDay = true
     if (
       [old, change].some((s) => (s.match(new RegExp(clock, 'g'))?.length ?? 0) > 1) ||

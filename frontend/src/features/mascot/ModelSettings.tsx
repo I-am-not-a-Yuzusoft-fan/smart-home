@@ -9,7 +9,7 @@ import {
   providerLabels,
   type ButlerModelStatus,
 } from '../../api/client.ts'
-import { catalog, keyProviders, modelChangeEvent, type KeyProvider } from './ChatModels.tsx'
+import { catalog, keyProviders, notifyModelChange, type KeyProvider } from './ChatModels.tsx'
 
 const button =
   'rounded-lg border border-border-default bg-bg-surface px-2.5 py-1.5 text-text-primary hover:bg-bg-subtle disabled:opacity-50'
@@ -53,7 +53,7 @@ export default function ModelSettings({ account, onBack }: { account?: string; o
       setKeys((previous) => ({ ...previous, [provider]: '' }))
       setStatus(result)
       setNotice(providerLabels[provider] + (action === 'save' ? ' 密钥已保存' : ' 个人密钥已删除'))
-      window.dispatchEvent(new Event(modelChangeEvent))
+      notifyModelChange()
     } catch (e) {
       setNotice(e instanceof Error ? e.message : '操作失败，请重试。')
     } finally {

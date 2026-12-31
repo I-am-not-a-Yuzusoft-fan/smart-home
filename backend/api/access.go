@@ -324,7 +324,9 @@ func (s *Server) protect(next http.Handler) http.Handler {
 		}
 		if r.Body != nil && r.Method != "GET" {
 			limit := int64(256 << 10)
-			if strings.HasPrefix(r.URL.Path, "/api/plan/underlay") || r.URL.Path == "/api/items/import" {
+			if r.Method == "POST" && (r.URL.Path == "/api/butler/parse" || r.URL.Path == "/api/agent/infer") {
+				limit = maxChatBody
+			} else if strings.HasPrefix(r.URL.Path, "/api/plan/underlay") || r.URL.Path == "/api/items/import" {
 				limit = 12 << 20
 			} else if strings.HasPrefix(r.URL.Path, "/api/plan") {
 				limit = 2 << 20

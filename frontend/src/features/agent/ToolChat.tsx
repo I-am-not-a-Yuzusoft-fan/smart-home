@@ -20,6 +20,7 @@ import {
   type Dashboard,
 } from './client.ts'
 import type { ChatRoute, DotLine } from '../mascot/ChatModels.tsx'
+import { useTranscriptWindow } from '../mascot/useTranscriptWindow.tsx'
 import { editorContext } from './editorContext.ts'
 import InferenceReview from './InferenceReview.tsx'
 import { inferInput, type Inquiry, type InferenceInput } from './inference.ts'
@@ -27,6 +28,9 @@ import { interpret, type ToolIntent } from './intent.ts'
 import SkillPicker from './SkillPicker'
 import DecisionActions from './DecisionActions'
 import { withdrawnRequest, withdrawalNotice } from './spokenTurn'
+import { currentRoutine, factRequest, readOnlyTurn, taskContextNeeded } from './dotFacts'
+import { timedReview as reviewTimedReply, dialogueTurn, personalRequest, previewQuestions } from './dotDialogue'
+import { followHistory, useRoutineFollow } from './useRoutineFollow'
 import { routineEdit, checkRevision, revisionNote, awaitingRevision, resumeRevision } from './routineThread'
 import { RoutineList, RoutineSummary } from './RoutinePanel'
 import type { Routine, RoutineDraft, RoutinePreview } from './client'
@@ -66,6 +70,7 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
   const [pending, setPending] = useState<{ rev: number; card: Card }>()
   const [expired, setExpired] = useState(false)
   const scroll = useRef<HTMLDivElement>(null)
+  const transcript = useTranscriptWindow(messages, rev, scroll, route?.session ?? 0)
   const decision = useRef<HTMLDivElement>(null)
   const request = useRef<AbortController | null>(null)
   const [planning, setPlanning] = useState<AbortController>()
@@ -74,10 +79,21 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
   const due = dueCount(data) - (data.notices?.length ?? 0)
   const canPlan = tools.inventory && workspace.user.role === 'admin'
   const [dismissed, setDismissed] = useState<string[]>([])
-  useEffect(() => {
+  useLayoutEffect(() => {
     setPending(undefined)
+    setQuestion(undefined)
     request.current?.abort()
-  }, [route?.session])
+  }, [
+    route?.session,
+    route?.direct,
+    route?.target?.provider,
+    route?.target?.model,
+    route?.target?.personal,
+    workspace.user.id,
+    workspace.user.householdId,
+    workspace.user.accessRevision,
+  ])
+  useLayoutEffect(() => setQuestion(undefined), [rev])
   const card = pending?.rev === rev ? pending.card : undefined
   const ticket = card && 'result' in card && card.result.token ? card.result : undefined
   const timedReview = ticket?.token ?? (card?.kind === 'manage' ? card.routine.id + card.op : undefined)
@@ -110,15 +126,52 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
   }, [ticket, client, rev])
   const line = (s: string, user = false, sensitive = false) => {
     if (route?.dot) route.dot.append({ text: s, user, sensitive })
-    else setMessages((old) => [...old.slice(-29), { user, text: s }])
+    else setMessages((old) => [...old.slice(-29), { user, text: s, sensitive }])
+  }
+  function appendPrivate(text: string) {
+    const entry = { text, privateRevision: rev }
+    if (route?.dot) route.dot.append(entry)
+    else setMessages((old) => [...old.slice(-29), entry])
+    return entry
+  }
+  function privateLine(text: string) {
+    appendPrivate(text)
+  }
+  const facts = useRoutineFollow({
+    client,
+    data,
+    user: workspace.user,
+    route,
+    accept,
+    display: appendPrivate,
+    last: messages.at(-1),
+  })
+  function stopFollow() {
+    const note = facts.following ? '已停止在此窗口跟进。原定时任务没有变化。' : '此窗口没有正在跟进的任务。'
+    facts.stop()
+    privateLine(note)
+  }
+  function localFact(prompt: string) {
+    if (!enabled || busy || card || !prompt) return false
+    const fact = factRequest(prompt, messages, undefined, data.items)
+    if (!fact) return false
+    setText('')
+    const sensitive = personalRequest(prompt)
+    line(prompt, true, sensitive)
+    if (fact.kind === 'stop') stopFollow()
+    else {
+      const controller = new AbortController()
+      request.current?.abort()
+      request.current = controller
+      run(() => facts.read(fact, controller.signal, !sensitive))
+    }
+    return true
   }
   async function checkHome(signal: AbortSignal) {
     const report = await client.checkup(signal)
     if (signal.aborted) return
     if (report.revision !== rev) return line('授权已更新，请重新核对后再检查。')
-    const entry: DotLine = { text: report.text, privateRevision: rev }
-    if (route?.dot) route.dot.append(entry)
-    else setMessages((old) => [...old.slice(-29), entry])
+    privateLine(report.text)
   }
   function localCheck(prompt: string) {
     if (busy || card) return
@@ -167,7 +220,7 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
     line(prompt, true)
     if (typeof target === 'string') {
       line(target)
-      route?.dot?.remember('用户询问原有任务。' + target)
+      route?.dot?.remember(dialogueTurn(prompt, target))
     } else if (target.op === 'resume') {
       // Restoring is a fresh publication with the usual capability, device,
       // overlap and physical-device checks. A previous grant is never reused.
@@ -209,22 +262,25 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
       run(() => previewRoutine(next, card.id))
       return
     }
+    if (card.kind === 'routine') {
+      // The server exchanges this ticket for read-only context. Neither
+      // the credential nor the draft's internal IDs are sent to the model.
+      submitted.current = card.result.token
+      setPending(undefined)
+      directMessage(note, note, card.id, { token: card.result.token, draft: card.draft })
+      return
+    }
     const summary =
-      card.kind === 'routine'
-        ? describeRoutine(card.result.routine)
-        : card.kind === 'switch'
-          ? itemName(card.result.item) + ' ' + describeSetting(card.result)
-          : card.kind === 'note'
-            ? card.note
-            : card.summary
+      card.kind === 'switch'
+        ? itemName(card.result.item) + ' ' + describeSetting(card.result)
+        : card.kind === 'note'
+          ? card.note
+          : card.summary
     setPending(undefined)
     if (route?.direct) {
-      const type = card.kind === 'routine' ? '定时流程' : '待确认方案'
       directMessage(
-        ('修改' + type + '，只生成新草案。原方案：' + summary.slice(0, 220) + '。修改要求：' + note).slice(0, 500),
+        ('修改待确认方案，只生成新草案。原方案：' + summary.slice(0, 220) + '。修改要求：' + note).slice(0, 500),
         note,
-        card.kind === 'routine' ? card.id : undefined,
-        card.kind === 'routine' ? card.draft : undefined,
       )
     } else {
       setText(note)
@@ -270,10 +326,16 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
       } else if (card.kind === 'switch') {
         const response = await client.switch(rev, card.result)
         setPending(undefined)
-        const proof = checkedReceipt(response, card.result.token, card.result.on ?? card.result.value)
+        const proof = checkedReceipt(
+          response,
+          card.result.token,
+          card.result.on ?? card.result.value,
+          card.result.item.id,
+          card.result.capability ?? 'on',
+        )
         const receipt = [itemName(card.result.item), '已执行', proof, describeSetting(card.result)].join(' · ')
         line(receipt)
-        route?.dot?.remember('确认结果 ' + receipt)
+        route?.dot?.remember('用户已确认设备操作，执行回执已核实。当前状态需另行查询。')
         accept(await client.dashboard())
       } else if (card.kind === 'note') {
         const next = await client.save(rev, card.item.id, { ...card.item.memo, note: card.note })
@@ -299,7 +361,8 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
       case 'attach':
         return line('请在智能助手中选择导入。')
       case 'say':
-        return line(action.text)
+        // The local interpreter can return inventory readings and private notes in plain text.
+        return privateLine(action.text)
       case 'view':
         return setView(action.view)
       case 'add': {
@@ -319,8 +382,9 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
       }
       case 'inspect': {
         const info = await client.insights(action.item.id)
+        if (controller.signal.aborted) return
         const readings = info.readings.map((r) => readText(r, data.zone)).join('\n')
-        return line(
+        return privateLine(
           [
             itemName(action.item),
             '近半小时本人开 / 关指令 ' + info.commandsOn + ' / ' + info.commandsOff + ' 次',
@@ -350,13 +414,15 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
       mode,
       prompt,
       canvas: currentCanvas(),
-      history: messages
-        .filter((m) => m.user)
-        .slice(-4)
-        .map((m) => m.text),
+      history: previewQuestions(messages),
     })
   }
-  function directMessage(prompt: string, revising?: string, editingId?: string, priorDraft?: RoutineDraft) {
+  function directMessage(
+    prompt: string,
+    revising?: string,
+    editingId?: string,
+    editingPreview?: InferenceInput['editingPreview'],
+  ) {
     if (!enabled || busy || (card && !revising) || !prompt || !route?.direct || !route.target?.configured) return
     const continuation = !revising ? resumeRevision(prompt, data, messages) : undefined
     const prior = revising
@@ -366,16 +432,34 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
       setText('')
       line(prompt, true)
       line(prior)
-      route.dot?.remember('用户 ' + prompt.slice(0, 200) + '\n助手 ' + prior)
+      route.dot?.remember(dialogueTurn(prompt, prior))
       return
     }
-    const history = route.dot?.history ?? []
+    const history = (route.dot?.historyFor?.(prompt) ?? route.dot?.history ?? []).map(followHistory)
     const id = editingId ?? prior?.id
+    const receipt = route.dot?.publishedRoutineId
+    const contextRoutineId =
+      !id &&
+      !revising &&
+      route.devices &&
+      canPlan &&
+      tools.schedule &&
+      receipt &&
+      data.routines?.some((r) => currentRoutine(r, receipt, workspace.user.accessRevision, data.zone)) &&
+      taskContextNeeded(prompt)
+        ? receipt
+        : undefined
     const input = inferInput(
-      { mode, prompt, history, target: route.target, canvas: route.canvas ? currentCanvas() : undefined },
-      { inventory: route.devices && tools.inventory, history: true, canvas: route.canvas },
+      { mode, prompt, history, target: route.target },
+      { inventory: route.devices && tools.inventory, history: true },
     )
-    submitTask({ ...input, editingRoutineId: id }, route.session, revising, priorDraft ?? prior, continuation?.request)
+    submitTask(
+      { ...input, dialogue: true, editingRoutineId: id, editingPreview, contextRoutineId },
+      route.session,
+      revising,
+      editingPreview?.draft ?? prior,
+      continuation?.request,
+    )
   }
   function submitTask(
     input: InferenceInput,
@@ -391,21 +475,50 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
     request.current = controller
     run(async () => {
       let recorded = false
+      const prompt = display ?? input.prompt
+      let sensitive = !!input.memory || personalRequest(prompt)
+      const remember = (answer: string) => {
+        if (session && !sensitive) route?.dot?.remember(dialogueTurn(prompt, answer))
+      }
       try {
         setPlanning(controller)
         const proposal = await client.infer(rev, input, controller.signal).finally(() => setPlanning(undefined))
         if (controller.signal.aborted) return
         setQuestion(undefined)
         setText('')
-        line(display ?? input.prompt, true)
+        sensitive ||= proposal.tool === 'remember' || proposal.tool === 'remind' || proposal.tool === 'note'
+        line(prompt, true, sensitive)
         recorded = true
+        if (proposal.tool === 'task_result' || proposal.tool === 'follow_result') {
+          const fact = factRequest(prompt, messages, proposal, data.items)
+          if (!fact || !input.inventory) {
+            const note = '你想查哪条任务或哪台设备的状态？'
+            remember(note)
+            return line(note)
+          }
+          if (fact.kind === 'stop') return stopFollow()
+          return await facts.read(fact, controller.signal, !!session && !sensitive)
+        }
+        if (
+          (proposal.tool === 'switch' ||
+            proposal.tool === 'routine' ||
+            proposal.tool === 'remind' ||
+            proposal.tool === 'remember' ||
+            proposal.tool === 'note') &&
+          !prior &&
+          !display &&
+          readOnlyTurn(input.prompt)
+        ) {
+          const note = '这次没有执行新操作。你想查哪台设备的状态或哪条任务的执行结果？'
+          line(note)
+          remember(note)
+          return
+        }
         if (proposal.evidence) {
           const { room, name, readings } = proposal.evidence
           const title = ['已查询', room, name].filter(Boolean).join(' · ')
           const record = readings.map((r) => readText(r, data.zone)).join('\n')
-          const entry: DotLine = { text: title + '\n' + (record || '暂无可核实的读数。'), privateRevision: rev }
-          if (route?.dot) route.dot.append(entry)
-          else setMessages((old) => [...old.slice(-29), entry])
+          privateLine(title + '\n' + (record || '暂无可核实的读数。'))
         }
         if (proposal.tool === 'check_home') return await checkHome(controller.signal)
         if (proposal.tool === 'list_routines') {
@@ -417,6 +530,26 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
           return
         }
         const source = input.model + ' · ' + proposal.steps + ' 轮'
+        if (
+          session &&
+          canPlan &&
+          !editingId &&
+          !prior &&
+          !display &&
+          !sensitive &&
+          !proposal.evidence &&
+          !readOnlyTurn(prompt)
+        ) {
+          const draft = reviewTimedReply(prompt, proposal, data)
+          if (draft) {
+            await previewRoutine(draft, undefined, controller.signal)
+            if (controller.signal.aborted) return
+            const note = '模型只返回了文字。已按住宅时间和你的原话核对草案，尚未发布。'
+            line(note)
+            remember(note)
+            return
+          }
+        }
         if (session && proposal.tool !== 'routine') {
           const summary =
             proposal.tool === 'reply'
@@ -424,11 +557,12 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
               : proposal.tool === 'switch'
                 ? '待确认设备 ' + (data.items.find((i) => i.id === proposal.itemId)?.name || '') + '，未执行。'
                 : '已提出方案，是否执行以确认结果为准'
-          route?.dot?.remember('用户 ' + input.prompt.slice(0, 220) + '\n助手 ' + summary.slice(0, 265))
+          remember(proposal.evidence ? '查询了设备记录，具体读数仅在窗口内显示。' : summary)
         }
         if (proposal.tool === 'reply') {
           const responseText = source + '\n' + proposal.text
-          if (session && route?.dot && editingId && !display && awaitingRevision(input.prompt)) {
+          if (proposal.evidence || sensitive) privateLine(responseText)
+          else if (session && route?.dot && editingId && !display && awaitingRevision(input.prompt)) {
             route.dot.append({ text: responseText, waitingRoutineId: editingId })
           } else line(responseText)
           return
@@ -446,7 +580,7 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
           const mismatch = checkRevision(requestText, data, proposal.routine, prior, proposal.plannedAt)
           if (mismatch) {
             line(mismatch)
-            if (session) route?.dot?.remember('用户 ' + requestText.slice(0, 200) + '\n助手 ' + mismatch.slice(0, 240))
+            remember(mismatch)
             return
           }
           const changed =
@@ -457,7 +591,7 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
           if (controller.signal.aborted) return
           const note = editingId ? '已拟好修改，确认后会替换原任务。' : '已拟好时间和步骤，请核对后再发布。'
           line(source + ' · ' + note)
-          if (session) route?.dot?.remember('用户 ' + requestText.slice(0, 215) + '\n助手 ' + note)
+          remember(note)
           return
         }
         if (wantsRoutine(input.prompt) || editingId || input.prompt.startsWith('修改定时流程'))
@@ -484,22 +618,19 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
         if (controller.signal.aborted) return
         setQuestion(undefined)
         if (!recorded) {
-          line(display ?? input.prompt, true)
+          line(prompt, true, sensitive)
           setText('')
         }
-        const reason = errorText(e).slice(0, 350)
-        line(reason)
-        if (session)
-          route?.dot?.remember(
-            '用户 ' + (display ?? input.prompt).slice(0, 210) + '\n助手 这一步没能完成。' + reason.slice(0, 240),
-          )
+        const reason = errorText(e)
+        line(reason, false, sensitive)
+        remember('这一步没能完成。' + reason)
       }
     })
   }
   function send(value: string) {
     const prompt = value.trim()
     if (!prompt || busy || card || !enabled) return
-    line(prompt, true)
+    line(prompt, true, personalRequest(prompt))
     setText('')
     const controller = new AbortController()
     request.current?.abort()
@@ -651,8 +782,21 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
             </Button>
           ))}
           {route?.dot && messages.length > 0 && (
-            <Button size="xs" variant="ghost" disabled={busy} onClick={route.dot.clear}>
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled={busy}
+              onClick={() => {
+                facts.stop()
+                route.dot?.clear()
+              }}
+            >
               清空对话
+            </Button>
+          )}
+          {facts.following && (
+            <Button size="xs" variant="ghost" onClick={stopFollow}>
+              停止跟进
             </Button>
           )}
         </div>
@@ -666,8 +810,10 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
       >
         {(!tools.inventory || !tools.control) && (
           <p className="rounded-lg border border-border-default bg-bg-app px-3 py-2 text-xs leading-5 text-text-secondary">
-            即时设备控制未开启。请在上方「工具权限」勾选{!tools.inventory ? '「读取物品与状态」和' : ''}「Dot
-            设备控制」并保存。
+            即时设备控制未开启。
+            {tools.inventory
+              ? '仍可查询设备读数' + (canPlan && tools.schedule ? '和定时任务回执。' : '。')
+              : '查看设备状态需要「读取物品与状态」权限。'}
           </p>
         )}
         {(data.notices ?? []).map((n) => {
@@ -741,19 +887,18 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
             ))}
           </div>
         )}
-        {messages
-          .filter((m) => m.privateRevision === undefined || m.privateRevision === rev)
-          .map((m, n) => (
-            <div
-              key={n}
-              className={
-                'w-fit max-w-[95%] whitespace-pre-wrap break-words rounded-xl px-3 py-2 text-[13px] leading-relaxed ' +
-                (m.user ? 'ml-auto bg-accent-soft text-text-primary' : 'border border-border-default bg-bg-app')
-              }
-            >
-              {m.text}
-            </div>
-          ))}
+        {transcript.more}
+        {transcript.rows.map((m, n) => (
+          <div
+            key={n + transcript.start}
+            className={
+              'w-fit max-w-[95%] whitespace-pre-wrap break-words rounded-xl px-3 py-2 text-[13px] leading-relaxed ' +
+              (m.user ? 'ml-auto bg-accent-soft text-text-primary' : 'border border-border-default bg-bg-app')
+            }
+          >
+            {m.text}
+          </div>
+        ))}
         {card && (
           <div
             ref={decision}
@@ -859,6 +1004,7 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
             return jump('routines')
           }
           if (isHomeCheck(text)) return localCheck(text.trim())
+          if (localFact(text.trim())) return
           if (route?.direct) directMessage(text.trim())
           else send(text)
         }}

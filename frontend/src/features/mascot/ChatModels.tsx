@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react'
 import { accessSignal } from '../../api/sessionBoundary.ts'
+import { appendDot, dotText, dotTurns, rememberDotTurn, type DotLine, type DotTranscript } from './threadRecall.ts'
+export type { DotLine } from './threadRecall.ts'
 import { channelKey, readTab, writeTab, useThread } from './sessionChat.ts'
 import { Check, Cloud, Cpu, KeyRound } from 'lucide-react'
 import {
@@ -17,21 +19,24 @@ export const catalog = {
 }
 export type KeyProvider = keyof typeof catalog
 export const keyProviders = Object.keys(catalog) as KeyProvider[]
-export const modelChangeEvent = 'butler-keys-updated'
+const modelChangeEvent = 'butler-keys-updated'
 
-export type DotLine = {
-  sensitive?: boolean
-  user?: boolean
-  text: string
-  privateRevision?: number
-  waitingRoutineId?: string
+// No credential, identifier, transcript or content crosses tabs.
+export function notifyModelChange() {
+  window.dispatchEvent(new Event(modelChangeEvent))
+  try {
+    localStorage.setItem(modelChangeEvent, String(Date.now()))
+  } catch {
+    /* server also checks key revision */
+  }
 }
-type DotTranscript = { publishedRoutineId?: string; messages: DotLine[]; history: string[] }
+
 type Approval = { canvas: boolean; devices: boolean; session: number }
 export type ChatRoute = {
   dot?: DotTranscript & {
     append: (line: DotLine) => void
     remember: (text: string) => void
+    historyFor?: (prompt: string) => string[]
     published?: (id: string | undefined) => void
     clear: () => void
   }
@@ -45,33 +50,6 @@ type Selection = { provider: ModelProvider; model: string }
 const preference = (account: string) => 'smarthome:butler-model:' + account
 function versions(option: ButlerModelStatus) {
   return option.provider === 'custom' ? [option.model] : catalog[option.provider]
-}
-
-const receiptId = (id: unknown) =>
-  typeof id === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id) ? id : undefined
-function dotText(value: unknown): DotTranscript {
-  const data = value as Partial<DotTranscript> | null
-  const messages = Array.isArray(data?.messages)
-    ? data.messages.slice(-100).flatMap((m) =>
-        m && typeof m.text === 'string' && m.privateRevision === undefined && !m.sensitive
-          ? [
-              {
-                text: m.text.slice(0, 4000),
-                user: m.user === true,
-                waitingRoutineId: m.user ? undefined : receiptId(m.waitingRoutineId),
-              },
-            ]
-          : [],
-      )
-    : []
-  const history = Array.isArray(data?.history)
-    ? data.history
-        .filter((t) => typeof t === 'string')
-        .slice(-4)
-        .map((t) => t.slice(0, 500))
-    : []
-  const publishedRoutineId = receiptId(data?.publishedRoutineId)
-  return { messages, history, publishedRoutineId }
 }
 
 export function useChatModels(account: string | undefined, scope: string, open: boolean, canEdit: boolean) {
@@ -101,7 +79,11 @@ export function useChatModels(account: string | undefined, scope: string, open: 
     function refresh() {
       reload((n) => n + 1)
     }
+    const sync = (e: StorageEvent) => {
+      if (e.key === modelChangeEvent) refresh()
+    }
     window.addEventListener(modelChangeEvent, refresh)
+    window.addEventListener('storage', sync)
     const pending = new AbortController()
     getButlerModel(account, AbortSignal.any([pending.signal, access, AbortSignal.timeout(10000)]))
       .then((status) => {
@@ -118,7 +100,9 @@ export function useChatModels(account: string | undefined, scope: string, open: 
         const key = channelKey(scope, session) + ':mode'
         // Store only the approved route and scope. Always recompute capabilities
         // and make a fresh in-memory review epoch. One-shot grants never resume.
-        const prior = readTab(key) as (Selection & { personal: boolean; canvas: boolean }) | null
+        const prior = readTab(key) as
+          | (Selection & { personal: boolean; canvas: boolean; history?: string; keyRevision?: string })
+          | null
         if (
           session &&
           !revision &&
@@ -128,7 +112,14 @@ export function useChatModels(account: string | undefined, scope: string, open: 
           prior.personal === selected.personal &&
           prior.canvas === canEdit
         ) {
-          approve({ session: Date.now(), canvas: canEdit, devices: true })
+          // The original approval covered four turns. Ask once before
+          // expanding that scope, without erasing the existing API chat.
+          if (prior.history === 'session' && prior.keyRevision === selected.keyRevision)
+            approve({ session: Date.now(), canvas: canEdit, devices: true })
+          else {
+            writeTab(key, undefined)
+            setReview(true)
+          }
         } else writeTab(key, undefined)
       })
       .catch(() => {
@@ -138,6 +129,7 @@ export function useChatModels(account: string | undefined, scope: string, open: 
       current = false
       pending.abort()
       window.removeEventListener(modelChangeEvent, refresh)
+      window.removeEventListener('storage', sync)
     }
   }, [account, scope, requested, revision, access, canEdit, pref])
   const option = choices.find((o) => o.provider === selection?.provider)
@@ -148,7 +140,14 @@ export function useChatModels(account: string | undefined, scope: string, open: 
       writeTab(
         grant,
         next && target
-          ? { provider: target.provider, model: target.model, personal: target.personal, canvas: next.canvas }
+          ? {
+              provider: target.provider,
+              model: target.model,
+              personal: target.personal,
+              canvas: next.canvas,
+              history: 'session',
+              keyRevision: target.keyRevision,
+            }
           : undefined,
       )
     approve(next)
@@ -165,13 +164,15 @@ export function useChatModels(account: string | undefined, scope: string, open: 
   }
   const direct = !!(approval && target?.configured)
   const thread = channelKey(scope, login, direct ? target : undefined)
-  const [dot, updateDot] = useThread(thread + ':dot', dotText)
+  const [dot, updateDot, dotRetention] = useThread(thread + ':dot', dotText)
   const route: ChatRoute = {
     dot: {
       ...dot,
-      append: (line) => updateDot((d) => ({ ...d, messages: [...d.messages.slice(-99), line] })),
+      history: direct ? dot.history : [],
+      historyFor: (prompt) => (direct ? dotTurns(dot.history, prompt, target?.historyBytes) : []),
+      append: (line) => updateDot((d) => appendDot(d, line)),
       remember: (text) => {
-        if (direct) updateDot((d) => ({ ...d, history: [...d.history.slice(-3), text.slice(0, 500)] }))
+        if (direct) updateDot((d) => rememberDotTurn(d, text))
       },
       published: (id) => updateDot((d) => ({ ...d, publishedRoutineId: id })),
       clear: () => updateDot({ messages: [], history: [] }),
@@ -184,6 +185,7 @@ export function useChatModels(account: string | undefined, scope: string, open: 
   }
   return {
     route,
+    dotRetention,
     choices,
     select,
     failed,
@@ -297,10 +299,8 @@ export function ChatModels({
           {target.configured ? (
             <>
               <p>
-                所选模型会收到你的消息、最多四轮相关对话和可见设备信息。编辑时还会分享画布和当前摆放任务的对象、位置和进度。在
-                Dot
-                修改已发布的任务时，会分享该任务的时间、重复方式和操作步骤。模型调用可能产生费用。服务不可用时停止，不会自动降级。本地聊天单独保存。切换供应商或模型会沿用这次登录的
-                API 对话，确认后新的供应商也能收到相关历史。
+                所选模型会收到当前消息、可见设备信息和本次会话的 API
+                对话。容量允许时会附上全部可分享的历史，超出时优先保留近期对话和相关旧记录。长对话可能增加费用。切换供应商或模型后，重新授权会沿用此历史。本地对话单独保存。
               </p>
               {canShareCanvas && (
                 <div className="rounded-lg border border-accent-border bg-accent-soft p-2 text-text-primary">
@@ -311,7 +311,8 @@ export function ChatModels({
                 </div>
               )}
               <p>
-                删除和设备控制会先请你确认。若画布操作受阻，助手可将原因发给本次模型再解释一次，可能额外计费。图片只在单次确认后发送。当前标签页本次登录内，收起、重开或刷新会保留模式。关闭全程
+                删除和设备控制需确认。Dot
+                追问任务时会标出关联设备，修改时还会分享该任务的时间、重复方式和步骤。工具受阻时可再请求一次解释，可能额外计费。图片须单次确认。服务不可用时停止，不会自动降级。当前标签页本次登录内，收起、重开或刷新会保留模式。关闭全程
                 AI、切换模型或退出登录即结束授权。Dot 仍使用单独的工具权限。
               </p>
             </>

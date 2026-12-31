@@ -1,6 +1,7 @@
 import type { InferenceInput, Proposal } from './inference.ts'
 import { request, type SessionUser } from '../../api/client.ts'
 import type { DraftWall } from './trace.ts'
+import { useLiveStore } from '../../store/liveState.ts'
 
 export type AgentUser = SessionUser
 export type SkillEntry = {name:string; title:string; description:string; example:string; tools:string[]}
@@ -91,10 +92,27 @@ export type PlanPreview = Ticket & {
   roomAssignedCount?: number
   conflicts?: string[]
 }
-export function checkedReceipt(result: import('../../api/client').CommandResult, id: string, wanted: unknown) {
+export function checkedReceipt(
+  result: import('../../api/client').CommandResult,
+  id: string,
+  wanted: unknown,
+  itemId: string,
+  key: string,
+) {
   if (result?.requestId !== id || result.status !== 'ok' || result.value !== wanted ||
     (result.verified !== 'device' && result.verified !== 'simulator'))
     throw Error('操作结果待核实。请先查看当前设备状态，勿重复下发。')
+  const observation = result.observation
+  if (observation) {
+    if (observation.itemId !== itemId || observation.capabilityKey !== key || observation.value !== wanted ||
+        !['manual', 'automation', 'device'].includes(observation.source) ||
+        !Number.isFinite(Date.parse(observation.updatedAt)) ||
+        (result.verified === 'device' && observation.source !== 'device'))
+      throw Error('回执与设备状态不一致。请先查看当前设备状态，勿重复下发。')
+    // Immediately reflect the verified observation. The live store keeps a
+    // newer websocket reading if a second command already superseded ours.
+    useLiveStore.getState().reconcileItemStates(itemId, [observation])
+  }
   return result.verified === 'device' ? '设备回读一致' : '仿真状态已核对'
 }
 export type DeviceSetting = { on: boolean; capability?: never; value?: never } | { capability: string; value: number | string; on?: null }

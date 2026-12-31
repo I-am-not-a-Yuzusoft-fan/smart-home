@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { providerLabels, type ButlerModelStatus } from '../../api/client.ts'
 import { Button } from '../../components/ui/button.tsx'
 import type { Dashboard } from './client.ts'
+import { dotTurns } from '../mascot/threadRecall.ts'
 import { inferInput, type InferenceInput, type Inquiry, type Share } from './inference.ts'
 
 export default function InferenceReview({
@@ -22,7 +23,8 @@ export default function InferenceReview({
   onSubmit: (v: InferenceInput) => void
 }) {
   const [share, setShare] = useState<Share>({})
-  const { draft, history, image, mode } = question
+  const { draft, image, mode } = question
+  const history = dotTurns(question.history, question.prompt, target?.historyBytes)
   function choice(key: keyof Share, label: string) {
     return (
       <label className="flex items-start gap-2 py-1.5 text-text-primary">
@@ -89,7 +91,7 @@ export default function InferenceReview({
           choice('memory', '附上个人记忆、提醒，以及所选清单的物品备注和已授权的习惯建议')}
         {!!history.length && (
           <>
-            {choice('history', '附上最近 ' + history.length + ' 条本人的提问')}
+            {choice('history', '附上本次会话的 ' + history.length + ' 条本人的提问')}
             {share.history && (
               <ol className="space-y-1 rounded-lg bg-bg-subtle p-2">
                 {history.map((s, i) => (
@@ -110,7 +112,7 @@ export default function InferenceReview({
           variant="default"
           disabled={busy || !ready}
           onClick={() => {
-            if (ready && target) onSubmit(inferInput({ ...question, target }, share))
+            if (ready && target) onSubmit(inferInput({ ...question, history, target }, share))
           }}
         >
           {busy ? '正在规划…' : '确认外发'}

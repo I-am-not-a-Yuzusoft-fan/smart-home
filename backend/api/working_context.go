@@ -101,10 +101,35 @@ func projectSupports(c *gen.EditorCanvas, rows []map[string]any) {
 	if c.Items == nil {
 		return
 	}
+	mounts := map[string]string{}
+	if c.Catalog != nil {
+		for _, t := range *c.Catalog {
+			switch t.Mount {
+			case "floor", "wall", "ceiling":
+				mounts[t.Key] = t.Mount
+			}
+		}
+	}
 	var surfaces []int
 	objects := make([]furnitureMove, len(*c.Items))
 	for i, item := range *c.Items {
-		if item.Key == nil || item.Width == nil || item.Depth == nil || *item.Width <= 0 || *item.Depth <= 0 || item.Wall != nil {
+		if item.Wall != nil {
+			rows[i]["surface"] = "wall"
+			continue
+		}
+		if item.Key != nil {
+			// Use the editor's mounting metadata, even for non-tabletop items.
+			// A freestanding purifier beside a desk is not a desk attachment.
+			if m := mounts[*item.Key]; m != "" {
+				if m != "floor" || !tabletop(*item.Key) {
+					rows[i]["surface"] = m
+				}
+				if m != "floor" {
+					continue
+				}
+			}
+		}
+		if item.Key == nil || item.Width == nil || item.Depth == nil || *item.Width <= 0 || *item.Depth <= 0 {
 			continue
 		}
 		objects[i] = furnitureMove{TypeKey: *item.Key, FromX: item.X, FromY: item.Y, Rotation: item.Rotation, box: placedBox{Mount: "floor", Width: *item.Width, Depth: *item.Depth}}

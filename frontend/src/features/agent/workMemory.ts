@@ -20,9 +20,30 @@ export type WorkFocus = {
   selection?: string
   inferred?: boolean
   passive?: boolean
+  controlEnded?: boolean
+  controlAt?: number
   lostAnchor?: boolean
   place?: Place
 }
+
+// A short instruction can refer to a live target, never to a saved layout.
+// Expire it even when the tab was left open or timers were suspended.
+export function liveFocus(focus?: WorkFocus): WorkFocus | undefined {
+  if (!focus || focus.controlEnded || focus.inferred || focus.passive) return focus
+  return { ...focus, controlAt: Date.now() }
+}
+
+export function endControlFocus(focus?: WorkFocus): WorkFocus | undefined {
+  if (!focus || focus.controlEnded) return focus
+  return { ...focus, controlEnded: true, controlAt: undefined }
+}
+
+export function canContinueControl(focus?: WorkFocus): focus is WorkFocus {
+  if (!focus || focus.controlEnded || focus.inferred || focus.passive || focus.controlAt === undefined) return false
+  const age = Date.now() - focus.controlAt
+  return age >= 0 && age < 300_000
+}
+
 export type PlacementContext = Location & { anchor?: number; roomIndex?: number }
 const relations: SpatialRelation[] = [
   'beside',
@@ -39,7 +60,9 @@ const relations: SpatialRelation[] = [
 const ref = (x: unknown): x is string => typeof x === 'string' && x.length > 0 && x.length <= 128 && !/\s/.test(x)
 export function decodeFocus(raw: unknown): WorkFocus | undefined {
   if (!raw || typeof raw !== 'object' || !('id' in raw) || !ref(raw.id)) return
-  const result: WorkFocus = { id: raw.id }
+  // A restored layout can resolve “move it to the right”. It cannot supply
+  // an implicit device for “switch on” in a new editor/model session.
+  const result: WorkFocus = { id: raw.id, controlEnded: true }
   if ('lostAnchor' in raw && raw.lostAnchor === true) result.lostAnchor = true
   if ('inferred' in raw && raw.inferred === true) result.inferred = true
   if ('passive' in raw && raw.passive === true) result.passive = true

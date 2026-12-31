@@ -785,6 +785,7 @@ def household_chat(page):
 
 if __name__ == "__main__":
     fixture = json.load(sys.stdin)
+    flow = fixture.pop("flow", "household")
     origin = fixture["url"]
     assert re.fullmatch(r"http://127\.0\.0\.1:[0-9]+", origin)
     with sync_playwright() as p:
@@ -808,7 +809,14 @@ if __name__ == "__main__":
         page.on("pageerror", lambda e: print("browser error", str(e)[:140]))
         page.goto(origin)
         try:
-            household_chat(page)
+            if flow == "long":
+                from check_conversation_context import long_conversation
+                long_conversation(page)
+            elif flow == "continuity":
+                from check_conversation_context import continuity
+                continuity(page)
+            else:
+                household_chat(page)
         except Exception:
             page.screenshot(path=".cache/household-chat-failure.png")
             raise

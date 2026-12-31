@@ -83,6 +83,18 @@ export function describeItem(s: AssistantScope, i: Item) {
   return [room, i.name].filter(Boolean).join(' · ')
 }
 
+// Query and review must use the same live reading. A newly placed device
+// may have missed the last socket snapshot. Never substitute a default.
+export async function controlReading(itemId: string, capability: string, current: () => void) {
+  const key = itemId + ':' + capability
+  if (!useLiveStore.getState().states[key]) {
+    const readings = await listItemStates(itemId)
+    current()
+    useLiveStore.getState().reconcileItemStates(itemId, readings)
+  }
+  return useLiveStore.getState().states[key]
+}
+
 async function control(
   s: AssistantScope,
   e: CanvasEdit,
@@ -109,14 +121,8 @@ async function control(
   )
     throw Error('这件设备不支持该功能或数值，请核对设备。')
   const key = item.id + ':' + cap.key
-  // A freshly imported item may not be part of the last WebSocket snapshot.
-  // Fetch only its readings before showing the confirmation, never on retry.
-  if (!useLiveStore.getState().states[key]) {
-    const readings = await listItemStates(item.id)
-    current()
-    useLiveStore.getState().reconcileItemStates(item.id, readings)
-  }
-  const before = useLiveStore.getState().states[key]
+  const before = await controlReading(item.id, cap.key, current)
+  current()
   const show = (v: unknown) =>
     typeof v === 'boolean'
       ? cap.key === 'locked'
@@ -146,7 +152,7 @@ async function control(
         true,
         s.user,
       )
-      return '设备已执行 · ' + checkedReceipt(result, requestId, value) + ' · ' + target
+      return '设备已执行 · ' + checkedReceipt(result, requestId, value, item.id, cap.key) + ' · ' + target
     },
   }
 }

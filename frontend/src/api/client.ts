@@ -678,6 +678,7 @@ export type CommandInput = {
 }
 
 export type CommandResult = {
+  observation?: CapabilityState
   verified?: 'simulator' | 'device' | 'demo'
   requestId: string
   status: 'ok'
@@ -1061,6 +1062,7 @@ export type ButlerClarifyOption = {
 }
 
 export type ButlerParseResult = {
+  controlBlocked?: boolean
   subject?: number
   edit?: import('../features/agent/editorActions.ts').CanvasEdit
   confirmationToken?: string
@@ -1118,7 +1120,19 @@ export type ButlerHabitReport = {
 
 export type ModelProvider = 'deepseek' | 'openai' | 'gemini' | 'custom'
 export const providerLabels = { deepseek:'DeepSeek', openai:'OpenAI', gemini:'Gemini', custom:'部署者配置的接口' }
-export type ButlerModelStatus = {chatScope?:string;  providers?: ButlerModelStatus[]; model: string; provider:ModelProvider; vision:boolean; visionModels?:string[]; configured: boolean; personal: boolean }
+export type ButlerModelStatus = {
+  chatScope?: string
+  contextTokens?: number
+  historyBytes?: number
+  keyRevision?: string
+  providers?: ButlerModelStatus[]
+  model: string
+  provider: ModelProvider
+  vision: boolean
+  visionModels?: string[]
+  configured: boolean
+  personal: boolean
+}
 // A stored provider key can serve both image and text-only model versions.
 // Older servers describe the selected version only. Never assume the rest.
 export function selectModelVersion(option: ButlerModelStatus, model: string): ButlerModelStatus {
@@ -1135,7 +1149,7 @@ export const clearButlerModel = (account:string|undefined, provider:ModelProvide
 /** 非破坏性测试外部 LLM（DeepSeek / OpenAI 兼容）连通性。 */
 export const probeButler = (account:string|undefined, target:ButlerModelStatus) =>
   request<ButlerProbeResult>('/api/butler/probe?'+new URLSearchParams({provider:target.provider, model:target.model, personal:String(target.personal)}), {
-    headers:modelHeaders(account),
+    headers:{...modelHeaders(account), ...(target.keyRevision ? {'X-Model-Revision': target.keyRevision} : {})},
     method: 'POST',
     body: JSON.stringify({}),
   })
@@ -1147,6 +1161,7 @@ export const parseButler = (input: {
   allowExternalLLM?: boolean
   expectedModel?: string
   expectedProvider?: string
+  expectedKeyRevision?: string
   expectedPersonal?: boolean
   direct?: boolean
   fullEditor?: boolean

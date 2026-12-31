@@ -1052,13 +1052,22 @@ func (e TransformSelectionJSONBodyAction) Valid() bool {
 // ButlerModelStatus defines model for ButlerModelStatus.
 type ButlerModelStatus struct {
 	// ChatScope 登录会话专属的非凭据标识，仅用于隔离当前标签页的聊天记录
-	ChatScope  *string              `json:"chatScope,omitempty"`
-	Configured bool                 `json:"configured"`
-	Model      string               `json:"model"`
-	Personal   bool                 `json:"personal"`
-	Provider   string               `json:"provider"`
-	Providers  *[]ButlerModelStatus `json:"providers,omitempty"`
-	Vision     bool                 `json:"vision"`
+	ChatScope  *string `json:"chatScope,omitempty"`
+	Configured bool    `json:"configured"`
+
+	// ContextTokens 供应商公布的模型上下文或输入上限，未知时省略
+	ContextTokens *int `json:"contextTokens,omitempty"`
+
+	// HistoryBytes 为当轮工具、画布和输出预留空间后的保守历史字节预算
+	HistoryBytes *int `json:"historyBytes,omitempty"`
+
+	// KeyRevision 个人模型配置的不透明版本号，保存配置后改变，不含密钥信息
+	KeyRevision *string              `json:"keyRevision,omitempty"`
+	Model       string               `json:"model"`
+	Personal    bool                 `json:"personal"`
+	Provider    string               `json:"provider"`
+	Providers   *[]ButlerModelStatus `json:"providers,omitempty"`
+	Vision      bool                 `json:"vision"`
 
 	// VisionModels 当前供应商允许单次识图外发的模型版本。切换模型后按所选版本重新判断。
 	VisionModels *[]string `json:"visionModels,omitempty"`
@@ -1149,9 +1158,10 @@ type CommandLogStatus string
 
 // CommandResult defines model for CommandResult.
 type CommandResult struct {
-	RequestId openapi_types.UUID  `json:"requestId"`
-	Status    CommandResultStatus `json:"status"`
-	Value     interface{}         `json:"value"`
+	Observation *CapabilityState    `json:"observation,omitempty"`
+	RequestId   openapi_types.UUID  `json:"requestId"`
+	Status      CommandResultStatus `json:"status"`
+	Value       interface{}         `json:"value"`
 
 	// Verified 助手核对提交回执和当前状态后的来源，simulator 表示仿真，device 表示驱动回读，demo 表示演示。
 	Verified *string `json:"verified,omitempty"`
@@ -1877,6 +1887,9 @@ type ParseButlerJSONBody struct {
 	ConversationId     string  `json:"conversationId"`
 	Direct             *bool   `json:"direct,omitempty"`
 
+	// ExpectedKeyRevision 确认外发时的个人模型配置版本
+	ExpectedKeyRevision *string `json:"expectedKeyRevision,omitempty"`
+
 	// ExpectedModel 确认预览时显示的模型
 	ExpectedModel    *string `json:"expectedModel,omitempty"`
 	ExpectedPersonal *bool   `json:"expectedPersonal,omitempty"`
@@ -1890,7 +1903,9 @@ type ParseButlerJSONBody struct {
 
 	// FullEditor 管理员在当前对话中授权全程 AI 编辑本家庭画布
 	FullEditor *bool `json:"fullEditor,omitempty"`
-	History    *[]struct {
+
+	// History 按所选模型的历史字节预算发送本次会话的完整问答，超出容量时优先保留最近对话和相关旧话题，历史不能代表当前授权。
+	History *[]struct {
 		Assistant string `json:"assistant"`
 		User      string `json:"user"`
 	} `json:"history,omitempty"`
@@ -1922,6 +1937,9 @@ type ProbeButlerParams struct {
 	Provider *string `form:"provider,omitempty" json:"provider,omitempty"`
 	Model    *string `form:"model,omitempty" json:"model,omitempty"`
 	Personal *bool   `form:"personal,omitempty" json:"personal,omitempty"`
+
+	// XModelRevision 已选择的个人密钥版本，密钥变更时应重新选择
+	XModelRevision *string `json:"X-Model-Revision,omitempty"`
 }
 
 // ListCommandLogsParams defines parameters for ListCommandLogs.
@@ -2845,6 +2863,27 @@ func (siw *ServerInterfaceWrapper) ProbeButler(w http.ResponseWriter, r *http.Re
 			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "personal", Err: err})
 		}
 		return
+	}
+
+	headers := r.Header
+
+	// ------------- Optional header parameter "X-Model-Revision" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("X-Model-Revision")]; found {
+		var XModelRevision string
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "X-Model-Revision", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "X-Model-Revision", valueList[0], &XModelRevision, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "X-Model-Revision", Err: err})
+			return
+		}
+
+		params.XModelRevision = &XModelRevision
+
 	}
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

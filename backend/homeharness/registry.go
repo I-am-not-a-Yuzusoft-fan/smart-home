@@ -31,7 +31,7 @@ var skills = []definition{
 	define("observations", "查看状态", "客厅灯现在的亮度是多少？", "read inspect readings", "状态 读数 多少 开着 关着 亮着 有没有 开了吗 关了吗 未关 还开 查一下"),
 	define("controls", "调节设备", "把客厅灯的亮度调到 60%", "switch control", "打开 关闭 调 亮度 开灯 关灯 风速 开启 色温 音量 温度 拉开 拉上 关掉 熄灭"),
 	define("layout", "编辑户型", "画一个 5 米乘 4 米的客厅，放一张茶几和一盏桌灯", "edit layout move", "画 户型 墙 房间 门窗 放在 放张 放一张 放到 摆放 布置 移动 挪 拉伸 旋转 改名 命名 删除 撤销 撤回 导入 对齐"),
-	define("routines", "定时流程", "每天 17:00 回家，先开灯再开加湿器", "routine list_routines", "定时 每天 每日 每周 工作日 周末 到家 回家 流程 预约 自动 任务 明天 分钟后"),
+	define("routines", "定时流程", "每天 17:00 回家，先开灯再开加湿器", "routine list_routines task_result follow_result", "定时 每天 每日 每周 工作日 周末 到家 回家 流程 预约 自动 任务 明天 分钟后"),
 	define("memory", "记忆与提醒", "每天晚上九点提醒我检查厨房电器", "remember remind note", "记住 记得 记忆 提醒 记下 备注 偏好 习惯 通知我"),
 }
 

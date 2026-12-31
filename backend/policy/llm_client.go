@@ -141,8 +141,10 @@ type typeOption struct {
 
 type chatResponse struct {
 	Choices []struct {
-		Message struct {
-			Content string `json:"content"`
+		FinishReason string `json:"finish_reason"`
+		Message      struct {
+			ToolCalls []proposedFunction `json:"tool_calls"`
+			Content   string             `json:"content"`
 		} `json:"message"`
 	} `json:"choices"`
 }
@@ -152,8 +154,8 @@ func (c *LLMClient) ParseUtterance(ctx context.Context, utterance string) (Parse
 	return c.ParseUtteranceWithHistory(ctx, nil, utterance)
 }
 
-// ParseUtteranceWithHistory sends at most five user inputs total, including the
-// current utterance.
+// ParseUtteranceWithHistory accepts only history explicitly supplied by the
+// caller. The one-shot preview passes none. Chat uses paired turns instead.
 func (c *LLMClient) ParseUtteranceWithHistory(ctx context.Context, history []string, utterance string) (ParsedIntent, error) {
 	return c.ParseUtteranceWithWhitelist(ctx, history, utterance, nil)
 }
@@ -189,8 +191,8 @@ func (c *LLMClient) ParseUtteranceWithWhitelist(ctx context.Context, history []s
 		sysPrompt = b.String()
 	}
 	messages := []chatMessage{{Role: "system", Content: sysPrompt}}
-	if len(history) > 4 {
-		history = history[len(history)-4:]
+	if _, ok := HistorySize(c.Provider(), c.Model(), history); !ok {
+		return ParsedIntent{}, errors.New("LLM_HISTORY_TOO_LARGE")
 	}
 	for _, turn := range history {
 		if turn = strings.TrimSpace(turn); turn != "" {
@@ -228,6 +230,10 @@ func (c *LLMClient) ParseUtteranceWithWhitelist(ctx context.Context, history []s
 }
 
 func (c *LLMClient) complete(ctx context.Context, payload []byte) (string, error) {
+	return c.completeUsing(ctx, payload, nil)
+}
+
+func (c *LLMClient) completeUsing(ctx context.Context, payload []byte, functions []ModelFunction) (string, error) {
 	endpoint := c.cfg.BaseURL + "/chat/completions"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
@@ -255,12 +261,23 @@ func (c *LLMClient) complete(ctx context.Context, payload []byte) (string, error
 	if err := json.Unmarshal(body, &decoded); err != nil || len(decoded.Choices) == 0 {
 		return "", errors.New("LLM_EMPTY_RESPONSE")
 	}
+	if len(functions) > 0 {
+		return normalizeProposal(decoded, functions)
+	}
+	if len(decoded.Choices[0].Message.ToolCalls) > 0 {
+		return "", ErrModelFormat
+	}
 	content := strings.TrimSpace(decoded.Choices[0].Message.Content)
 	if content == "" {
 		return "", errors.New("LLM_BLANK_CONTENT")
 	}
 	return content, nil
 }
+
+// ErrModelFormat distinguishes malformed proposals from transport failures.
+// Consumers may request a bounded clarification after this error. They must
+// not retry a network, credential or rate-limit failure as a tool correction.
+var ErrModelFormat = errors.New("LLM_INVALID_JSON")
 
 // CompleteJSON sends a single approved task. The image is a bounded, re-encoded
 // JPEG from the application's validator. Never accept a model-supplied URL.
@@ -286,7 +303,7 @@ func (c *LLMClient) CompleteJSON(ctx context.Context, system, task, jpegBase64 s
 		return nil, err
 	}
 	if len(content) > 48<<10 || !json.Valid([]byte(content)) {
-		return nil, errors.New("LLM_INVALID_JSON")
+		return nil, ErrModelFormat
 	}
 	return json.RawMessage(content), nil
 }

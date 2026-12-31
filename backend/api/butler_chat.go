@@ -23,19 +23,21 @@ func (s *Server) directChat(w http.ResponseWriter, r *http.Request, acct Account
 		writeError(w, 403, gen.FORBIDDEN, "本次对话未获授权，未发送给模型。")
 		return
 	}
-	if req.ExpectedModel == "" || req.ExpectedProvider == "" || req.ExpectedPersonal == nil || len(req.History) > 4 || utf8.RuneCountInString(req.Utterance) > 4000 {
-		writeError(w, 400, gen.VALIDATIONFAILED, "请选择模型，单条消息最多 4000 字，最多附带四轮对话。")
+	if req.ExpectedModel == "" || req.ExpectedProvider == "" || req.ExpectedPersonal == nil || utf8.RuneCountInString(req.Utterance) > 4000 {
+		writeError(w, 400, gen.VALIDATIONFAILED, "请选择模型，单条消息最多 4000 字。")
 		return
 	}
 	for _, turn := range req.History {
-		if utf8.RuneCountInString(turn.User) > 4000 || utf8.RuneCountInString(turn.Assistant) > 4000 || turn.User == "" || turn.Assistant == "" {
+		if utf8.RuneCountInString(turn.User) > 4000 || utf8.RuneCountInString(turn.Assistant) > 4000 {
+			writeError(w, http.StatusRequestEntityTooLarge, gen.VALIDATIONFAILED, "历史消息单条最多 4000 字。")
+			return
+		}
+		if strings.TrimSpace(turn.User) == "" || strings.TrimSpace(turn.Assistant) == "" {
 			writeError(w, 400, gen.VALIDATIONFAILED, "对话上下文无效或过长。")
 			return
 		}
 	}
-	wait, stop := context.WithTimeout(r.Context(), time.Second)
-	release, err := s.modelTasks.acquire(wait)
-	stop()
+	release, err := s.modelTasks.acquire(r.Context())
 	if err != nil {
 		writeError(w, 503, gen.INTERNAL, "模型繁忙，未转为本地解析。")
 		return
@@ -44,7 +46,7 @@ func (s *Server) directChat(w http.ResponseWriter, r *http.Request, acct Account
 	ctx, cancel := context.WithTimeout(r.Context(), 22*time.Second)
 	defer cancel()
 	r = r.WithContext(ctx)
-	llm, err := s.selectedModel(r, req.ExpectedProvider, req.ExpectedModel, req.ExpectedPersonal)
+	llm, err := s.selectedModel(r, req.ExpectedProvider, req.ExpectedModel, req.ExpectedPersonal, req.ExpectedKeyRevision)
 	if err != nil || !llm.Configured() {
 		writeError(w, 409, gen.CONFLICT, "模型或密钥已变化，请重新选择。未转为本地解析。")
 		return
@@ -181,8 +183,8 @@ func (s *Server) directChat(w http.ResponseWriter, r *http.Request, acct Account
 		writeError(w, 502, gen.INTERNAL, "模型请求失败，请检查密钥、额度或网络。未转为本地解析，未执行操作。")
 		return
 	}
-	if ok, err := s.current(ctx, acct, sid); err != nil || !ok || req.FullEditor && !agentEnabled() {
-		writeError(w, 409, gen.CONFLICT, "权限或会话已变化，结果已丢弃。")
+	if ok, err := s.current(ctx, acct, sid); err != nil || !ok || req.FullEditor && !agentEnabled() || !llm.current(s, r) {
+		writeError(w, 409, gen.CONFLICT, "模型、权限或会话已变化，结果已丢弃。")
 		return
 	}
 	result := policy.IntentResolution{Source: llm.Provider(), Status: "answer", Reply: reply, Emotion: policy.EmotionNeutral, Actions: []policy.PlannedAction{}}
@@ -208,6 +210,7 @@ func (s *Server) directChat(w http.ResponseWriter, r *http.Request, acct Account
 				writeError(w, 422, gen.VALIDATIONFAILED, "本轮只能解释校验结果，未执行任何操作。")
 				return
 			}
+			result.ControlBlocked = true
 			result.Reply = explanationReply(out.Reply)
 			if result.Reply == "" {
 				writeError(w, 502, gen.INTERNAL, "模型未返回内容，未执行操作。")
@@ -226,6 +229,7 @@ func (s *Server) directChat(w http.ResponseWriter, r *http.Request, acct Account
 		}
 		deviceOp := out.Edit != nil && out.Edit.Op == "control" || out.Action != ""
 		if turn.Waiting() && (deviceOp || out.Edit != nil) {
+			result.ControlBlocked = true
 			result.Reply = homeharness.WaitReply
 			w.Header().Set("Cache-Control", "no-store")
 			writeJSON(w, 200, result)
@@ -245,6 +249,7 @@ func (s *Server) directChat(w http.ResponseWriter, r *http.Request, acct Account
 				return
 			}
 			if nonImmediateControl(req.Utterance, device.Name) {
+				result.ControlBlocked = true
 				result.Reply = controlRequestFeedback
 				w.Header().Set("Cache-Control", "no-store")
 				writeJSON(w, 200, result)
@@ -258,7 +263,15 @@ func (s *Server) directChat(w http.ResponseWriter, r *http.Request, acct Account
 				return
 			}
 			if e := out.Edit; e.Op == "control" {
+				if s.relativeHalfConflict(ctx, acct.HouseholdID, req.Utterance, editorItems[e.Item].ID, e.Capability, e.Value) {
+					result.ControlBlocked = true
+					result.Reply = relativeHalfFeedback
+					w.Header().Set("Cache-Control", "no-store")
+					writeJSON(w, 200, result)
+					return
+				}
 				if feedback := chatControlFeedback(req.Utterance, editorItems, editorItems[e.Item], e.Capability, e.Value); feedback != "" {
+					result.ControlBlocked = true
 					result.Reply = feedback
 					w.Header().Set("Cache-Control", "no-store")
 					writeJSON(w, 200, result)
@@ -272,6 +285,11 @@ func (s *Server) directChat(w http.ResponseWriter, r *http.Request, acct Account
 				Edit *canvasEdit `json:"edit"`
 			}{result, out.Edit})
 			return
+		}
+		// A provider's plain explanation must not turn a deferred request,
+		// status question or denied operation into an instant client-side card.
+		if req.FullEditor && out.Action == "" {
+			result.ControlBlocked = !turn.Allows("control") || nonImmediateControl(req.Utterance, editorItems[req.FocusItem].Name)
 		}
 		result.Reply = chatAnswer(req.Utterance, out.Reply)
 		if out.Subject != nil {
@@ -297,7 +315,15 @@ func (s *Server) directChat(w http.ResponseWriter, r *http.Request, acct Account
 				return
 			}
 			action := proposal.Actions[0]
+			if s.relativeHalfConflict(ctx, acct.HouseholdID, req.Utterance, device.ID, action.CapabilityKey, action.Value) {
+				result.ControlBlocked = true
+				result.Reply = relativeHalfFeedback
+				w.Header().Set("Cache-Control", "no-store")
+				writeJSON(w, 200, result)
+				return
+			}
 			if feedback := chatControlFeedback(req.Utterance, refs, device, action.CapabilityKey, action.Value); feedback != "" {
+				result.ControlBlocked = true
 				result.Reply = feedback
 				w.Header().Set("Cache-Control", "no-store")
 				writeJSON(w, 200, result)

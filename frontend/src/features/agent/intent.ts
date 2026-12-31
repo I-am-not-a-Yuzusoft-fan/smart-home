@@ -13,57 +13,170 @@ export type ToolIntent =
 const say = (text: string): ToolIntent => ({ kind: 'say', text })
 const view = (tab: Extract<ToolIntent, { kind: 'view' }>['view']): ToolIntent => ({ kind: 'view', view: tab })
 const denied = (name: string) => say('请在聊天窗口的「工具权限」中开启「' + name + '」。')
-function numberWord(s: string) {
+export function numberWord(s: string): number {
   const digits = '零一二三四五六七八九'
-  s = s.replaceAll('两', '二')
+  s = s.replaceAll('两', '二').replace(/^零(?=[一二三四五六七八九]$)/, '')
   if (/^\d+$/.test(s)) return Number(s)
   if (s.length === 1 && digits.includes(s)) return digits.indexOf(s)
-  if (/^[一二]?十[一二三四五六七八九]?$/.test(s)) {
+  const hundred = s.match(
+    /^([一二三四五六七八九])百(零[一二三四五六七八九]|[一二三四五六七八九]十[一二三四五六七八九]?)?$/,
+  )
+  if (hundred) return digits.indexOf(hundred[1]) * 100 + numberWord(hundred[2] ?? '0')
+  if (/^[一二三四五六七八九]?十[一二三四五六七八九]?$/.test(s)) {
     const [a, b] = s.split('十')
     return (a ? digits.indexOf(a) : 1) * 10 + (b ? digits.indexOf(b) : 0)
   }
   return NaN
 }
 
+export function homeTime(data: Pick<Dashboard, 'now' | 'zone'>, d = new Date(data.now)) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: data.zone,
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).formatToParts(d)
+  const f = (k: string) => parts.find((p) => p.type === k)!.value
+  return { date: [f('year'), f('month'), f('day')].join('-'), minute: +f('hour') * 60 + +f('minute') }
+}
+
+// Extract a whole duration before looking for a time of day. The last ten
+// minutes of “一小时十分钟后” must never become a separate ten-minute timer.
+const amount = '[0-9零一二两三四五六七八九十百千万]+'
+const duration = new RegExp(
+  '(?:(' + amount + ')个?(半)?小时(?:(' + amount + ')分钟?)?|半个?小时|(' + amount + ')分钟?)',
+)
+export const delay = new RegExp('(?:再?过|等)?' + duration.source + '(?:之|以)?后|再?过' + duration.source)
+// Consume the complete clock token before converting it. Bare Chinese
+// tens (“七点十五”) are minutes, but “七点一楼” must keep the floor number.
+const clockMinute =
+  '半|' + amount + '[分刻]|[一二两三四五六七八九]?十[一二两三四五六七八九]?|零[一二三四五六七八九]|[0-9]+'
+export type ClockPeriod = '凌晨' | '上午' | '中午' | '下午' | '晚上'
+// Consume the period with the clock. A name like "晚间灯" outside a
+// clock expression must remain part of the device name.
+const clockPeriods: Record<string, ClockPeriod> = {
+  凌晨: '凌晨',
+  上午: '上午',
+  早上: '上午',
+  早晨: '上午',
+  清晨: '上午',
+  早: '上午',
+  中午: '中午',
+  正午: '中午',
+  下午: '下午',
+  午后: '下午',
+  晚上: '晚上',
+  傍晚: '晚上',
+  晚间: '晚上',
+  夜间: '晚上',
+  夜里: '晚上',
+  晚: '晚上',
+}
+export const clock = new RegExp(
+  '(' +
+    Object.keys(clockPeriods).join('|') +
+    ')?(' +
+    amount +
+    ')(?::([0-9]+)分?|[点时](?:过)?(' +
+    clockMinute +
+    ')?钟?)',
+)
+
+export function afterDelay(token: string, data: Pick<Dashboard, 'now' | 'zone'>) {
+  const match = token.match(duration)
+  if (!match) return
+  const hours = numberWord(match[1] ?? '0')
+  const minutes = numberWord(match[3] ?? match[4] ?? '0')
+  if ((match[2] && match[3]) || (match[3] && minutes >= 60)) return
+  const total = hours * 60 + minutes + (token.includes('半') ? 30 : 0)
+  if (total > 0 && total <= 10080) return homeTime(data, new Date(Date.parse(data.now) + total * 60000))
+}
+
+export function clockReading(
+  match: RegExpMatchArray,
+  previous?: ClockPeriod,
+): { minute: number; endOfDay: boolean; period?: ClockPeriod } | { problem: string } {
+  const [, marker, hourWord, colonMinute, minuteWord] = match
+  let hour = numberWord(hourWord)
+  const raw = colonMinute || minuteWord || '0'
+  let minute = raw === '半' ? 30 : numberWord(raw.replace(/[分刻]$/, ''))
+  if (raw.endsWith('刻')) minute *= 15
+  if (!Number.isInteger(hour) || !Number.isInteger(minute) || hour > 23 || minute > 59 || colonMinute?.length > 2)
+    return { problem: '请说明有效的小时和分钟。' }
+  // A following spoken hour can inherit a period. A 24-hour clock, an
+  // explicit new marker or a zero hour starts a fresh reference.
+  const inherited =
+    !colonMinute && hour > 0 && hour <= 12 && previous !== '上午' && previous !== '凌晨' ? previous : undefined
+  const period = marker ? clockPeriods[marker] : inherited
+  const conflict = { problem: '时段与小时不符，请用 24 小时制说明执行时间。' }
+  if (period === '上午' && hour === 12) return { problem: '请说明是中午十二点，还是凌晨零点。' }
+  const endOfDay = period === '晚上' && (hour === 12 || hour === 0)
+  if (period === '中午') {
+    // Noon spans both sides of twelve. 中午十一点半 is 11:30.
+    if (hour === 1 || hour === 2) hour += 12
+    if (hour < 11 || hour > 14) return conflict
+  } else if (period === '晚上') {
+    if (endOfDay) hour = 0
+    else {
+      if (hour < 12) hour += 12
+      if (hour < 17) return conflict
+    }
+  } else if (period === '下午') {
+    if (hour > 18) return conflict
+    if (hour < 12) hour += 12
+  } else if (period) {
+    if (hour > 12) return conflict
+    if (period === '凌晨' && hour === 12) hour = 0
+  }
+  return { minute: hour * 60 + minute, endOfDay, period }
+}
+
+// Calendar arithmetic is separate from elapsed minutes. Only an omitted
+// date may roll forward when the time of day has already passed.
+export function onceDate(
+  date: string | undefined,
+  minute: number,
+  data: Pick<Dashboard, 'now' | 'zone'>,
+  endOfDay = false,
+) {
+  const today = homeTime(data)
+  const base = date?.includes('-') ? date : today.date
+  const d = new Date(base + 'T00:00:00Z')
+  if (!Number.isFinite(d.getTime()) || d.toISOString().slice(0, 10) !== base) return
+  const offset = date === '后天' ? 2 : date === '明天' || (!date && minute < today.minute) ? 1 : 0
+  d.setUTCDate(d.getUTCDate() + offset + (date && endOfDay ? 1 : 0))
+  return d.toISOString().slice(0, 10)
+}
+
+export function expired(date: string, minute: number, data: Pick<Dashboard, 'now' | 'zone'>) {
+  const now = homeTime(data)
+  return date < now.date || (date === now.date && minute <= now.minute)
+}
+
 export function schedule(text: string, data: Pick<Dashboard, 'now' | 'zone'>) {
-  const now = new Date(data.now)
-  const local = (d: Date) => {
-    const parts = new Intl.DateTimeFormat('en-CA', {
-      timeZone: data.zone,
-      hourCycle: 'h23',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-    }).formatToParts(d)
-    const f = (k: string) => parts.find((p) => p.type === k)!.value
-    return { date: [f('year'), f('month'), f('day')].join('-'), minute: +f('hour') * 60 + +f('minute') }
+  const raw = text.normalize('NFKC').replace(/^(?:请)?(?:帮我|给我)?(?:设置(?:一个)?提醒|提醒我|提醒):?/, '')
+  const later = raw.match(delay)
+  if (later?.index === 0) {
+    const at = afterDelay(later[0], data)
+    const message = raw.slice(later[0].length).replace(/^,?提醒我?,?/, '')
+    if (!at || !message) return
+    return { ...at, text: message }
   }
-  const raw = text.replace(/^(?:请)?(?:帮我|给我)?(?:设置(?:一个)?提醒|提醒我|提醒)[:：]?/, '')
-  const delay = raw.match(/^([\d零一二两三四五六七八九十]{1,4})(分钟|小时)后(?:提醒我|提醒)?(.+)$/)
-  if (delay) {
-    const mins = numberWord(delay[1]) * (delay[2] === '小时' ? 60 : 1)
-    if (!mins || mins > 10080) return
-    return { ...local(new Date(now.getTime() + mins * 60000)), text: delay[3] }
-  }
-  const m = raw.match(
-    /^(每天|每日|今晚|明早|明天|今天|后天|\d{4}-\d{2}-\d{2})?(早上|上午|中午|下午|晚上|凌晨)?([\d零一二三四五六七八九十两]{1,3})(?:[：:](\d\d)|[点时](半|\d{1,2}分?)?)(?:[，,]?提醒(?:我)?[，,:：]?)?(.+)$/,
-  )
-  if (!m || /^(提醒我|提醒)$/.test(m[6])) return
-  let hour = numberWord(m[3])
-  const minute = m[5] === '半' ? 30 : Number((m[4] || m[5] || '0').replace('分', ''))
-  if (!Number.isInteger(hour) || hour > 23 || minute > 59 || (m[2] && hour > 12)) return
-  if ((['晚上', '下午', '中午'].includes(m[2]) || m[1] === '今晚') && hour < 12) hour += 12
-  if (hour === 12 && ['凌晨', '上午'].includes(m[2])) hour = 0
-  const at = hour * 60 + minute
-  if (['每天', '每日'].includes(m[1])) return { minute: at, text: m[6] }
-  const today = local(now)
-  const offset = m[1] === '后天' ? 2 : m[1] === '明天' || m[1] === '明早' || (!m[1] && at < today.minute) ? 1 : 0
-  const date = m[1]?.includes('-')
-    ? m[1]
-    : new Date(Date.parse(today.date + 'T00:00:00Z') + offset * 86400000).toISOString().slice(0, 10)
-  return { minute: at, text: m[6], date }
+  const body = raw.replace(/^今晚/, '今天晚上').replace(/^明早/, '明天早上').replace(/^明晚/, '明天晚上')
+  const day = body.match(/^(每天|每日|明天|今天|后天|\d{4}-\d{2}-\d{2})/)?.[0]
+  const rest = body.slice(day?.length ?? 0)
+  const m = rest.match(clock)
+  if (m?.index !== 0) return
+  const message = rest.slice(m[0].length).replace(/^,?提醒我?[,:]?/, '')
+  const at = clockReading(m)
+  if ('problem' in at || !message) return
+  if (day === '每天' || day === '每日') return { minute: at.minute, text: message }
+  const date = onceDate(day, at.minute, data, at.endOfDay)
+  if (!date || expired(date, at.minute, data)) return
+  return { minute: at.minute, text: message, date }
 }
 
 function exact(items: AgentItem[], s: string) {

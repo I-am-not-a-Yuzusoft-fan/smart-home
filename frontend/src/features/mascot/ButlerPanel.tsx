@@ -9,12 +9,14 @@ import { bindingSummary, type ScanRequest } from '../agent/bindingIntent'
 import { capturePlanGuard } from '../../api/planSession'
 import { editorTurn, type Offer, type RequestHints } from '../agent/editorTurn.ts'
 import { decodeFocus, type WorkFocus } from '../agent/spatialIntent.ts'
+import { endControlFocus, liveFocus } from '../agent/workMemory.ts'
 import { isAgentUndo } from '../agent/movement.ts'
 import { withdrawnRequest, withdrawalNotice } from '../agent/spokenTurn'
 import { editorContext } from '../agent/editorContext.ts'
-import { useThread, safeLines, contextTurns, recentTurns } from './sessionChat.ts'
+import { useThread, safeLines, contextTurns, recentTurns, visibleMessages, retentionNotice } from './sessionChat.ts'
 import { randomId } from '../../lib/randomId.ts'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useTranscriptWindow } from './useTranscriptWindow.tsx'
 import { useAssistantScope } from '../agent/AgentProvider.tsx'
 import { lazy, Suspense } from 'react'
 import {
@@ -54,7 +56,14 @@ import {
   type ButlerParseResult,
 } from '../../api/client.ts'
 import { useLiveStore } from '../../store/liveState.ts'
-import { blockedReason, parsePermissions, previousReading, reviewActions, type ReviewedActions } from './approval.ts'
+import {
+  blockedReason,
+  closePending,
+  parsePermissions,
+  previousReading,
+  reviewActions,
+  type ReviewedActions,
+} from './approval.ts'
 import type { MascotEvent } from './director.ts'
 import type { LoadedSakuraPack } from './sakuraImport.ts'
 
@@ -73,6 +82,7 @@ function getConversationId(scope: string) {
 }
 
 type ChatMessage = {
+  historyText?: string
   privateRevision?: number
   id: string
   role: 'user' | 'assistant'
@@ -88,6 +98,10 @@ type ChatMessage = {
   execStatus?: 'ok' | 'partial' | 'rejected' | 'error'
   executed?: boolean
   cancelled?: boolean
+}
+
+export function rejectAction(messages: ChatMessage[], msgId: string) {
+  return messages.map((msg) => (msg.id === msgId ? closePending([msg], '已拒绝，未执行。')[0] : msg))
 }
 
 type Props = {
@@ -141,9 +155,21 @@ export default function ButlerPanel({
   const canUseModel = !!userId?.trim() && !restricted
   const models = useChatModels(canUseModel ? userId : undefined, storageScope, open, scope?.user.role === 'admin')
   const { route, thread } = models
-  const [messages, setMessages] = useThread<ChatMessage[]>(thread + ':assistant', safeLines)
+  const [messages, updateMessages, retention] = useThread<ChatMessage[]>(thread + ':assistant', safeLines)
+  const setMessages: typeof updateMessages = (next) =>
+    updateMessages((prev) => visibleMessages(typeof next === 'function' ? next(prev) : next))
+  const notice =
+    mode === 'dot'
+      ? retentionNotice(models.dotRetention, route.dot?.messages.length ?? 0, route.dot?.history.length ?? 0)
+      : retentionNotice(retention, messages.length, 0)
   const [focus, remember] = useThread<WorkFocus | undefined>(thread + ':focus', decodeFocus)
-  const pendingPlacement = useRef<Offer>(undefined)
+  // A single in-memory follow-up can refer to placement or a device
+  // clarification. Neither pending choice is restored from chat history.
+  const pendingOffer = useRef<Offer>(undefined)
+  const endControlTopic = () => {
+    pendingOffer.current = undefined
+    remember(endControlFocus)
+  }
   const [conversation, setConversation] = useState(() => ({ thread, id: getConversationId(thread) }))
   if (conversation.thread !== thread) setConversation({ thread, id: getConversationId(thread) })
   const conversationId = conversation.id
@@ -195,7 +221,9 @@ export default function ButlerPanel({
   }, [])
   useEffect(() => {
     setReviewEdit(undefined)
-    pendingPlacement.current = undefined
+    // Switching modes or re-authorizing can retain the same layout thread.
+    // The previous device is no longer the implicit target of a short command.
+    endControlTopic()
     setShot(undefined)
     setTool(undefined)
     if (!open) {
@@ -204,10 +232,20 @@ export default function ButlerPanel({
     }
     return () => controller.current?.abort()
   }, [open, mode, route.session, storageScope])
-  const append = (text: string, error = false) =>
+  useEffect(() => {
+    if (tool || settings || tab !== 'chat') endControlTopic()
+  }, [tool, settings, tab])
+  const append = (text: string, error = false, historyText?: string) =>
     setMessages((prev) => [
       ...prev,
-      { id: randomId(), role: 'assistant', createdAt: Date.now(), text, execStatus: error ? 'error' : undefined },
+      {
+        id: randomId(),
+        role: 'assistant',
+        createdAt: Date.now(),
+        text,
+        historyText,
+        execStatus: error ? 'error' : undefined,
+      },
     ])
   const openBinding = () => {
     if (!binding || binding.opening || bindingActive.current) return
@@ -232,7 +270,7 @@ export default function ButlerPanel({
             ? { request: rest[0], imported: rest, current: capturePlanGuard(), session: route.session, opening: false }
             : undefined,
         )
-        if (item) remember({ id: item.id, selection: item.id })
+        if (item) remember(liveFocus({ id: item.id, selection: item.id }))
         append(bindingSummary(item, online))
       },
     })
@@ -241,6 +279,7 @@ export default function ButlerPanel({
     if (!reviewEdit || confirmingEdit.current || sending || executingId) return
     setReviewEdit(undefined)
     if (!approve) {
+      endControlTopic()
       append('已取消，未执行。')
       return
     }
@@ -253,7 +292,11 @@ export default function ButlerPanel({
     setSending(true)
     try {
       const result = await reviewEdit.apply()
-      append(result)
+      append(
+        result,
+        false,
+        reviewEdit.kind === 'control' ? '设备操作经本人确认，已收到执行回执。当前状态请重新读取。' : undefined,
+      )
     } catch (e) {
       append(e instanceof Error ? e.message : '执行失败，请核对当前状态。', true)
     } finally {
@@ -274,6 +317,7 @@ export default function ButlerPanel({
     const request = waitingModel.current
     if (!request || request.signal.aborted) return
     request.abort()
+    endControlTopic()
     append('已停止等待，未执行操作。已发送给模型的内容无法撤回。')
   }
   const [executingId, setExecutingId] = useState<string | null>(null)
@@ -301,6 +345,7 @@ export default function ButlerPanel({
 
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
+  const transcript = useTranscriptWindow(messages, scope?.tick?.revision, listRef, thread)
   // The message pane is remounted after restoring a session or leaving a
   // preview. The messages themselves need not have changed in either case.
   const attachLog = useCallback((el: HTMLDivElement | null) => {
@@ -387,16 +432,14 @@ export default function ButlerPanel({
     // Intercept before sending attachments, selecting tools or contacting a provider.
     const original = revising ?? text
     if (withdrawnRequest(original)) {
-      pendingPlacement.current = undefined
+      pendingOffer.current = undefined
       remember(undefined)
       setPreviewQuestion(undefined)
       setReviewedId(undefined)
       setShot(undefined)
       setInput('')
       setMessages((prev) => [
-        ...prev.map((m) =>
-          m.parseResult && !m.cancelled && !m.executed ? { ...m, cancelled: true, outcome: '已收回这次请求。' } : m,
-        ),
+        ...closePending(prev, '已收回这次请求。'),
         { id: randomId(), role: 'user', text: original, createdAt: Date.now() },
         { id: randomId(), role: 'assistant', text: withdrawalNotice, createdAt: Date.now() },
       ])
@@ -404,6 +447,7 @@ export default function ButlerPanel({
     }
     const checkHome = !image && !revising && !attachments && !clarifyItemId && !!scope && isHomeCheck(text)
     const direct = route.direct && canUseModel && !checkHome
+    if (checkHome || image) endControlTopic()
     if (direct && (!route.target?.configured || clarifyItemId || approvedQuestion)) {
       toast.error('请在全程 AI 中重新输入问题。')
       return
@@ -432,6 +476,7 @@ export default function ButlerPanel({
       scope &&
       wantsCanvasReview(text)
     ) {
+      endControlTopic()
       setShot(takeCanvasShot(scope, text, route.session))
       return
     }
@@ -440,22 +485,19 @@ export default function ButlerPanel({
     const permissions = direct
       ? { allowExternalLLM: true, forceFallback: false }
       : parsePermissions(canUseModel, text, approvedQuestion, clarifyItemId)
-    const turns = direct ? contextTurns(messages, text) : []
+    const superseded = '已由新指令替代，未执行。'
+    const turns = direct ? contextTurns(closePending(messages, superseded), text, destination?.historyBytes) : []
     if (approvedQuestion !== undefined && !permissions.allowExternalLLM) {
       setPreviewQuestion(undefined)
       toast.error('内容或权限已变化，请重新核对后发送。')
       return
     }
-    const offer = pendingPlacement.current
-    pendingPlacement.current = undefined
+    const offer = pendingOffer.current
+    pendingOffer.current = undefined
     inFlight.current = true
     setPreviewQuestion(undefined)
     setReviewedId(undefined)
-    setMessages((prev) =>
-      prev.map((m) =>
-        m.parseResult && !m.cancelled && !m.executed ? { ...m, cancelled: true, outcome: '已由新指令替代。' } : m,
-      ),
-    )
+    setMessages((prev) => closePending(prev, superseded))
     setSending(true)
     setSendingMode(attachments ? 'saving' : permissions.allowExternalLLM ? 'external' : 'local')
     if (!clarifyItemId) {
@@ -512,6 +554,7 @@ export default function ButlerPanel({
       }
       if (!image && editor && scope && isAgentUndo(text)) {
         if (!scope.canUndo) {
+          endControlTopic()
           append('本页没有可撤回的助手编辑。手动修改和其他页面的内容会保留。')
           return
         }
@@ -545,6 +588,7 @@ export default function ButlerPanel({
               expectedProvider: destination?.provider,
               expectedModel: destination?.model,
               expectedPersonal: destination?.personal,
+              expectedKeyRevision: destination?.keyRevision,
               ...(direct
                 ? {
                     direct: true,
@@ -567,9 +611,12 @@ export default function ButlerPanel({
       }
       let res: ButlerParseResult
       if (full && scope && !image) {
+        // The provider sees the superseded card for context. Only the user's
+        // new words can choose a replacement device operation.
+        const instruction = reviewEdit?.kind === 'control' && revising ? revising : text
         const result = await editorTurn({
           scope,
-          text,
+          text: instruction,
           history: recentTurns(messages),
           session: String(route.session),
           signal: task.signal,
@@ -577,7 +624,7 @@ export default function ButlerPanel({
           remember,
           pending: offer,
           propose: (p) => {
-            pendingPlacement.current = p
+            pendingOffer.current = p
           },
           send,
           saving: () => setSendingMode('saving'),
@@ -588,11 +635,11 @@ export default function ButlerPanel({
           return
         }
         if ('review' in result) {
-          setReviewEdit({ ...result.review, session: route.session, prompt: text })
+          setReviewEdit({ ...result.review, session: route.session, prompt: instruction })
           return
         }
         if ('notice' in result) {
-          append(result.notice)
+          append(result.notice, false, result.historyText)
           return
         }
         res = result.answer
@@ -702,7 +749,8 @@ export default function ButlerPanel({
   }
 
   const handleCancelAction = (msgId: string) => {
-    setMessages((prev) => prev.map((m) => (m.id === msgId ? { ...m, cancelled: true } : m)))
+    endControlTopic()
+    setMessages((prev) => rejectAction(prev, msgId))
     onMascotEvent({ type: 'BUTLER_REPLY', mood: '中性', bubble: '好的，已取消本次操作。' })
   }
 
@@ -939,6 +987,11 @@ export default function ButlerPanel({
         </nav>
       )}
 
+      {notice && (
+        <p role="status" className="shrink-0 border-t border-border-default px-3 py-1.5 text-xs text-text-secondary">
+          {notice}
+        </p>
+      )}
       <div
         data-chat-body=""
         inert={models.review}
@@ -1022,7 +1075,7 @@ export default function ButlerPanel({
                       onClick={() => {
                         setMessages([])
                         remember(undefined)
-                        pendingPlacement.current = undefined
+                        pendingOffer.current = undefined
                         const next = randomId()
                         setConversation({ thread, id: next })
                         try {
@@ -1099,253 +1152,252 @@ export default function ButlerPanel({
                     </div>
                   ) : null}
 
-                  {messages
-                    .filter((m) => m.privateRevision === undefined || m.privateRevision === scope?.tick?.revision)
-                    .map((msg) => {
-                      const pr = msg.parseResult
-                      const blocked =
-                        pr?.status === 'confirm' && !msg.executed && !msg.cancelled
-                          ? blockedReason(pr, msg.preview, states ?? {}, connected, Date.now() - msg.createdAt)
-                          : ''
-                      const isExternal = !!msg.source && msg.source !== 'keyword-fallback'
-                      const provider = isExternal ? providerLabels[msg.source as ModelProvider] : '本地解析'
-                      const isExecFailure =
-                        msg.execStatus === 'rejected' || msg.execStatus === 'partial' || msg.execStatus === 'error'
-                      return (
+                  {transcript.more}
+                  {transcript.rows.map((msg) => {
+                    const pr = msg.parseResult
+                    const blocked =
+                      pr?.status === 'confirm' && !msg.executed && !msg.cancelled
+                        ? blockedReason(pr, msg.preview, states ?? {}, connected, Date.now() - msg.createdAt)
+                        : ''
+                    const isExternal = !!msg.source && msg.source !== 'keyword-fallback'
+                    const provider = isExternal ? providerLabels[msg.source as ModelProvider] : '本地解析'
+                    const isExecFailure =
+                      msg.execStatus === 'rejected' || msg.execStatus === 'partial' || msg.execStatus === 'error'
+                    return (
+                      <div
+                        key={msg.id}
+                        className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
+                      >
                         <div
-                          key={msg.id}
-                          className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
+                          className={`max-w-[94%] rounded-xl px-3 py-2.5 ${
+                            msg.role === 'user'
+                              ? 'bg-accent text-accent-foreground shadow-xs'
+                              : 'border border-border-default bg-bg-app text-text-primary'
+                          }`}
                         >
-                          <div
-                            className={`max-w-[94%] rounded-xl px-3 py-2.5 ${
-                              msg.role === 'user'
-                                ? 'bg-accent text-accent-foreground shadow-xs'
-                                : 'border border-border-default bg-bg-app text-text-primary'
-                            }`}
-                          >
-                            {msg.role === 'assistant' ? (
-                              <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-[10px]">
-                                <span className="text-text-muted">AI 管家</span>
-                                {msg.source ? (
-                                  isExternal ? (
-                                    <span
-                                      className="inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 font-medium"
-                                      style={{
-                                        backgroundColor: 'var(--butler-ext-bg)',
-                                        color: 'var(--butler-ext-text)',
-                                        borderColor: 'var(--butler-ext-border)',
-                                      }}
-                                    >
-                                      <Sparkles className="h-2.5 w-2.5" />
-                                      {provider}
-                                      {msg.model && ' · ' + msg.model}
-                                    </span>
-                                  ) : (
-                                    <span className="inline-flex items-center gap-1 rounded-full border border-border-default bg-bg-subtle px-1.5 py-0.5 font-medium text-text-secondary">
-                                      <Cpu className="h-2.5 w-2.5" />
-                                      本地解析
-                                    </span>
-                                  )
-                                ) : null}
-                              </div>
-                            ) : null}
-
-                            {/* 外部模型降级说明：低饱和度中性提示，避免大面积黄色警告 */}
-                            {msg.externalApproved && !isExternal && (
-                              <div
-                                className="mb-2 flex items-start gap-1.5 rounded-lg border px-2 py-1.5 text-[11px] leading-snug"
-                                style={{
-                                  backgroundColor: 'var(--butler-info-bg)',
-                                  color: 'var(--butler-info-text)',
-                                  borderColor: 'var(--butler-info-border)',
-                                }}
-                              >
-                                <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-80" />
-                                <span>
-                                  外部模型未返回结果或已降级，本次自动回退为本地解析（授权外发内容可能已送达外部服务）。
-                                </span>
-                              </div>
-                            )}
-
-                            <div className="whitespace-pre-wrap break-words leading-relaxed">{msg.text}</div>
-
-                            {/* 歧义候选点选（FR-8.6） */}
-                            {pr?.status === 'clarify' &&
-                            !msg.cancelled &&
-                            pr.clarifyOptions &&
-                            pr.clarifyOptions.length > 0 ? (
-                              <div className="mt-2 flex flex-wrap gap-1.5">
-                                {pr.clarifyOptions.map((opt) => (
-                                  <button
-                                    key={opt.itemId}
-                                    type="button"
-                                    disabled={sending}
-                                    onClick={() => void sendUtterance(msg.utterance ?? '', opt.itemId)}
-                                    className="rounded-md border border-accent/40 bg-accent/10 px-2 py-1 text-[11px] font-medium text-accent transition-colors hover:bg-accent/20"
-                                  >
-                                    {opt.roomName ? `${opt.roomName} · ${opt.itemName}` : opt.itemName}
-                                  </button>
-                                ))}
-                              </div>
-                            ) : null}
-
-                            {/* 无法解析时的示例提示 */}
-                            {pr?.status === 'unparseable' && pr.examples && pr.examples.length > 0 ? (
-                              <div className="mt-2 flex flex-wrap gap-1">
-                                {pr.examples.map((ex) => (
-                                  <button
-                                    key={ex}
-                                    type="button"
-                                    onClick={() => void sendUtterance(ex)}
-                                    className="rounded-full border border-border-default bg-bg-surface px-2 py-0.5 text-[10px] text-text-secondary hover:border-accent hover:text-accent"
-                                  >
-                                    {ex}
-                                  </button>
-                                ))}
-                              </div>
-                            ) : null}
-
-                            {/* 第二阶段 · 操作确认卡片 + 第三阶段 · 执行反馈 */}
-                            {pr?.status === 'confirm' ? (
-                              <div className="mt-2.5 space-y-2 rounded-lg border border-border-default bg-bg-surface p-2.5">
-                                {pr.highRisk ? (
-                                  <div
-                                    className="flex items-start gap-1.5 rounded-md border px-2 py-1.5 text-[11px] leading-snug"
+                          {msg.role === 'assistant' ? (
+                            <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-[10px]">
+                              <span className="text-text-muted">AI 管家</span>
+                              {msg.source ? (
+                                isExternal ? (
+                                  <span
+                                    className="inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 font-medium"
                                     style={{
-                                      backgroundColor: 'var(--butler-warn-bg)',
-                                      color: 'var(--butler-warn-text)',
-                                      borderColor: 'var(--butler-warn-border)',
+                                      backgroundColor: 'var(--butler-ext-bg)',
+                                      color: 'var(--butler-ext-text)',
+                                      borderColor: 'var(--butler-ext-border)',
                                     }}
                                   >
-                                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                                    <span>{pr.highRiskReason || '该操作属于高危操作，请核对影响范围后二次确认。'}</span>
-                                  </div>
-                                ) : null}
-
-                                {(pr.actions?.length ?? 0) > 0 ? (
-                                  <ul className="divide-y divide-border-default/60">
-                                    {pr.actions.map((a, idx) => (
-                                      <li
-                                        key={`${a.itemId}-${a.capabilityKey}-${idx}`}
-                                        className="flex flex-col gap-1 py-1.5 first:pt-0 last:pb-0 text-[11px]"
-                                      >
-                                        <div className="flex items-center justify-between gap-2">
-                                          <span className="break-words font-semibold text-text-primary">
-                                            {a.roomName ? `${a.roomName} · ` : ''}
-                                            {a.itemName}
-                                          </span>
-                                          <span className="shrink-0 text-[10px] text-text-muted">{provider}</span>
-                                        </div>
-                                        <div className="flex items-center justify-between gap-2 text-[11px]">
-                                          <span className="text-text-secondary">{a.capabilityName}</span>
-                                          <span className="rounded bg-bg-subtle px-1.5 py-0.5 font-medium text-text-primary">
-                                            {previousReading(msg.preview?.[idx]?.previous, a.unit)} → {a.displayValue}
-                                          </span>
-                                        </div>
-                                      </li>
-                                    ))}
-                                  </ul>
-                                ) : null}
-
-                                {/* 第三阶段 · 真实执行反馈（仅设备返回成功后显示绿色成功） */}
-                                {msg.executed ? (
-                                  <div
-                                    role="status"
-                                    className="flex items-start gap-1.5 rounded-md border px-2 py-1.5 text-[11px] font-medium leading-snug"
-                                    style={{
-                                      backgroundColor: 'var(--butler-success-bg)',
-                                      color: 'var(--butler-success-text)',
-                                      borderColor: 'var(--butler-success-border)',
-                                    }}
-                                  >
-                                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                                    <span className="whitespace-pre-wrap break-words">
-                                      {msg.outcome || '设备已执行成功'}
-                                    </span>
-                                  </div>
-                                ) : isExecFailure ? (
-                                  <div
-                                    role="alert"
-                                    className="flex items-start gap-1.5 rounded-md border px-2 py-1.5 text-[11px] leading-snug"
-                                    style={{
-                                      backgroundColor: 'var(--butler-danger-bg)',
-                                      color: 'var(--butler-danger-text)',
-                                      borderColor: 'var(--butler-danger-border)',
-                                    }}
-                                  >
-                                    <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                                    <span className="whitespace-pre-wrap break-words">
-                                      {msg.outcome || '指令执行失败，请检查设备状态后重试'}
-                                    </span>
-                                  </div>
-                                ) : msg.cancelled ? (
-                                  <div role="status" className="text-[11px] text-text-muted">
-                                    {msg.outcome || '已取消本次操作'}
-                                  </div>
-                                ) : blocked ? (
-                                  <div
-                                    role="status"
-                                    className="flex items-start gap-1.5 rounded-md border px-2 py-1.5 text-[11px] leading-snug"
-                                    style={{
-                                      backgroundColor: 'var(--butler-info-bg)',
-                                      color: 'var(--butler-info-text)',
-                                      borderColor: 'var(--butler-info-border)',
-                                    }}
-                                  >
-                                    <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-80" />
-                                    <span>{blocked}</span>
-                                  </div>
+                                    <Sparkles className="h-2.5 w-2.5" />
+                                    {provider}
+                                    {msg.model && ' · ' + msg.model}
+                                  </span>
                                 ) : (
-                                  <div className="space-y-2 border-t border-border-default/60 pt-2">
-                                    <p className="text-[11px] text-text-muted">
-                                      5 分钟内单次有效。如需调整，请重新输入。
-                                    </p>
-                                    {pr.highRisk && (
-                                      <label className="flex cursor-pointer items-start gap-1.5 text-xs text-text-primary">
-                                        <input
-                                          type="checkbox"
-                                          className="mt-0.5 shrink-0 accent-accent"
-                                          checked={reviewedId === msg.id}
-                                          onChange={(e) => setReviewedId(e.target.checked ? msg.id : undefined)}
-                                        />
-                                        <span>我已核对影响范围和当前安全条件</span>
-                                      </label>
-                                    )}
-                                    <DecisionActions
-                                      busy={!!executingId || sending}
-                                      disabled={pr.highRisk && reviewedId !== msg.id}
-                                      danger={pr.highRisk}
-                                      confirm={
-                                        executingId === msg.id
-                                          ? '正在执行…'
-                                          : pr.highRisk
-                                            ? '高危二次确认执行'
-                                            : '确认执行'
+                                  <span className="inline-flex items-center gap-1 rounded-full border border-border-default bg-bg-subtle px-1.5 py-0.5 font-medium text-text-secondary">
+                                    <Cpu className="h-2.5 w-2.5" />
+                                    本地解析
+                                  </span>
+                                )
+                              ) : null}
+                            </div>
+                          ) : null}
+
+                          {/* 外部模型降级说明：低饱和度中性提示，避免大面积黄色警告 */}
+                          {msg.externalApproved && !isExternal && (
+                            <div
+                              className="mb-2 flex items-start gap-1.5 rounded-lg border px-2 py-1.5 text-[11px] leading-snug"
+                              style={{
+                                backgroundColor: 'var(--butler-info-bg)',
+                                color: 'var(--butler-info-text)',
+                                borderColor: 'var(--butler-info-border)',
+                              }}
+                            >
+                              <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-80" />
+                              <span>
+                                外部模型未返回结果或已降级，本次自动回退为本地解析（授权外发内容可能已送达外部服务）。
+                              </span>
+                            </div>
+                          )}
+
+                          <div className="whitespace-pre-wrap break-words leading-relaxed">{msg.text}</div>
+
+                          {/* 歧义候选点选（FR-8.6） */}
+                          {pr?.status === 'clarify' &&
+                          !msg.cancelled &&
+                          pr.clarifyOptions &&
+                          pr.clarifyOptions.length > 0 ? (
+                            <div className="mt-2 flex flex-wrap gap-1.5">
+                              {pr.clarifyOptions.map((opt) => (
+                                <button
+                                  key={opt.itemId}
+                                  type="button"
+                                  disabled={sending}
+                                  onClick={() => void sendUtterance(msg.utterance ?? '', opt.itemId)}
+                                  className="rounded-md border border-accent/40 bg-accent/10 px-2 py-1 text-[11px] font-medium text-accent transition-colors hover:bg-accent/20"
+                                >
+                                  {opt.roomName ? `${opt.roomName} · ${opt.itemName}` : opt.itemName}
+                                </button>
+                              ))}
+                            </div>
+                          ) : null}
+
+                          {/* 无法解析时的示例提示 */}
+                          {pr?.status === 'unparseable' && pr.examples && pr.examples.length > 0 ? (
+                            <div className="mt-2 flex flex-wrap gap-1">
+                              {pr.examples.map((ex) => (
+                                <button
+                                  key={ex}
+                                  type="button"
+                                  onClick={() => void sendUtterance(ex)}
+                                  className="rounded-full border border-border-default bg-bg-surface px-2 py-0.5 text-[10px] text-text-secondary hover:border-accent hover:text-accent"
+                                >
+                                  {ex}
+                                </button>
+                              ))}
+                            </div>
+                          ) : null}
+
+                          {/* 第二阶段 · 操作确认卡片 + 第三阶段 · 执行反馈 */}
+                          {pr?.status === 'confirm' ? (
+                            <div className="mt-2.5 space-y-2 rounded-lg border border-border-default bg-bg-surface p-2.5">
+                              {pr.highRisk ? (
+                                <div
+                                  className="flex items-start gap-1.5 rounded-md border px-2 py-1.5 text-[11px] leading-snug"
+                                  style={{
+                                    backgroundColor: 'var(--butler-warn-bg)',
+                                    color: 'var(--butler-warn-text)',
+                                    borderColor: 'var(--butler-warn-border)',
+                                  }}
+                                >
+                                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                                  <span>{pr.highRiskReason || '该操作属于高危操作，请核对影响范围后二次确认。'}</span>
+                                </div>
+                              ) : null}
+
+                              {(pr.actions?.length ?? 0) > 0 ? (
+                                <ul className="divide-y divide-border-default/60">
+                                  {pr.actions.map((a, idx) => (
+                                    <li
+                                      key={`${a.itemId}-${a.capabilityKey}-${idx}`}
+                                      className="flex flex-col gap-1 py-1.5 first:pt-0 last:pb-0 text-[11px]"
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="break-words font-semibold text-text-primary">
+                                          {a.roomName ? `${a.roomName} · ` : ''}
+                                          {a.itemName}
+                                        </span>
+                                        <span className="shrink-0 text-[10px] text-text-muted">{provider}</span>
+                                      </div>
+                                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                                        <span className="text-text-secondary">{a.capabilityName}</span>
+                                        <span className="rounded bg-bg-subtle px-1.5 py-0.5 font-medium text-text-primary">
+                                          {previousReading(msg.preview?.[idx]?.previous, a.unit)} → {a.displayValue}
+                                        </span>
+                                      </div>
+                                    </li>
+                                  ))}
+                                </ul>
+                              ) : null}
+
+                              {/* 第三阶段 · 真实执行反馈（仅设备返回成功后显示绿色成功） */}
+                              {msg.executed ? (
+                                <div
+                                  role="status"
+                                  className="flex items-start gap-1.5 rounded-md border px-2 py-1.5 text-[11px] font-medium leading-snug"
+                                  style={{
+                                    backgroundColor: 'var(--butler-success-bg)',
+                                    color: 'var(--butler-success-text)',
+                                    borderColor: 'var(--butler-success-border)',
+                                  }}
+                                >
+                                  <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                                  <span className="whitespace-pre-wrap break-words">
+                                    {msg.outcome || '设备已执行成功'}
+                                  </span>
+                                </div>
+                              ) : isExecFailure ? (
+                                <div
+                                  role="alert"
+                                  className="flex items-start gap-1.5 rounded-md border px-2 py-1.5 text-[11px] leading-snug"
+                                  style={{
+                                    backgroundColor: 'var(--butler-danger-bg)',
+                                    color: 'var(--butler-danger-text)',
+                                    borderColor: 'var(--butler-danger-border)',
+                                  }}
+                                >
+                                  <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                                  <span className="whitespace-pre-wrap break-words">
+                                    {msg.outcome || '指令执行失败，请检查设备状态后重试'}
+                                  </span>
+                                </div>
+                              ) : msg.cancelled ? (
+                                <div role="status" className="text-[11px] text-text-muted">
+                                  {msg.outcome || '已取消本次操作'}
+                                </div>
+                              ) : blocked ? (
+                                <div
+                                  role="status"
+                                  className="flex items-start gap-1.5 rounded-md border px-2 py-1.5 text-[11px] leading-snug"
+                                  style={{
+                                    backgroundColor: 'var(--butler-info-bg)',
+                                    color: 'var(--butler-info-text)',
+                                    borderColor: 'var(--butler-info-border)',
+                                  }}
+                                >
+                                  <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-80" />
+                                  <span>{blocked}</span>
+                                </div>
+                              ) : (
+                                <div className="space-y-2 border-t border-border-default/60 pt-2">
+                                  <p className="text-[11px] text-text-muted">
+                                    5 分钟内单次有效。如需调整，请重新输入。
+                                  </p>
+                                  {pr.highRisk && (
+                                    <label className="flex cursor-pointer items-start gap-1.5 text-xs text-text-primary">
+                                      <input
+                                        type="checkbox"
+                                        className="mt-0.5 shrink-0 accent-accent"
+                                        checked={reviewedId === msg.id}
+                                        onChange={(e) => setReviewedId(e.target.checked ? msg.id : undefined)}
+                                      />
+                                      <span>我已核对影响范围和当前安全条件</span>
+                                    </label>
+                                  )}
+                                  <DecisionActions
+                                    busy={!!executingId || sending}
+                                    disabled={pr.highRisk && reviewedId !== msg.id}
+                                    danger={pr.highRisk}
+                                    confirm={
+                                      executingId === msg.id
+                                        ? '正在执行…'
+                                        : pr.highRisk
+                                          ? '高危二次确认执行'
+                                          : '确认执行'
+                                    }
+                                    onReject={() => handleCancelAction(msg.id)}
+                                    onConfirm={() => void handleConfirmExecute(msg)}
+                                    onRevise={(note) => {
+                                      handleCancelAction(msg.id)
+                                      if (!route.direct) {
+                                        setInput(note)
+                                        return
                                       }
-                                      onReject={() => handleCancelAction(msg.id)}
-                                      onConfirm={() => void handleConfirmExecute(msg)}
-                                      onRevise={(note) => {
-                                        handleCancelAction(msg.id)
-                                        if (!route.direct) {
-                                          setInput(note)
-                                          return
-                                        }
-                                        void sendUtterance(
-                                          '调整上次未执行的控制方案，原指令：' +
-                                            (msg.utterance ?? '').slice(0, 3000) +
-                                            '。修改要求：' +
-                                            note,
-                                        )
-                                      }}
-                                    />
-                                  </div>
-                                )}
-                              </div>
-                            ) : null}
-                          </div>
+                                      void sendUtterance(
+                                        '调整上次未执行的控制方案，原指令：' +
+                                          (msg.utterance ?? '').slice(0, 3000) +
+                                          '。修改要求：' +
+                                          note,
+                                      )
+                                    }}
+                                  />
+                                </div>
+                              )}
+                            </div>
+                          ) : null}
                         </div>
-                      )
-                    })}
+                      </div>
+                    )
+                  })}
 
                   {/* 第一阶段 · 解析中加载态 */}
                   {sending ? (

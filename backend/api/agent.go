@@ -237,7 +237,8 @@ func (s *Server) agent(fn func(*agentRequest) (any, error)) http.HandlerFunc {
 				}
 				return
 			}
-			result = map[string]any{"status": receipt.Status, "requestId": receipt.RequestID, "value": receipt.Value, "verified": receipt.Verified}
+			result = gen.CommandResult{RequestId: receipt.RequestID, Status: gen.CommandResultStatusOk,
+				Value: receipt.Value, Verified: &receipt.Verified, Observation: receipt.Observation}
 		}
 		writeJSON(w, 200, result)
 	}

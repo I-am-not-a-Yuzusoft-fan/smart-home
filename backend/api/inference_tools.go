@@ -21,7 +21,10 @@ func (j *inferenceJob) instructions() string {
 	turn := j.turn()
 	var b strings.Builder
 	b.WriteString(plannerInstructions)
-	if j.in.EditingRoutineID != nil && turn.Allows("routine") {
+	if turn.Allows("routine") {
+		b.WriteString("\n住宅时间以 now 为准。省略小时的“10分的时候”指本小时的第10分，“10分钟后”才是相对时长。若提供 clockReference，按它的 date、minute 拟定单次定时任务。需要澄清时只问缺失条件。")
+	}
+	if j.revisingRoutine() && turn.Allows("routine") {
 		b.WriteString("\neditingRoutine 是用户刚指定的已发布计划，设备序号来自本轮 inventory。只改变用户要求修改的字段，保留未提及的日期、重复方式、动作、设备和相对间隔。返回完整待确认草案。指代不清时用 reply 只追问缺少的内容，禁止把修订改成即时控制。")
 	}
 	for _, tool := range turn.Tools() {
@@ -47,6 +50,10 @@ draft 为空白草稿时仍可正常聊天，只有用户明确要求画图时�
 修改已有方案时保留桌面灯和茶几的相对位置。若 draft.walls 为空且非 append，请根据图纸或明确尺寸绘制正交户型，在 layout 中添加 walls 全量数组。修复墙线也可返回完整 walls；仅移动物品时省略 walls。墙格式 {"ax":0,"ay":0,"bx":650,"by":0,"thickness":12,"openings":[{"kind":"door","offset":120,"width":85}]}，必须 ax<=bx,ay<=by，整数，门窗 kind 为 door 或 window；墙线端点相交闭合。保持原图比例并标注估算。无法辨识时请求澄清。若 observation 中有 layoutError，仅修改被拒绝原因并返回完整新提案。不要返回其他字段。`
 		case "check_home":
 			text = `{"tool":"check_home"} 离家、睡前或全屋检查，由应用私下列出仍开启和需要现场核对的设备。`
+		case "task_result":
+			text = `{"tool":"task_result"} 询问之前任务是否执行、动作是否成功、之前提到的设备状态，由应用核实执行回执和最新读数。明确设备时可加本轮 inventory 的 index，省略时由本地消歧。threadTargets 只是当前话题涉及的设备序号，不代表执行成功。不得猜测结果。`
+		case "follow_result":
+			text = `{"tool":"follow_result"} 希望在先前任务有结果后告知时，由本地核实并询问是否在当前窗口跟进。可选 index。不要用定时提醒或控制替代任务回执。`
 		case "list_routines":
 			text = `{"tool":"list_routines"} 用户询问已发布或已暂停的计划时，由应用展示本人任务。`
 		}
@@ -96,13 +103,14 @@ type modelObservation struct {
 	Readings []agentReading `json:"readings"`
 }
 type inferenceResult struct {
-	PlannedAt string            `json:"plannedAt,omitempty"`
-	Evidence  *modelObservation `json:"evidence,omitempty"`
-	Routine   *routineInput     `json:"routine,omitempty"`
-	Move      *moveRequest      `json:"move,omitempty"`
-	Tool      string            `json:"tool"`
-	Text      string            `json:"text,omitempty"`
-	ItemID    string            `json:"itemId,omitempty"`
+	ClockReference *clockReference   `json:"clockReference,omitempty"`
+	PlannedAt      string            `json:"plannedAt,omitempty"`
+	Evidence       *modelObservation `json:"evidence,omitempty"`
+	Routine        *routineInput     `json:"routine,omitempty"`
+	Move           *moveRequest      `json:"move,omitempty"`
+	Tool           string            `json:"tool"`
+	Text           string            `json:"text,omitempty"`
+	ItemID         string            `json:"itemId,omitempty"`
 	deviceSetting
 	Minute *int       `json:"minute,omitempty"`
 	Date   string     `json:"date,omitempty"`
@@ -117,7 +125,7 @@ func (j *inferenceJob) turn() homeharness.Turn {
 func (j *inferenceJob) tools() []string {
 	tools := []string{"reply"}
 	d := j.data
-	if j.in.EditingRoutineID != nil {
+	if j.revisingRoutine() {
 		if j.canEditRoutine() {
 			return append(tools, "routine")
 		}
@@ -147,26 +155,45 @@ func (j *inferenceJob) tools() []string {
 		}
 		if j.in.Inventory && j.account.Role == "admin" && d.Tools.Inventory && d.Tools.Dot {
 			tools = append(tools, "routine", "list_routines")
+			if j.in.Dialogue && j.canEditRoutine() {
+				tools = append(tools, "task_result", "follow_result")
+			}
 		}
 		if j.in.Inventory && d.Tools.Inventory && d.Tools.Dot {
 			tools = append(tools, "check_home")
 		}
-		if j.in.Inventory && d.Tools.Control {
+		if j.in.Inventory && d.Tools.Control && !j.blockImmediate() {
 			tools = append(tools, "switch")
 		}
 	}
 	return tools
 }
+
+func (j *inferenceJob) blockImmediate() bool {
+	return j.conversational() && (hasDeferredTime(j.in.Prompt) || readOnlyRequest(j.in.Prompt) || reminderRequest(j.in.Prompt))
+}
 func (j *inferenceJob) payload(observation any) ([]byte, error) {
 	in, d := j.in, j.data
 	turn := j.turn()
 	input := map[string]any{"tools": turn.Tools(), "mode": in.Mode, "prompt": in.Prompt, "now": d.Now.Format(time.RFC3339)}
-	if in.EditingRoutineID != nil {
+	if ref, reason := j.clockReference(); turn.Allows("routine") {
+		if ref != nil {
+			input["clockReference"] = ref
+		}
+		if reason != "" {
+			input["askAboutTime"] = reason
+		}
+	}
+	if j.revisingRoutine() {
 		r, err := j.editingRoutine()
 		if err != nil {
 			return nil, err
 		}
 		input["editingRoutine"] = r
+	} else if turn.Allows("task_result") {
+		if targets := j.threadTargets(); len(targets) > 0 {
+			input["threadTargets"] = targets
+		}
 	}
 	if in.Canvas != nil {
 		canvas := *in.Canvas
@@ -246,6 +273,10 @@ func (j *inferenceJob) interpret(raw json.RawMessage) (inferenceResult, any, err
 		return inferenceResult{Tool: "reply", Text: homeharness.WaitReply}, nil, nil
 	}
 	if !turn.Allows(p.Tool) {
+		if p.Tool == "switch" && j.in.Inventory && j.data.Tools.Control && j.blockImmediate() {
+			// A legacy JSON answer may ignore the current turn's tool list.
+			return inferenceResult{Tool: "reply", Text: controlRequestFeedback}, nil, nil
+		}
 		return inferenceResult{}, nil, agentDenied()
 	}
 	out := inferenceResult{Tool: p.Tool, Text: strings.TrimSpace(p.Text)}
@@ -259,6 +290,19 @@ func (j *inferenceJob) interpret(raw json.RawMessage) (inferenceResult, any, err
 		}
 	}
 	switch p.Tool {
+	case "task_result", "follow_result":
+		if p.Index < 0 || p.Index > len(j.data.Items) {
+			return reject()
+		}
+		if p.Index > 0 {
+			item := j.data.Items[p.Index-1]
+			if item.Kind != "device" || dotTargetConflict(j.in.Prompt, j.data.Items, item) {
+				return reject()
+			}
+			out.ItemID = item.ID.String()
+		}
+		// A model may request an observation but cannot provide the receipt.
+		out.Text = ""
 	case "check_home", "list_routines":
 		if p.Index != 0 {
 			return reject()
@@ -268,8 +312,17 @@ func (j *inferenceJob) interpret(raw json.RawMessage) (inferenceResult, any, err
 		out.Text = ""
 	case "reply":
 		out.Text = chatAnswer(j.in.Prompt, out.Text)
-		if out.Text == "" {
+		if out.Text == "" || p.Index != 0 {
 			return reject()
+		}
+		if ref, reason := j.clockReview(); reason != "" {
+			out.Text = reason + " 尚未发布任务。"
+		} else if ref != nil {
+			// The client can independently match the user text to one visible
+			// device and offer a review. A verbal promise is never a receipt.
+			out.Text = "已核对住宅时间 " + ref.Date + " " + ref.Clock + "，尚未发布任务。请核对要操作的设备和开关方向。"
+			out.PlannedAt = j.data.Now.Format(time.RFC3339)
+			out.ClockReference = ref
 		}
 	case "routine":
 		// Only the preview and publication endpoints can attest to the
@@ -278,26 +331,63 @@ func (j *inferenceJob) interpret(raw json.RawMessage) (inferenceResult, any, err
 		if reminderRequest(j.in.Prompt) || unsupportedRepeat(j.in.Prompt) {
 			return inferenceResult{Tool: "reply", Text: "没有发布设备任务。提醒请明确说明提醒内容，定时控制支持每天、工作日、周末或明确日期的一次执行。"}, nil, nil
 		}
-		editing := j.in.EditingRoutineID != nil || strings.HasPrefix(j.in.Prompt, "修改定时流程")
+		editing := j.revisingRoutine()
+		if !editing && strings.HasPrefix(controlText(j.in.Prompt), "修改定时流程") {
+			return inferenceResult{Tool: "reply", Text: "请选择要修改的原任务，没有新建任务。"}, nil, nil
+		}
+		if j.conversational() && !editing && discussingSchedule(j.in.Prompt) {
+			return inferenceResult{Tool: "reply", Text: "没有新建或修改任务，设备保持原状。你想查看已有安排，还是讨论一个新方案？"}, nil, nil
+		}
 		if immediateRoutineConflict(j.in.Prompt, editing) {
 			return inferenceResult{Tool: "reply", Text: "没有设置定时任务，也没有操作设备。需要现在控制设备，还是安排在某个时间执行？"}, nil, nil
 		}
 		if p.Index != 0 || len(p.Routine.Actions) == 0 || len(p.Routine.Actions) > 12 {
 			return reject()
 		}
+		// Incidental words after a named target cannot add another device.
+		// A distinct group or scene request can still contain several steps.
+		var constrained *agentItem
+		if !editing && len(p.Routine.Actions) > 1 && !containsAny(j.in.Prompt, "所有", "全部", "全屋", "全家", "场景", "回家流程", "离家流程", "整套") {
+			constrained = j.namedDevice()
+		}
+		ref, reason := j.clockReference()
+		if reason != "" {
+			return inferenceResult{Tool: "reply", Text: reason}, nil, nil
+		}
+		clock := j.reviewClock()
+		if clock != nil {
+			if p.Routine.Date == "" {
+				p.Routine.Date = clock.Date
+			}
+			if p.Routine.Repeat == "" {
+				p.Routine.Repeat = "once"
+			}
+		}
 		draft := routineInput{Title: p.Routine.Title, Repeat: p.Routine.Repeat, Date: p.Routine.Date}
 		for _, a := range p.Routine.Actions {
+			if a.Minute == nil && clock != nil {
+				a.Minute = &clock.Minute
+			}
 			if a.Index < 1 || a.Index > len(j.data.Items) || a.Minute == nil || *a.Minute < 0 || *a.Minute >= 1440 || a.On == nil {
 				return reject()
+			}
+			if ref != nil && (p.Routine.Repeat != "once" || p.Routine.Date != ref.Date || *a.Minute != ref.Minute) {
+				return inferenceResult{Tool: "reply", Text: "按住宅时间理解是 " + ref.Date + " " + ref.Clock + "，和提案中的时间不一致。你想在这个时刻执行一次吗？尚未发布。"}, nil, nil
 			}
 			item := j.data.Items[a.Index-1]
 			if !item.Schedulable {
 				return reject()
 			}
-			if len(p.Routine.Actions) == 1 && !editing && dotTargetConflict(j.in.Prompt, j.data.Items, item) {
+			if constrained != nil && item.ID != constrained.ID || len(p.Routine.Actions) == 1 && !editing && dotTargetConflict(j.in.Prompt, j.data.Items, item) {
 				return inferenceResult{Tool: "reply", Text: "这次拟定的设备与指定的房间或物品不符，尚未发布。请补充要定时控制的设备。"}, nil, nil
 			}
+			if clock != nil && *a.On != (clockActionText(j.in.Prompt) == "打开") {
+				return inferenceResult{Tool: "reply", Text: "已核对 " + clock.Clock + "，但计划中的开关方向与要求不符。尚未发布。"}, nil, nil
+			}
 			draft.Actions = append(draft.Actions, routineAction{Item: item.ID, Minute: a.Minute, On: a.On})
+		}
+		if !j.namedStepsMatch(draft.Actions) {
+			return inferenceResult{Tool: "reply", Text: "草案里的设备、时间或开关方向没有逐项对上，我还没发布。请核对各房间的操作。"}, nil, nil
 		}
 		out.Routine = &draft
 		// Use the same clock as payload(), even when a user left the panel
@@ -322,6 +412,9 @@ func (j *inferenceJob) interpret(raw json.RawMessage) (inferenceResult, any, err
 			out.Move = move
 		}
 		if p.Tool == "read" {
+			if j.asksReading() && j.readingDevice() != &j.data.Items[p.Index-1] {
+				return inferenceResult{Tool: "reply"}, nil, nil
+			}
 			return out, map[string]any{"index": p.Index, "status": item.Status, "on": item.On, "updated": item.Updated, "x": item.X, "y": item.Y}, nil
 		}
 		if p.Tool == "inspect" && item.Kind != "device" {

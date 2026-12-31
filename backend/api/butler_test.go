@@ -26,22 +26,24 @@ type llmRoundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f llmRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestButlerSessionHistoryKeepsFiveAndIsolatesConversations(t *testing.T) {
+func TestButlerContextHasNoCrossUserOrCrossConversationState(t *testing.T) {
 	store := newButlerSessionStore()
-	user := uuid.New()
-	otherUser := uuid.New()
-	for i := 0; i < 6; i++ {
-		store.appendTurn(user, "chat-a", fmt.Sprintf("turn-%d", i), true)
+	user, otherUser := uuid.New(), uuid.New()
+	for i := range 8 {
+		store.updateContext(user, "chat-a", policy.SessionContext{LastItemID: fmt.Sprint(i)})
 	}
-	history := store.history(user, "chat-a")
-	if len(history) != 5 || history[0] != "turn-1" || history[4] != "turn-5" {
-		t.Fatalf("unexpected rolling history: %#v", history)
+	if got := store.get(user, "chat-a"); got.LastItemID != "7" {
+		t.Fatal("lost last item", got)
 	}
-	if got := store.history(user, "chat-b"); len(got) != 0 {
-		t.Fatalf("conversation history leaked: %#v", got)
+	if got := store.get(user, "chat-b"); got != (policy.SessionContext{}) {
+		t.Fatal("conversation leaked", got)
 	}
-	if got := store.history(otherUser, "chat-a"); len(got) != 0 {
-		t.Fatalf("user history leaked: %#v", got)
+	if got := store.get(otherUser, "chat-a"); got != (policy.SessionContext{}) {
+		t.Fatal("user context leaked", got)
+	}
+	store.contextUpdated[butlerSessionKey(user, "chat-a")] = time.Now().Add(-butlerSessionTTL)
+	if got := store.get(user, "chat-a"); got != (policy.SessionContext{}) {
+		t.Fatal("expired context", got)
 	}
 
 	// Verify cross-user takeDeletion does NOT burn the owner's token.

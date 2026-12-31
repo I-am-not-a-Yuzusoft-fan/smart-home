@@ -237,7 +237,7 @@ var relativeAmount = regexp.MustCompile(`(高|低|大|小|亮|暗|暖|冷|快|�
 
 // Guard both chat modes against a provider misreading a status question
 // or a short negation as an edit. Ignore spaces inserted by dictation.
-var readOnlyPattern = regexp.MustCompile(`(?:亮|开|关|锁|运行|停|工作)(?:着|了|着了)?(?:吗|没有|没|么)|(?:了|着|的|状态)(?:吗|么|没有)|检测到[^，。]{0,15}[吗么]|是不是|会不会|开还是关|开没开|关没关|(?:别|禁止|请勿|不能)(?:给我|再|去|帮我)?(?:打|开|关|调|动|移|挪|改|删|执行|操作|控|画)|多少|只(?:查|看|问|读|说|解释)|(?:查|查看)(?:看|询)?[^，。]{0,15}(?:状态|读数|亮度|温度)|(?:什么|啥)状态`)
+var readOnlyPattern = regexp.MustCompile(`(?:亮|开|关|锁|运行|停|工作|开启|关闭|打开|关掉|关上|关好|熄灭|设置好|执行|操作|完成)(?:着|了|着了)?(?:吗|嘛|没有|没|么)|(?:了|着|的|状态)(?:吗|么|没有)|检测到[^，。]{0,15}[吗么]|是不是|会不会|开还是关|开没开|关没关|(?:别|禁止|请勿|不能)(?:给我|再|去|帮我)?(?:打|开|关|调|动|移|挪|改|删|执行|操作|控|画)|多少|只(?:查|看|问|读|说|解释)|(?:查|查看)(?:看|询)?[^，。]{0,15}(?:状态|读数|亮度|温度)|(?:什么|啥)状态`)
 var englishQuestion = regexp.MustCompile(`(?i)^(?:is|are|what|when|where|who|why|how|which|does|do not|don't|never)\b`)
 
 func readOnlyRequest(prompt string) bool {
@@ -249,7 +249,7 @@ func readOnlyRequest(prompt string) bool {
 func nonImmediateControl(prompt, name string) bool {
 	text := controlText(prompt)
 	return readOnlyRequest(prompt) || containsAny(text, "提醒", "通知我", "叫我", "记住", "不要", "请勿", "先别", "别把", "不用", "不需要", "如果", "假设", "是否", "为什么", "怎么", "如何", "有没有", "能不能告诉", "吗?", "取消") ||
-		deferredControl.MatchString(relativeAmount.ReplaceAllString(prompt, "$1")) || !requestsControl(prompt, name)
+		hasDeferredTime(prompt) || !requestsControl(prompt, name)
 }
 
 // Day and clock expressions outrank the background event ("我刚到家，晚上九点…").
@@ -261,7 +261,7 @@ func immediateRoutineConflict(prompt string, editing bool) bool {
 	if readOnlyRequest(prompt) {
 		return true
 	}
-	if deferredControl.MatchString(relativeAmount.ReplaceAllString(text, "$1")) ||
+	if hasDeferredTime(text) ||
 		containsAny(text, "流程", "安排", "计划", "配置", "方案", "预约", "日程", "自动", "以后", "之后", "之前", "睡前", "稍后", "今天", "每晚", "每早") {
 		return false
 	}
@@ -278,5 +278,5 @@ func unsupportedRepeat(text string) bool {
 	return unsupportedWeek.MatchString(strings.ReplaceAll(text, "周一到周五", ""))
 }
 func reminderRequest(text string) bool {
-	return !strings.HasPrefix(text, "修改定时流程") && containsAny(text, "提醒", "通知我", "叫我", "记住", "记得", "记下", "闹钟", "喊我")
+	return containsAny(text, "提醒", "通知我", "叫我", "记住", "记得", "记下", "闹钟", "喊我")
 }

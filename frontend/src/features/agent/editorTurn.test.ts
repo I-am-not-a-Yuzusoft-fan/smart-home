@@ -123,9 +123,9 @@ describe('单次工具调用与失败后的只读解释', () => {
   })
 })
 
-it('模型可以点明口语指代的物品，不能凭一段追问发起操作', async () => {
+it.each([true, false])('控制许可与口语指代分开，追问不能发起操作 · controlBlocked=%s', async (controlBlocked) => {
   const o = opts('把那个除灰的家伙移到……')
-  o.send.mockResolvedValue({ ...reply('要把空气净化器移到哪里？'), subject: 1 })
+  o.send.mockResolvedValue({ ...reply('要把空气净化器移到哪里？'), subject: 1, controlBlocked })
   await editorTurn(o)
   expect(o.remember).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'p', inferred: true }))
   expect(http).not.toHaveBeenCalled()

@@ -217,9 +217,12 @@ func TestInferenceBrowser(t *testing.T) {
 			return fmt.Sprintf(`{"tool":"routine","routine":{"title":"模型擅自改名","repeat":"weekdays","actions":[{"index":1,"on":%t,"minute":1200}]},"text":"模型虚构已发布"}`, on)
 		case strings.Contains(task.Prompt, "厨房的灯"):
 			return `{"tool":"routine","routine":{"title":"厨房关灯","repeat":"daily","actions":[{"index":1,"on":false,"minute":545}]},"text":"模型虚构已发布"}`
-		case strings.Contains(task.Prompt, "帮我配置一套5回家流程") || strings.Contains(task.Prompt, "修改定时流程"):
+		case strings.Contains(task.Prompt, "帮我配置一套5回家流程") || task.Prompt == "改成工作日六点":
 			repeat, minute := "daily", 1020
 			if strings.Contains(task.Prompt, "改成工作日六点") {
+				if !strings.Contains(chat.Messages[1].Content, `"editingRoutine"`) || strings.Contains(input, "editingPreview") || strings.Contains(input, `"switch"`) {
+					t.Error("preview revision should use only the authorized prior steps")
+				}
 				repeat, minute = "weekdays", 1080
 			}
 			return fmt.Sprintf(`{"tool":"routine","routine":{"title":"回家流程","repeat":"%s","actions":[{"index":1,"on":true,"minute":%d}]},"text":"使用现有灯具，时间按下午估算。" }`, repeat, minute)
