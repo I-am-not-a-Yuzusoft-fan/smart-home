@@ -137,7 +137,11 @@ func (h *Handler) checkGuard(ctx context.Context, tx pgx.Tx, c Command, t *dispa
 		return err
 	}
 	if until.Valid && until.Time.After(now) && (c.Source == "automation" || holder != pgUUID(c.CreatedBy)) {
-		return conflict("设备正在使用，保护期至 " + until.Time.Format(time.RFC3339))
+		rem := math.Ceil(until.Time.Sub(now).Minutes())
+		if rem < 1 {
+			rem = 1
+		}
+		return conflict(fmt.Sprintf("设备正在使用，保护期至 %s（剩余约 %.0f 分钟，请等待保护期结束或在设备详情解除占用保护）", until.Time.Format(time.RFC3339), rem))
 	}
 	// An uncommitted request may have been invisible to the queue scan.
 	// The guard stores no sequence number: a tie with a finished adjustment
@@ -154,9 +158,10 @@ func (h *Handler) checkGuard(ctx context.Context, tx pgx.Tx, c Command, t *dispa
 	if !manual.Valid {
 		return nil
 	}
-	// A manual scene launch may take over only this actor's *own* earlier
-	// passive hold. A deliberately scheduled hold always takes priority.
-	if t.manualLaunch && owner == pgUUID(c.CreatedBy) {
+	// A manual scene launch or user-confirmed AI command may take over only
+	// this actor's *own* earlier passive hold. Other members' manual takeover
+	// and deliberately scheduled holds always take priority.
+	if (t.manualLaunch || c.UserConfirmedAI) && owner == pgUUID(c.CreatedBy) {
 		return nil
 	}
 	var base policy.EnvReadings
@@ -171,6 +176,9 @@ func (h *Handler) checkGuard(ctx context.Context, tx pgx.Tx, c Command, t *dispa
 	}
 	decision := policy.EvaluateYield(policy.YieldInput{ManualAt: manual.Time, Now: h.yields.Now(), HasBaseline: has, Baseline: base, Current: current})
 	if decision.Suppressed {
+		if c.UserConfirmedAI && owner.Valid && owner != pgUUID(c.CreatedBy) {
+			return conflict("其他家庭成员" + decision.Reason + "；可等待保护窗口结束或在设备面板手动操作")
+		}
 		return conflict(decision.Reason)
 	}
 	return nil

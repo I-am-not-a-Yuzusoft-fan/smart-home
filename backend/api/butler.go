@@ -659,12 +659,15 @@ func (s *Server) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		res, err := s.commands.Handle(r.Context(), control.Command{
-			RequestID: uuid.New(),
-			Source:    "automation", ExpectedUpdatedAt: expected, BeforeDispatch: check,
-			ItemID:        itemUUID,
-			CapabilityKey: act.CapabilityKey,
-			Value:         act.Value,
-			CreatedBy:     userID,
+			RequestID:         uuid.New(),
+			Source:            "automation",
+			UserConfirmedAI:   true,
+			ExpectedUpdatedAt: expected,
+			BeforeDispatch:    check,
+			ItemID:            itemUUID,
+			CapabilityKey:     act.CapabilityKey,
+			Value:             act.Value,
+			CreatedBy:         userID,
 		})
 		if err != nil {
 			errMsg := "命令执行失败"
