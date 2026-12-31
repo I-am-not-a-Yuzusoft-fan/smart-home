@@ -1,6 +1,6 @@
 # 绿版智能家居助手的技能与工具循环调研
 
-核对日期为 2026-12-31。本文记录上游源码行为与绿版设计建议。项目基线见[第 22 号笔记](22-绿版模型配置与智能体验收.md)。下文的场景和验收项均为建议，不代表已完成开发或实机测试。实际实现和测试边界见[第 24 号笔记](24-绿版智能家居助手与微型部署验收.md)。
+核对日期为 2026-12-31。项目基线见[第 22 号笔记](22-绿版模型配置与智能体验收.md)。前半部分整理上游源码与设计建议，末节记录绿版已落地的工作焦点、空间约束和只读反馈。部署和测试边界见[第 24 号笔记](24-绿版智能家居助手与微型部署验收.md)。
 
 **建议把决定权留在服务端。** 技能给出处理步骤，工具负责读取事实或形成候选操作，服务端核对权限和参数，用户确认具体的敏感操作，执行端提供结果。这样，用户问「客厅灯亮着吗」时助手可以先查状态，问「如果太亮就调暗」时则需要先确定判断标准和目标亮度。[DeepSeek 工具调用说明](https://api-docs.deepseek.com/guides/tool_calls/)与 [OpenAI 的 Codex 循环说明](https://openai.com/index/unrolling-the-codex-agent-loop/)都把工具执行交给运行程序。
 
@@ -56,3 +56,27 @@
 | 预览后改值、撤权、设备重新绑定、页面版本变化或重复点击 | 旧批准失效。并发重复确认最多提交一次对应命令。 |
 | 模型反复请求相同工具、第二轮额度耗尽、返回截断或用户中止 | 能按上限停止，后续外发与写入均停止，不把残缺输出解释成控制。 |
 | 设备已接收命令但没有后续状态，或仅画布保存成功 | 界面明确哪一步成功、哪一步尚未核实，不宣称实物已达到目标。 |
+
+## 已落地的工作焦点与工具反馈
+
+[绿版接口](../../openapi.yaml)在 `POST /api/butler/parse` 上增加两个可选字段。一次请求只处理一个步骤。普通步骤可提交候选，失败后的解释步骤只返回文字。下表说明这部分实现与上游的取舍。
+
+| 上游依据 | 绿版的做法 |
+| --- | --- |
+| dsh [以 callId 配对工具请求与结果](https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/core/tools/src/batch.ts#L238-L262)，[常规压缩时单独保留尚未答复的工具结果](https://github.com/deepseek-ai/deepseek-harness/blob/c66d0951286d8351e85186dc50d660ae2703ba4c/packages/compaction/compaction-basic/src/index.ts#L344-L369)。Codex [把直接答复或遭拒的调用结果写回对话并请求后续推理](https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/core/src/stream_events_utils.rs#L458-L488)。 | [directChat](../../backend/api/butler_chat.go)把原句、本次反馈与当前只读画布作为一个 JSON 对象放在最后一条 user 消息中。模型只解释这次失败。这里使用已有结构化聊天协议，未伪造提供方的 function call 或工具 ID。 |
+| Codex 将[读取记忆和生成记忆分开](https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/memories/README.md#L7-L18)，其中一条[提取路径](https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/memories/write/src/phase1.rs#L405-L433)会筛选历史、序列化并遮盖秘密。用户可以[分别管理记忆的使用与生成](https://learn.chatgpt.com/docs/customization/memories)。 | [WithWorkspace](../../backend/homeharness/workspace.go)仅保留本轮序号与是否延续布局话题的判断。最近最多四轮中的用户文字用于辨认话题，历史正文由[原有聊天适配器](../../backend/policy/llm_client.go)放在 user 消息中。本次没有增加跨会话记忆库、后台摘要或自动读取 Dot 私人记录。 |
+
+### 指代如何延续
+
+1. `focusItem` 是本轮画布 items 中从 1 开始的序号。后端[校验范围和共享授权](../../backend/api/butler.go)，系统指引仅用已校验的整数标明工作焦点。显式点名或用户主动点选优先。客户端每轮按当前清单重新映射对象。旧序号、历史回执和「对」均不能代替审批。
+2. 「放张床到书房」和「旋转 180 度」可直接命中[布局技能](../../backend/homeharness/skills/layout/SKILL.md)。「再往左一点」「书桌右侧」可凭工作焦点或最近连续的布局话题补足语境。「对」只有紧邻相关话题才沿用布局指引。取消或转入无关话题会终止这条延续路径。显式 `$observations` 等选择仍受[当前工具交集](../../backend/homeharness/registry.go)限制。
+3. [画布投影](../../backend/api/assistant_projection.go)提供房间和物品的外接框，以及直墙门通道的外接框。它们按左、上、右、下排列，便于预估。[空间指引](../../backend/homeharness/workspace.go)要求优先描述相对位置。最终落点由[后端空间检查](../../backend/api/agent_space.go)根据真实房间、旋转占地、墙厚和通道复核。以宽 80 厘米、偏移 50 厘米的门为例，通道中心沿墙距 A 端 90 厘米，沿墙宽 74 厘米，垂直总深 92 厘米。落地净化器即使很小也要检查。灯具上桌按[允许的类型与支撑物](../../backend/api/agent_move.go)判断。
+
+### 解释步骤的边界
+
+- **只有明确未写入的失败才适合解释。** 客户端应随原句提交一次 `toolFeedback`。设备回执丢失、保存结果未知或存在部分成功时均应先核实状态。服务端把反馈视作客户端提供的校验线索，不把它当作经过签名的执行证据。通过 HTTP 再次提交是独立请求，不能依靠此接口为多个请求自动去重。[请求处理](../../backend/api/butler_chat.go)
+- **两个字段都要求管理员授权全程编辑并共享画布。**显式传入零、空反馈或 null 不会退回普通编辑。反馈限 400 个 Unicode 字符，不能与图片同时使用。[输入检查](../../backend/api/editor_harness.go)拒绝控制字符、网址、UUID 及常见凭据格式。该筛查无法识别任意私人文字，调用端应只给用户可见的校验说明，避免原始异常、票据或请求日志。
+- [AsExplanation](../../backend/homeharness/workspace.go)从现有权限中只保留 reply，保留尺寸与位置，排除设备读数和可写能力。模型返回编辑或控制提案时返回 422，畸形 JSON、未知字段或空答复返回 502。常见虚假完成语句会被替换为未改动提示。文字匹配可能漏掉其他说法，程序判断写入成功仍以执行路径的回执为准。[响应校验](../../backend/api/butler_chat.go)
+- **解释步骤不会自动发起下一轮，也不会重发原始写操作。**每次 HTTP 请求走相同的模型选择、并发排队、22 秒推理时限、权限复核和[部署组外发额度](../../backend/api/budget.go)。若第一次规划和后续解释均到达模型，共计两次外发，分别计时。[directChat](../../backend/api/butler_chat.go)
+
+[技能测试](../../backend/homeharness/workspace_test.go)覆盖短句续接、取消、显式技能范围和空间规则。[接口测试](../../backend/api/editor_harness_test.go)用内存假模型检查实际角色、载荷、回包、权限边界和调用次数。这些测试不测量真实模型对自然语言的命中率，也不证明真机动作已完成。

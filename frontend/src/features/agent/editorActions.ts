@@ -1,10 +1,11 @@
-import { ApiError, request, sendItemCommand, type Item } from '../../api/client.ts'
+import { ApiError, request, listItemStates, sendItemCommand, type Item } from '../../api/client.ts'
 import { capturePlanGuard } from '../../api/planSession.ts'
 import { randomId } from '../../lib/randomId.ts'
 import { useLiveStore } from '../../store/liveState.ts'
 import type { AssistantScope } from './AgentProvider.tsx'
-import { agentClient, checkedReceipt, type Draft, type RoomSpec } from './client.ts'
-import { verifyModelMove } from './movement.ts'
+import { agentClient, checkedReceipt, type Draft, type RoomSpec, type SpatialRelation } from './client.ts'
+import type { Turn } from './movement.ts'
+import { groundCanvasEdit } from './spatialIntent.ts'
 import { prepareFiles } from './prepareFiles.ts'
 import { correlateWalls, edges } from './vision.ts'
 import type { InferenceInput } from './inference.ts'
@@ -27,11 +28,15 @@ export type CanvasEdit = {
     | 'clearRoomName'
     | 'deleteRoom'
     | 'control'
+    | 'bindDevice'
   item?: number
   wall?: number
   roomIndex?: number
   opening?: number
   onto?: number
+  near?: number
+  relation?: SpatialRelation
+  againstWall?: boolean
   items?: number[]
   walls?: number[]
   action?: 'delete' | 'copy' | 'move' | 'rotate'
@@ -73,7 +78,12 @@ export function describeItem(s: AssistantScope, i: Item) {
   return [room, i.name].filter(Boolean).join(' · ')
 }
 
-function control(s: AssistantScope, e: CanvasEdit, check: () => void): EditorReview {
+async function control(
+  s: AssistantScope,
+  e: CanvasEdit,
+  check: () => void,
+  current: () => void,
+): Promise<EditorReview> {
   const item = at(s.items, e.item)
   const cap = s.types
     .find((t) => t.key === item.typeKey)
@@ -94,6 +104,13 @@ function control(s: AssistantScope, e: CanvasEdit, check: () => void): EditorRev
   )
     throw Error('这件设备不支持该功能或数值，请核对设备。')
   const key = item.id + ':' + cap.key
+  // A freshly imported item may not be part of the last WebSocket snapshot.
+  // Fetch only its readings before showing the confirmation, never on retry.
+  if (!useLiveStore.getState().states[key]) {
+    const readings = await listItemStates(item.id)
+    current()
+    useLiveStore.getState().reconcileItemStates(item.id, readings)
+  }
   const before = useLiveStore.getState().states[key]
   const show = (v: unknown) =>
     typeof v === 'boolean'
@@ -131,7 +148,40 @@ function control(s: AssistantScope, e: CanvasEdit, check: () => void): EditorRev
 
 // Bind indexes, approval and writes to the same editor page and exact revision
 // that the user shared. No model-supplied URL or ID ever becomes a request.
-export function editorSession(s: AssistantScope, signal: AbortSignal, full: boolean) {
+export function workingScene(s: AssistantScope) {
+  return {
+    rooms: s.plan.rooms,
+    selectedId: s.selected?.id,
+    items: s.items.map((i) => ({
+      id: i.id,
+      name: i.name,
+      typeKey: i.typeKey,
+      rotation: i.rotation,
+      room: i.roomName || s.plan.rooms.find((r) => r.hash === i.roomHash)?.name,
+      typeName: s.types.find((t) => t.key === i.typeKey)?.name,
+    })),
+  }
+}
+const relationNames: Record<SpatialRelation, string> = {
+  beside: '旁边',
+  left: '左侧',
+  right: '右侧',
+  above: '上方',
+  below: '下方',
+  center: '中央',
+  topLeft: '左上角',
+  topRight: '右上角',
+  bottomLeft: '左下角',
+  bottomRight: '右下角',
+}
+
+export function editorSession(
+  s: AssistantScope,
+  signal: AbortSignal,
+  full: boolean,
+  remember?: (id: string, applied: boolean) => void,
+) {
+  let committedOrUncertain = false
   const guard = capturePlanGuard()
   const { user, plan, items } = s
   const check = () => {
@@ -145,16 +195,40 @@ export function editorSession(s: AssistantScope, signal: AbortSignal, full: bool
     'X-Agent-Home': user.householdId ?? '',
     'X-Agent-Access': user.accessRevision ?? '',
   }
-  const write = async (action: () => Promise<unknown>, notice: string, keepSelection = false) => {
+  const write = async (
+    action: () => Promise<unknown>,
+    notice: string,
+    keepSelection = false,
+    focusId?: string,
+    itemReceipt = false,
+  ) => {
     check()
     try {
-      await action()
+      const receipt = await action()
+      committedOrUncertain = true
+      if (itemReceipt && receipt && typeof receipt === 'object' && 'id' in receipt && typeof receipt.id === 'string') {
+        const obj = receipt as Item
+        focusId = obj.id
+        const where = obj.roomName ? '「' + obj.roomName + '」' : ''
+        notice +=
+          ' · ' +
+          where +
+          '坐标（' +
+          Math.round(obj.x) +
+          '，' +
+          Math.round(obj.y) +
+          '）厘米，朝向 ' +
+          Math.round(obj.rotation) +
+          '°'
+      }
     } catch (e) {
       if (e instanceof ApiError && e.status < 500) throw e
+      committedOrUncertain = true
       await s.onApplied(true, keepSelection)
       throw Error('保存回执丢失，已重新读取户型。请核对画布，避免重复提交。')
     }
-    await s.onApplied(false, keepSelection)
+    await s.onApplied(false, keepSelection, focusId)
+    if (focusId) remember?.(focusId, true)
     return notice + '。可说「撤回上一步」。'
   }
   const commitPlan = async (rev: number, draft: Draft, room?: RoomSpec, recommend = false) => {
@@ -207,14 +281,21 @@ export function editorSession(s: AssistantScope, signal: AbortSignal, full: bool
       // an intentional redesign, a named room or an existing furnishing plan.
       if (input.original && !draft.append && draft.walls.length && !draft.rooms?.length && !draft.items?.length) {
         const { width } = edges(draft.walls)
-        const local = await prepareFiles([input.original], '总宽' + width + '厘米', s.version, signal).catch(() => undefined)
+        const local = await prepareFiles([input.original], '总宽' + width + '厘米', s.version, signal).catch(
+          () => undefined,
+        )
         check()
         const alignment = local?.visual && correlateWalls(draft.walls, local.visual)
         if (alignment === 'correct' && local?.visual) {
           const fixed = { ...draft, walls: local.visual.walls }
-          return '原图墙线已校正，沿用模型估算总宽 ' + width + ' 厘米。请核对门窗。' + (await commitPlan(revision, fixed))
+          return (
+            '原图墙线已校正，沿用模型估算总宽 ' + width + ' 厘米。请核对门窗。' + (await commitPlan(revision, fixed))
+          )
         }
-        notice = alignment === 'match' ? '原图墙线一致，实际尺寸请核对。' : '原图墙线未能充分核实，按模型估算绘制。请核对隔墙和门窗。'
+        notice =
+          alignment === 'match'
+            ? '原图墙线一致，实际尺寸请核对。'
+            : '原图墙线未能充分核实，按模型估算绘制。请核对隔墙和门窗。'
       }
       return notice + (await commitPlan(revision, draft))
     }
@@ -226,9 +307,16 @@ export function editorSession(s: AssistantScope, signal: AbortSignal, full: bool
       (await commitPlan(revision, task.draft, undefined, (tools.import || full) && /智能布置|推荐家具/.test(prompt)))
     )
   }
-  const edit = async (e: CanvasEdit, prompt: string): Promise<string | EditorReview> => {
+  const edit = async (
+    e: CanvasEdit,
+    prompt: string,
+    turns: Turn[] = [],
+    focus?: string,
+  ): Promise<string | EditorReview> => {
     if (!full) throw Error('请先开启全程 AI。')
     check()
+    e = groundCanvasEdit(workingScene(s), prompt, e, focus, turns)
+    if (e.item && (e.op === 'moveItem' || e.op === 'updateItem')) remember?.(at(items, e.item).id, false)
     const started = Date.now()
     let consumed = false
     const confirm = () => {
@@ -237,7 +325,15 @@ export function editorSession(s: AssistantScope, signal: AbortSignal, full: bool
       check()
       if (Date.now() - started > 60000) throw Error('本次确认已过期，请重新下达指令。')
     }
-    const mutate = (path: string, method: string, body: unknown, notice: string, keep = false, confirmed = false) =>
+    const mutate = (
+      path: string,
+      method: string,
+      body: unknown,
+      notice: string,
+      keep = false,
+      confirmed = false,
+      itemReceipt = false,
+    ) =>
       write(
         () =>
           request(path, {
@@ -246,7 +342,9 @@ export function editorSession(s: AssistantScope, signal: AbortSignal, full: bool
             body: body === undefined ? undefined : JSON.stringify(body),
           }),
         notice,
-        keep,
+        keep || itemReceipt,
+        undefined,
+        itemReceipt,
       )
     const review = (details: string, path: string, body?: unknown): EditorReview => ({
       kind: 'delete',
@@ -298,9 +396,17 @@ export function editorSession(s: AssistantScope, signal: AbortSignal, full: bool
       sill,
       wallOffset,
     } = e
+    const location = {
+      nearId: e.near ? item(e.near).id : undefined,
+      ontoId: e.onto ? item(e.onto).id : undefined,
+      relation: e.relation,
+      againstWall: e.againstWall,
+    }
     switch (e.op) {
+      case 'bindDevice':
+        throw Error('需要由你本人在米家扫码窗口选择设备。')
       case 'control':
-        return control(s, e, confirm)
+        return control(s, e, confirm, check)
       case 'draw':
         return commitPlan(
           (await client.dashboard()).revision,
@@ -308,21 +414,50 @@ export function editorSession(s: AssistantScope, signal: AbortSignal, full: bool
           e.room,
         )
       case 'moveItem': {
-        const move = { itemId: item().id, dx: e.dx ?? 0, dy: e.dy ?? 0, ontoId: e.onto ? item(e.onto).id : undefined }
-        verifyModelMove(
-          prompt,
-          items.map((i) => ({ ...i, room: i.roomName })),
-          s.selected?.id,
-          move,
-        )
+        const move = {
+          itemId: item().id,
+          dx: e.dx ?? 0,
+          dy: e.dy ?? 0,
+          ...location,
+          roomHash: e.roomIndex && !e.onto ? room().hash : undefined,
+        }
         const { revision } = await client.dashboard()
         check()
         const result = await client.previewMove(revision, s.version, move)
-        return write(
-          () => client.applyMove(revision, s.version, move, result.token),
-          '已移动 ' + result.moves.map((m) => m.name).join('、'),
-          true,
-        )
+        check()
+        if ('unchanged' in result) return result.unchanged
+        const moved = result.moves.find((m) => m.id === move.itemId)
+        if (!moved) throw Error('未核对到要移动的物品，画布保持原样。')
+        const toRoom = moved.roomName ? '「' + moved.roomName + '」' : ''
+        const near = e.near ? '「' + item(e.near).name + '」' : ''
+        const dest = e.onto
+          ? '「' + item(e.onto).name + '」上'
+          : near + (e.relation ? relationNames[e.relation] : '') + (e.againstWall ? '靠墙' : '')
+        const extra = result.moves.filter((m) => m.id !== move.itemId).map((m) => m.name)
+        const shift =
+          move.dx || move.dy
+            ? '，' +
+              [
+                move.dx ? (move.dx < 0 ? '向左' : '向右') + Math.abs(move.dx) + ' 厘米' : '',
+                move.dy ? (move.dy < 0 ? '向上' : '向下') + Math.abs(move.dy) + ' 厘米' : '',
+              ]
+                .filter(Boolean)
+                .join('、')
+            : ''
+        const text =
+          '已移动 ' +
+          moved.name +
+          ' 到' +
+          toRoom +
+          dest +
+          shift +
+          '（坐标 ' +
+          Math.round(moved.x) +
+          '，' +
+          Math.round(moved.y) +
+          '）' +
+          (extra.length ? '，一同移动了' + extra.join('、') : '')
+        return write(() => client.applyMove(revision, s.version, move, result.token), text, true, move.itemId)
       }
       case 'addWall':
       case 'updateWall': {
@@ -368,11 +503,13 @@ export function editorSession(s: AssistantScope, signal: AbortSignal, full: bool
           y: add ? (y ?? 0) : y,
           wallId: e.wall ? wall().id : undefined,
           wallOffset,
-          roomHash: e.roomIndex ? room().hash : undefined,
+          roomHash: e.roomIndex && room().name ? room().hash : undefined,
+          placement:
+            add && !e.wall && (e.near || e.onto || (e.roomIndex && (x == null || y == null))) ? location : undefined,
         }
         return add
-          ? mutate('/api/items', 'POST', { ...body, typeKey }, '已添加 ' + name)
-          : mutate('/api/items/' + item().id, 'PATCH', body, '已更新 ' + item().name, true)
+          ? mutate('/api/items', 'POST', { ...body, typeKey }, '已添加 ' + name, true, false, true)
+          : mutate('/api/items/' + item().id, 'PATCH', body, '已更新 ' + item().name, true, false, true)
       }
       case 'deleteItem':
         return review(describeItem(s, item()), '/api/items/' + item().id)
@@ -434,5 +571,5 @@ export function editorSession(s: AssistantScope, signal: AbortSignal, full: bool
       }
     }
   }
-  return { attach, edit }
+  return { attach, edit, mayExplain: () => !committedOrUncertain && guard() && !signal.aborted }
 }

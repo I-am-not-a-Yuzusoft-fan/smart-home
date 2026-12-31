@@ -8,6 +8,7 @@ import { reviewConflict, usePendingCommands, withDeviceCommand } from '../../fea
 import { dispatchWithFreshRequestId } from '../../features/control/retry.ts'
 import { useNow } from '../../features/control/useNow.ts'
 import { deviceReady } from '../../features/device/binding.ts'
+import { isMijiaSensor } from '../../features/device/mijiaIdentity.ts'
 import { ItemIcon } from '../../lib/icons.tsx'
 import { cn } from '../../lib/utils.ts'
 import { useLiveStore } from '../../store/liveState.ts'
@@ -212,11 +213,12 @@ export default function RoomDeviceList({
                 <ul className="space-y-1">
                   {group.items.map((dev) => {
                     const typ = typeByKey.get(dev.typeKey)
-                    const ready = deviceReady(dev, typ)
+                    const sensor = isMijiaSensor(dev.typeKey)
+                    const ready = !sensor && deviceReady(dev, typ)
                     const vals = ready ? liveValuesFor(liveStates, dev.id, typ, nowMs) : {}
                     const { label: summary, time } = ready
                       ? stampedSummary(typ, vals, (key) => liveStates[dev.id + ':' + key]?.ts, nowMs)
-                      : { label: '未接入', time: '' }
+                      : { label: sensor ? '米家 · 未接入实时读数' : '未接入', time: '' }
                     const powerCap = ready
                       ? typ?.capabilities.find(
                           (c) => c.writable && c.type === 'bool' && (c.key === 'power' || c.key === 'on'),

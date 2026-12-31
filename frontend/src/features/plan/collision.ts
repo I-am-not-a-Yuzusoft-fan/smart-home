@@ -1,3 +1,4 @@
+import { isTableObject, tableSurfaces } from './tabletop.ts'
 import type { Item, ItemType, Mount, Opening, Wall } from '../../api/client.ts'
 import { MODEL_MANIFEST } from '../assets/modelCatalog.ts'
 import { nearestWallAnchor } from './geometry.ts'
@@ -5,17 +6,12 @@ import { nearestWallAnchor } from './geometry.ts'
 export type SpatialLayer = 'ceiling' | 'wall' | 'tabletop' | 'floor'
 
 const TABLETOP_KEYS = new Set([
-  'desk_lamp',
-  'mijia_desk_lamp',
-  'homekit_desk_lamp',
-  'lamp',
   'sensor_th',
   'sensor_lux',
   'sensor_pir',
   'door_sensor',
   'smart_plug',
 ])
-const SURFACE_KEYS = new Set(['desk', 'table'])
 const WALL_SNAP_FLOOR_KEYS = new Set(['sofa', 'bed', 'wardrobe', 'desk', 'smart_tv', 'ac'])
 
 export type OBB2D = {
@@ -32,7 +28,7 @@ export type OBB2D = {
 export function itemLayerOf(typeKey: string, mount?: Mount): SpatialLayer {
   if (mount === 'ceiling') return 'ceiling'
   if (mount === 'wall') return 'wall'
-  if (TABLETOP_KEYS.has(typeKey)) return 'tabletop'
+  if (isTableObject(typeKey) || TABLETOP_KEYS.has(typeKey)) return 'tabletop'
   return 'floor'
 }
 
@@ -105,25 +101,40 @@ export type CollisionCheckResult =
 
 /**
  * 2D 拖拽/新放置时的分层防穿模校验：
- * - ceiling / wall / tabletop（台灯、小传感器）自动豁免，支持吸顶灯压沙发、台灯放书桌；
+ * - 台灯和桌面传感器可叠放在茶几或书桌上，其他位置按落地物品核验；
  * - floor 落地大件检查：不得与同层落地物品重叠、不得挡住门洞通道。
  */
 export function checkItemPlacementCollision(
-  candidate: { id?: string; typeKey: string; x: number; y: number; rotation: number },
+  candidate: { id?: string; typeKey: string; type?: ItemType; x: number; y: number; rotation: number },
   otherItems: Item[],
   walls: Wall[],
   openings: Opening[],
   typeByKey: Map<string, ItemType>,
 ): CollisionCheckResult {
-  const candType = typeByKey.get(candidate.typeKey)
+  // A freshly scanned sensor has a local footprint before its dedicated
+  // catalogue entry exists. Use the same dimensions for preview and submit.
+  const candType = typeByKey.get(candidate.typeKey) ?? candidate.type
   const layer = itemLayerOf(candidate.typeKey, candType?.mount)
-  if (layer !== 'floor') {
+  const tabletop = layer === 'tabletop' && isTableObject(candidate.typeKey)
+  if (layer !== 'floor' && !tabletop) {
     return { ok: true }
   }
 
   const w = candType?.defaultWidth ?? 60
   const d = candType?.defaultDepth ?? 60
   const candBox = makeOBB2D(candidate.x, candidate.y, w, d, candidate.rotation)
+
+  if (tabletop) {
+    for (const wall of walls) {
+      if (Math.abs(wall.arcExtent ?? 0) >= 0.5) continue
+      const dx = wall.bx - wall.ax, dy = wall.by - wall.ay
+      const wallBox = makeOBB2D((wall.ax + wall.bx) / 2, (wall.ay + wall.by) / 2, Math.hypot(dx, dy),
+        wall.thickness ?? 10, Math.atan2(dy, dx) * 180 / Math.PI)
+      if (obbsIntersect(candBox, wallBox, 0)) {
+        return { ok: false, blockerName: '墙体', reason: '当前位置与墙体相交' }
+      }
+    }
+  }
 
   // 1. 门洞通道禁区校验
   const wallById = new Map(walls.map((wl) => [wl.id, wl]))
@@ -132,7 +143,7 @@ export function checkItemPlacementCollision(
     const wl = wallById.get(op.wallId)
     if (!wl) continue
     const doorBox = doorClearanceOBB(wl, op)
-    if (doorBox && obbsIntersect(candBox, doorBox, 4)) {
+    if (doorBox && obbsIntersect(candBox, doorBox, tabletop ? 0 : 4)) {
       return {
         ok: false,
         blockerName: '房门通道',
@@ -145,11 +156,15 @@ export function checkItemPlacementCollision(
   for (const other of otherItems) {
     if (candidate.id && other.id === candidate.id) continue
     const otherType = typeByKey.get(other.typeKey)
-    if (itemLayerOf(other.typeKey, otherType?.mount) !== 'floor') continue
+    const otherLayer = itemLayerOf(other.typeKey, otherType?.mount)
+    const otherTabletop = otherLayer === 'tabletop' && isTableObject(other.typeKey)
+    if (otherLayer !== 'floor' && !otherTabletop) continue
     const ow = otherType?.defaultWidth ?? 60
     const od = otherType?.defaultDepth ?? 60
     const otherBox = makeOBB2D(other.x, other.y, ow, od, other.rotation)
-    if (obbsIntersect(candBox, otherBox, 3)) {
+    if (tabletop && tableSurfaces.has(other.typeKey) && pointInOBB(candidate.x, candidate.y, otherBox)) continue
+    if (otherTabletop && tableSurfaces.has(candidate.typeKey) && pointInOBB(other.x, other.y, candBox)) continue
+    if (obbsIntersect(candBox, otherBox, tabletop || otherTabletop ? 0 : 3)) {
       return {
         ok: false,
         blockerName: other.name,
@@ -175,7 +190,7 @@ export function resolveTabletopElevationM(
 
   let topM = 0
   for (const other of allItems) {
-    if (other.id === item.id || !SURFACE_KEYS.has(other.typeKey)) continue
+    if (other.id === item.id || !tableSurfaces.has(other.typeKey)) continue
     const otherType = typeByKey.get(other.typeKey)
     const box = makeOBB2D(
       other.x,

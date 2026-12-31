@@ -31,6 +31,7 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import type { ItemKind } from '../api/client.ts'
+import { mijiaSensorBase } from '../features/device/mijiaIdentity.ts'
 
 const ICON_MAP: Record<string, LucideIcon> = {
   lightbulb: Lightbulb,
@@ -89,6 +90,12 @@ export function resolveItemIcon(
   typeKey?: string,
   kind?: ItemKind,
 ): LucideIcon {
+  switch (mijiaSensorBase(typeKey ?? '')) {
+    case 'sensor_th': return Thermometer
+    case 'sensor_lux': return Sun
+    case 'sensor_pir': return Radar
+    case 'door_sensor': return DoorOpen
+  }
   const candidates = [iconName, typeKey]
     .filter((s): s is string => Boolean(s && s.trim()))
     .map((s) => s.trim().toLowerCase())

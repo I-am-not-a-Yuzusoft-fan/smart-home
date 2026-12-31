@@ -424,6 +424,25 @@ def exercise(report):
             lab.sql("ALTER TABLE room_name RENAME COLUMN missing_boundary_ids TO boundary_wall_ids")
         require(green.wait(False)["active"] is False, "Inactive green was accidentally promoted")
         report["blockedMissingRoomMigration"] = True
+        # The old blue image must keep serving if an incomplete green migration
+        # is detected. Only the disposable group has its schema changed here.
+        for damage, repair in (
+                ("ALTER TABLE item_type RENAME COLUMN mijia_identity TO missing_identity",
+                 "ALTER TABLE item_type RENAME COLUMN missing_identity TO mijia_identity"),
+                ("ALTER INDEX mijia_link_owner RENAME TO missing_owner",
+                 "ALTER INDEX missing_owner RENAME TO mijia_link_owner"),
+                ("ALTER TABLE item DISABLE TRIGGER require_mijia_identity",
+                 "ALTER TABLE item ENABLE TRIGGER require_mijia_identity"),
+                ("ALTER TABLE item_type DISABLE TRIGGER keep_mijia_identity_template",
+                 "ALTER TABLE item_type ENABLE TRIGGER keep_mijia_identity_template")):
+            lab.sql(damage)
+            try:
+                expect(green, 503, "/api/readyz")
+                require(blue.wait(True)["active"], "Existing blue failed during migration check")
+            finally:
+                lab.sql(repair)
+        require(not green.wait(False)["active"], "Schema check must not promote green")
+        report["blockedIncompleteMijiaMigration"] = True
         expect(green, 503, "/api/agent", cookie=cookie)
         expect(blue, 204, "/api/auth/logout", {}, homes[1][1])
         report["stableToLatestMs"] = change(lab, blue, green, cookie)
@@ -455,7 +474,36 @@ def exercise(report):
         report["latestProcessRestartMs"] = millis(start)
         require(expect(green, 200, "/api/agent", cookie=cookie, agent=admin)[0]["tools"]["enabled"],
                 "Agent opt-in lost on restart")
+        # No external devices or credentials in this lab. Persist the shape of
+        # a green read-only scan using the actual runtime grants and ensure
+        # the previous blue still reads it after rollback without fake states.
+        sensor = str(uuid4())
+        lab.sql(f"""BEGIN;
+            SET LOCAL ROLE local_app;
+            INSERT INTO item_type(key,kind,name,icons,default_width,default_depth,mount,capabilities,driver,mijia_identity)
+            SELECT 'home:'||i.household_id||':mijia_sensor_th','device','米家温湿度传感器','sensor',
+              t.default_width,t.default_depth,'floor','[]',NULL,true
+              FROM item i CROSS JOIN item_type t WHERE i.id='{lamp}' AND t.key='sensor_th';
+            INSERT INTO item(id,household_id,type_key,name,x,y,attrs)
+            SELECT '{sensor}',household_id,'home:'||household_id||':mijia_sensor_th','测试温湿度计',40,88,
+              jsonb_build_object('binding',jsonb_build_object('mode','identity','deviceId','blt.3.lab',
+                'householdId',household_id::text,'model','miaomiaoce.sensor_ht.t2'))
+              FROM item WHERE id='{lamp}';
+            COMMIT;""")
+
+        def check_sensor(app):
+            own = expect(app, 200, "/api/items", cookie=cookie)[0]
+            others = expect(app, 200, "/api/items", cookie=homes[2][1])[0]
+            require(any(row["id"] == sensor and row["typeKey"] == "mijia_sensor_th" for row in own),
+                    "Read-only device disappeared on version switch")
+            require(all(row["id"] != sensor for row in others), "Read-only device crossed households")
+            require(lab.sql(f"SELECT count(*) FROM capability_state WHERE item_id='{sensor}'") == "0",
+                    "Unconnected sensor emitted readings")
+
+        check_sensor(green)
         report["latestToStableMs"] = change(lab, green, blue, cookie)
+        check_sensor(blue)
+        report["readOnlySensorSurvivedRollback"] = True
         writes_before = lab.sql("SELECT count(*) FROM command_log")
         expect(blue_two, 409, "/api/butler/execute", pending, cookie)
         require(lab.sql("SELECT count(*) FROM command_log") == writes_before, "Invalid approval dispatched")

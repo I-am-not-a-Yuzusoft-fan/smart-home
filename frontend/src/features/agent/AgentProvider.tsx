@@ -45,7 +45,9 @@ export type Workspace = {
   selectedItems?: string[]
   inspect: (id: string) => void
   openSchedules?: () => void
-  onApplied: (uncertain?: boolean, moved?: boolean) => Promise<void>
+  openMijiaBinding?: (request:{itemId?:string;typeKey?:string;onFinish:(item?:Item,online?:boolean)=>void})=>void
+  captureCanvas?: () => HTMLCanvasElement | undefined
+  onApplied: (uncertain?: boolean, moved?: boolean, focusId?:string) => Promise<void>
 }
 type Props = Workspace & { children: ReactNode; enabled: boolean }
 

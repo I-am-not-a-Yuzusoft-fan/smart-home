@@ -150,7 +150,7 @@ func (s *Server) ListItemTypes(w http.ResponseWriter, r *http.Request) {
 	out := make([]catalogueEntry, 0, len(types))
 	for _, typ := range types {
 		if visible == nil || visible[typ.Key] {
-			out = append(out, catalogueEntry{toGenItemType(typ), store.SharedType(typ.Key)})
+			out = append(out, catalogueEntry{toGenItemType(typ), store.SharedType(typ.Key) || mijiaIdentityType(typ.Key)})
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -167,6 +167,10 @@ func (s *Server) CreateItemType(w http.ResponseWriter, r *http.Request) {
 	}
 
 	in := itemTypeFromInput(body)
+	if mijiaIdentityType(in.Key) {
+		writeError(w, 400, gen.VALIDATIONFAILED, identityRequiresScan)
+		return
+	}
 	if in.Driver != nil && *in.Driver != "" && *in.Driver != "simulator" {
 		writeError(w, 400, gen.VALIDATIONFAILED, "自定义模板仅支持模拟驱动")
 		return
@@ -198,7 +202,7 @@ func (s *Server) UpdateItemType(w http.ResponseWriter, r *http.Request, key stri
 		return
 	}
 
-	if store.SharedType(key) {
+	if store.SharedType(key) || mijiaIdentityType(key) {
 		writeError(w, 409, gen.CONFLICT, "公共模板只读，请创建家庭模板")
 		return
 	}
@@ -268,7 +272,7 @@ func (s *Server) DeleteItemType(w http.ResponseWriter, r *http.Request, key stri
 	if !requireAdmin(w, r) {
 		return
 	}
-	if store.SharedType(key) {
+	if store.SharedType(key) || mijiaIdentityType(key) {
 		writeError(w, 409, gen.CONFLICT, "公共模板只读")
 		return
 	}

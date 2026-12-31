@@ -58,7 +58,7 @@ describe('spatial collision, tabletop elevation & wall snap', () => {
     expect(clear.ok).toBe(true)
   })
 
-  it('exempts ceiling lights and tabletop lamps, and elevates tabletop lamps onto desks in 3D', () => {
+  it('allows overhead lights and elevates tabletop lamps on desks in 3D', () => {
     const types = makeTypes()
     const desk: Item = { id: 'd1', typeKey: 'desk', kind: 'furniture', name: '书桌', x: 200, y: 200, rotation: 0 }
     const lamp: Item = { id: 'l1', typeKey: 'desk_lamp', kind: 'device', name: '台灯', x: 210, y: 195, rotation: 0 }
@@ -77,6 +77,26 @@ describe('spatial collision, tabletop elevation & wall snap', () => {
     expect(resolveTabletopElevationM(lamp, [desk, lamp], types)).toBeCloseTo(0.76, 3)
     expect(resolveTabletopElevationM({ ...lamp, x: 50, y: 50 }, [desk, lamp], types)).toBe(0)
   })
+
+  it.each(['desk_lamp','lamp','mijia_desk_lamp','homekit_desk_lamp','mijia_sensor_th','mijia_sensor_lux'])(
+    '%s can sit on a rotated table but not inside a wall, door opening or another object',
+    (key) => {
+      const types=makeTypes()
+      types.set(key,{...types.get('desk_lamp')!,key})
+      const desk:Item={id:'table',kind:'furniture',typeKey:'desk',name:'书桌',x:200,y:200,rotation:90}
+      const lamp:Item={id:'lamp',kind:'device',typeKey:key,name:'灯',x:200,y:260,rotation:0}
+      const clear=(candidate:Item,items:Item[])=>checkItemPlacementCollision(candidate,items,[wallTop],[doorOnTop],types).ok
+      expect(clear(lamp,[desk])).toBe(true)
+      expect(clear(desk,[lamp])).toBe(true)
+      expect(clear(lamp,[{...desk,typeKey:'sofa'}])).toBe(false)
+      expect(clear({...desk,typeKey:'sofa'},[lamp])).toBe(false)
+      expect(clear(lamp,[{...lamp,id:'other'}])).toBe(false)
+      expect(clear({...lamp,x:245,y:200},[desk])).toBe(false)
+      expect(clear({...lamp,x:100,y:8},[])).toBe(false)
+      expect(clear({...lamp,x:145,y:40},[])).toBe(false)
+      expect(clear(lamp,[lamp,{...lamp,id:'ceiling',typeKey:'ceiling_light'}])).toBe(true)
+      expect(resolveTabletopElevationM(lamp,[lamp,desk],types)).toBeCloseTo(.76,3)
+    })
 
   it('snaps floor furniture flush against nearby straight wall with aligned rotation', () => {
     const snapped = snapFloorItemToWall('wardrobe', 300, 42, 60, 15, [wallTop])

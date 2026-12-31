@@ -57,6 +57,11 @@ export async function thumbnail(file: File) {
   const source = src.getContext('2d')
   if (!source) throw Error('无法处理缩略图')
   source.putImageData(new ImageData(new Uint8ClampedArray(r.data), r.width, r.height), 0, 0)
+  return canvasThumbnail(src)
+}
+
+export function canvasThumbnail(src: HTMLCanvasElement) {
+  const r=src
   const dst = document.createElement('canvas')
   for (const size of [960, 720, 480]) {
     const k = Math.min(1, size / Math.max(r.width, r.height))

@@ -30,7 +30,7 @@ export function capturePlanGuard() {
   return () => !!owner && !!revision && owner === page && !owner.blocked && owner.revision === revision
 }
 
-const layoutWrite = /^\/api\/(?:walls|openings|rooms|items)(?:\/[^/]+)?$|^\/api\/plan(?:\/(?:underlay|history|selection))?$|^\/api\/items\/[^/]+\/mijia\/bind$/
+const layoutWrite = /^\/api\/(?:walls|openings|rooms|items)(?:\/[^/]+)?$|^\/api\/plan(?:\/(?:underlay|history|selection))?$|^\/api\/items\/[^/]+\/mijia\/bind$|^\/api\/mijia\/placements$/
 const transient = [502, 503, 504]
 
 export function fetchApi(path: string, init: RequestInit) {
@@ -42,7 +42,7 @@ export function fetchApi(path: string, init: RequestInit) {
 
   // Only this page's layout requests wait for each other. Device control,
   // logout and other work must remain responsive during a large import.
-  const guarded = new Headers(init.headers).has("X-Agent-Editor") || path === '/api/agent/plan' ||
+  const guarded = new Headers(init.headers).has("X-Agent-Editor") || path === '/api/agent/plan' || path === '/api/mijia/placements' ||
     (path === '/api/plan/history' && new Headers(init.headers).has('X-Agent-Undo'))
   const expectedRevision = tracked.revision
   const result = tracked.pending.then(() => {

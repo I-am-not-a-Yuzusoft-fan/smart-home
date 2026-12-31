@@ -1,7 +1,6 @@
 package mijialan
 
 import (
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -73,7 +72,7 @@ func (s *FileTokenStore) SetToken(deviceID, token string) error {
 	if deviceID == "" || token == "" {
 		return errors.New("deviceId 与 token 不能为空")
 	}
-	if decoded, err := hex.DecodeString(token); err != nil || len(decoded) != 16 {
+	if !validDeviceToken(token) {
 		return errors.New("miIO token 必须是 32 位十六进制字符串")
 	}
 

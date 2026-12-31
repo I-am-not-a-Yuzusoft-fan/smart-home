@@ -230,7 +230,7 @@ func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
 	if !s.issueSession(w, r, acct) {
 		return
 	}
-	writeJSON(w, http.StatusOK, sessionUserPayload(acct))
+	writeJSON(w, http.StatusOK, s.sessionUserPayload(acct))
 }
 
 // Logout 让浏览器丢弃会话 Cookie；重复调用无副作用。
@@ -261,7 +261,7 @@ func (s *Server) Me(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, gen.UNAUTHENTICATED, "未登录")
 		return
 	}
-	writeJSON(w, http.StatusOK, sessionUserPayload(acct))
+	writeJSON(w, http.StatusOK, s.sessionUserPayload(acct))
 }
 
 func sessionUser(a Account) gen.SessionUser {

@@ -47,11 +47,12 @@ describe('管家外发边界', () => {
       expect(html).not.toMatch(/模型密钥|全程 AI|模型版本|测速|外发预览|确认外发/)
     }
   })
-  it('正常账号默认本地，主页没有测速或已勾选的外发授权', () => {
+  it('正常账号恢复会话前锁定输入，不显示过期的外发授权或预览', () => {
     const html = renderPanel(false, 'member')
-    expect(html).toContain('默认本地解析')
-    expect(html).toContain('外发预览')
+    // Static render precedes the session request. check_household_chat.py
+    // tests the resolved default, preview, opt-in and cancellation in Edge.
+    expect(html).toContain('正在恢复本次对话')
     expect(html).toContain('模型密钥')
-    expect(html).not.toMatch(/测速|确认外发|checked=/)
+    expect(html).not.toMatch(/测速|发送指令|外发预览|确认外发|checked=/)
   })
 })

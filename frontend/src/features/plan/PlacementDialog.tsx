@@ -6,6 +6,7 @@ import { Input } from '../../components/ui/input.tsx'
 import { polygonCentroid } from './dimensions.ts'
 import { pointInPolygon } from './geometry.ts'
 import { coordinatePlacement, type Placement } from './placement.ts'
+import { isTable, isTableObject } from './tabletop.ts'
 
 type Props = {
   type: ItemType
@@ -14,14 +15,15 @@ type Props = {
   items: Item[]
   types: Map<string, ItemType>
   saving: boolean
+  pendingBinding?: { name:string; x?:number; y?:number }
   onPlace: (placement: Placement, name: string) => Promise<boolean>
   onClose: () => void
 }
 
-export default function PlacementDialog({ type, scale, plan, items, types, saving, onPlace, onClose }: Props) {
-  const [name, setName] = useState(type.name)
-  const [x, setX] = useState('')
-  const [y, setY] = useState('')
+export default function PlacementDialog({ type, scale, plan, items, types, saving, pendingBinding, onPlace, onClose }: Props) {
+  const [name, setName] = useState(pendingBinding?.name ?? type.name)
+  const [x, setX] = useState(String(pendingBinding?.x ?? ''))
+  const [y, setY] = useState(String(pendingBinding?.y ?? ''))
   const [failed, setFailed] = useState(false)
   const placement = useMemo(() => coordinatePlacement(type, x, y, scale, plan, items, types), [type, x, y, scale, plan, items, types])
   const room = placement && plan.rooms.find((r) => pointInPolygon(placement, r.ring))
@@ -34,6 +36,7 @@ export default function PlacementDialog({ type, scale, plan, items, types, savin
     setY(String(Math.round(point.y)))
   }
   const walls = plan.walls.filter((w) => Math.abs(w.arcExtent ?? 0) < .5)
+  const surfaces = pendingBinding && isTableObject(type.key) ? items.filter((i) => isTable(i.typeKey)) : []
   const points = plan.walls.flatMap((w) => [{ x: w.ax, y: w.ay }, { x: w.bx, y: w.by }])
   if (placement) points.push(placement)
   const xs = points.map((p) => p.x)
@@ -41,16 +44,20 @@ export default function PlacementDialog({ type, scale, plan, items, types, savin
   const pad = Math.max(type.defaultWidth, type.defaultDepth) / 2 + 26
   const minX = Math.min(...xs) - pad
   const minY = Math.min(...ys) - pad
-  const valid = placement && !blocked && name.trim() && !saving
+  const valid = placement && !blocked && name.trim() && [...name.trim()].length <= 64 && !saving
   return (
     <Dialog open onOpenChange={(show) => { if (!show && !saving) onClose() }}>
       <DialogContent className="max-h-[90dvh] max-w-md overflow-auto">
         <DialogHeader>
           <DialogTitle>放置{type.name}</DialogTitle>
-          <DialogDescription>输入相对于画布左上角的中心坐标，单位为厘米。确认前请核对吸附后的位置和房间。</DialogDescription>
+          <DialogDescription>
+            {pendingBinding ? '先选择位置，返回米家扫码页确认绑定后才会添加到画布。' : ''}
+            输入相对于画布左上角的中心坐标，单位为厘米。确认前请核对吸附后的位置和房间。
+          </DialogDescription>
         </DialogHeader>
         <label className="grid gap-1 text-sm">名称
           <Input value={name} onChange={(e) => setName(e.target.value)} />
+          {[...name.trim()].length > 64 && <span className="text-xs text-status-danger">名称最多 64 个字。</span>}
         </label>
         {type.mount === 'wall' ? (
           <label className="grid gap-1 text-sm">从直墙中点开始
@@ -70,6 +77,23 @@ export default function PlacementDialog({ type, scale, plan, items, types, savin
             <select className="min-h-10 rounded-md border border-border-default bg-bg-surface p-2" value="" onChange={(e) => center(e.target.value)}>
               <option value="">选一个房间自动填入坐标</option>
               {plan.rooms.map((r, i) => <option key={r.hash} value={r.hash}>{r.name || '未命名房间 ' + (i + 1)}</option>)}
+            </select>
+          </label>
+        )}
+        {surfaces.length > 0 && (
+          <label className="grid gap-1 text-sm">放在桌面上
+            <select className="min-h-10 min-w-0 rounded-md border border-border-default bg-bg-surface p-2" value="" onChange={(e) => {
+              const surface = surfaces.find(i => i.id === e.target.value)
+              if (!surface) return
+              setX(String(surface.x))
+              setY(String(surface.y))
+            }}>
+              <option value="">选一张书桌或茶几</option>
+              {surfaces.map(i => (
+                <option key={i.id} value={i.id}>
+                  {i.roomName || '未分配房间'} · {i.name}（{Math.round(i.x)}, {Math.round(i.y)}）
+                </option>
+              ))}
             </select>
           </label>
         )}
@@ -104,7 +128,7 @@ export default function PlacementDialog({ type, scale, plan, items, types, savin
             if (!placement || !valid) return
             if (await onPlace(placement, name.trim())) onClose()
             else setFailed(true)
-          }}>{saving ? '保存中…' : '确认放置'}</Button>
+          }}>{saving ? '保存中…' : pendingBinding ? '使用这个位置' : '确认放置'}</Button>
         </div>
       </DialogContent>
     </Dialog>

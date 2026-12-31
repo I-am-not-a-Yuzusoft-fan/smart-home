@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"regexp"
 	"strings"
 
@@ -36,8 +37,9 @@ func (s *Server) projectEditor(ctx context.Context, canvas *gen.EditorCanvas, de
 			}
 		}
 	}
+	projectGeometry(canvas, fields)
 	if !turn.Allows("control") {
-		if !turn.Allows("edit") {
+		if !turn.Allows("edit") && !turn.Explaining() {
 			delete(fields, "catalog")
 		} else {
 			for _, row := range fields["catalog"] {
@@ -72,6 +74,50 @@ func (s *Server) projectEditor(ctx context.Context, canvas *gen.EditorCanvas, de
 	}
 	raw, err = json.Marshal(fields)
 	return raw, visible, err
+}
+
+// The model sees only rounded geometry, in the same frame as the editor.
+// These bounds help reasoning but are never accepted as proof of fit.
+func (b footprint) bounds() [4]float64 {
+	hw := math.Abs(b.c)*b.hw + math.Abs(b.s)*b.hd
+	hd := math.Abs(b.s)*b.hw + math.Abs(b.c)*b.hd
+	return [4]float64{math.Floor(b.x - hw + .0001), math.Floor(b.y - hd + .0001), math.Ceil(b.x + hw - .0001), math.Ceil(b.y + hd - .0001)}
+}
+
+func projectGeometry(c *gen.EditorCanvas, fields map[string][]map[string]any) {
+	for i, r := range c.Rooms {
+		if len(r.Ring) < 3 {
+			continue
+		}
+		lo, top, hi, bottom := r.Ring[0].X, r.Ring[0].Y, r.Ring[0].X, r.Ring[0].Y
+		for _, pt := range r.Ring[1:] {
+			lo, top, hi, bottom = min(lo, pt.X), min(top, pt.Y), max(hi, pt.X), max(bottom, pt.Y)
+		}
+		fields["rooms"][i]["bounds"] = [4]float64{lo, top, hi, bottom}
+	}
+	for i, w := range c.Walls {
+		dx, dy := w.Bx-w.Ax, w.By-w.Ay
+		length := math.Hypot(dx, dy)
+		if length < .01 || w.ArcExtent != 0 {
+			continue
+		}
+		for j, o := range w.Openings {
+			if o.Kind != "door" {
+				continue
+			}
+			row := fields["walls"][i]["openings"].([]any)[j].(map[string]any)
+			row["passage"] = doorPassage(w.Ax, w.Ay, dx/length, dy/length, o.Offset, o.Width).bounds()
+		}
+	}
+	if c.Items == nil {
+		return
+	}
+	for i, m := range *c.Items {
+		if m.Width == nil || m.Depth == nil {
+			continue
+		}
+		fields["items"][i]["bounds"] = footprintOf(placedBox{X: m.X, Y: m.Y, Width: *m.Width, Depth: *m.Depth, RotDeg: m.Rotation}).bounds()
+	}
 }
 
 func (s *Server) editorReadings(ctx context.Context) map[string]map[string]any {

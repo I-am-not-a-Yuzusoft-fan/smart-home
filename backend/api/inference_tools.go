@@ -365,11 +365,11 @@ func (j *inferenceJob) interpret(raw json.RawMessage) (inferenceResult, any, err
 		}
 		// A lamp centered on a table follows that table unless moved explicitly.
 		for n, old := range j.in.Draft.Items {
-			if moved[n+1] || (old.Type != "desk_lamp" && old.Type != "lamp") {
+			if moved[n+1] || !tabletop(old.Type) {
 				continue
 			}
 			for k, base := range j.in.Draft.Items {
-				if moved[k+1] && (base.Type == "desk" || base.Type == "table") && base.X == old.X && base.Y == old.Y {
+				if moved[k+1] && surface(base.Type) && base.X == old.X && base.Y == old.Y {
 					draft.Items[n].X, draft.Items[n].Y = draft.Items[k].X, draft.Items[k].Y
 					break
 				}

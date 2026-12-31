@@ -65,9 +65,10 @@ export type SuggestedItem = AgentItemDraft & {
   wallMounted: boolean
   matchedOpening: boolean
 }
-export type MoveRequest={itemId:string;dx:number;dy:number;ontoId?:string}
+export type SpatialRelation='beside'|'center'|'left'|'right'|'above'|'below'|'topLeft'|'topRight'|'bottomLeft'|'bottomRight'
+export type MoveRequest={itemId:string;dx:number;dy:number;ontoId?:string;nearId?:string;roomHash?:string;relation?:SpatialRelation;againstWall?:boolean}
 export type FurnitureMove={id:string;name:string;typeKey:string;fromX:number;fromY:number;x:number;y:number;rotation:number;roomName?:string;roomHash?:string}
-export type MovePreview=Ticket & {moves:FurnitureMove[]}
+export type MovePreview=(Ticket & {moves:FurnitureMove[]}) | {unchanged:string}
 export type RoomSpec = {
   widthCm?:number; depthCm?:number; areaM2?:number; name:string; kind:string
   furniture:Array<{name:string;typeKey:string;x?:number;y?:number;on?:string}>

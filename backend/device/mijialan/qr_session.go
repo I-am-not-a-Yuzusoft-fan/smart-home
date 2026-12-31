@@ -22,11 +22,12 @@ const (
 )
 
 var (
-	ErrQRSessionNotFound   = errors.New("扫码会话不存在或已失效")
-	ErrQRSessionForbidden  = errors.New("无权访问该扫码会话")
-	ErrQRSessionNotReady   = errors.New("扫码会话尚未完成授权")
-	ErrQRDeviceNotFound    = errors.New("所选设备不在本次扫码结果中")
-	ErrQRInvalidRegion     = errors.New("不支持的米家云区域")
+	ErrQRSessionNotFound  = errors.New("扫码会话不存在或已失效")
+	ErrQRSessionForbidden = errors.New("无权访问该扫码会话")
+	ErrQRSessionNotReady  = errors.New("扫码会话尚未完成授权")
+	ErrQRSessionBusy      = errors.New("此扫码会话正在绑定设备，请稍后重试")
+	ErrQRDeviceNotFound   = errors.New("所选设备不在本次扫码结果中")
+	ErrQRInvalidRegion    = errors.New("不支持的米家云区域")
 )
 
 var validRegions = map[string]bool{
@@ -39,12 +40,13 @@ var validRegions = map[string]bool{
 
 // SafeCloudDevice 是返回给前端的脱敏设备元数据，绝不包含 token。
 type SafeCloudDevice struct {
-	DeviceID string `json:"deviceId"`
-	Name     string `json:"name"`
-	Model    string `json:"model"`
-	IP       string `json:"ip"`
-	Online   bool   `json:"online"`
-	IsLight  bool   `json:"isLight"`
+	DeviceID string        `json:"deviceId"`
+	Name     string        `json:"name"`
+	Model    string        `json:"model"`
+	IP       string        `json:"ip"`
+	Online   bool          `json:"online"`
+	IsLight  bool          `json:"isLight"`
+	Profile  DeviceProfile `json:"profile"`
 }
 
 // QRSessionSnapshot 是返回给前端的扫码会话状态快照（不含任何凭据）。
@@ -68,6 +70,7 @@ type qrSession struct {
 	message        string
 	devices        []CloudDevice
 	cloudSession   *CloudSession
+	claimed        bool
 	cancel         context.CancelFunc
 }
 
@@ -130,11 +133,13 @@ func (m *QRSessionManager) CreateSession(ctx context.Context, ownerUserID, regio
 	if ttl < time.Second {
 		ttl = time.Second
 	}
+	// Keep only the id alive until the timer expires, never the device credentials.
+	sessionID := sess.id
 	time.AfterFunc(ttl, func() {
-		m.DeleteSession(sess.id, ownerUserID)
+		m.DeleteSession(sessionID, ownerUserID)
 	})
 
-	go m.waitForLogin(waitCtx, sess.id, init.LoginPollURL, region)
+	go m.waitForLogin(waitCtx, sessionID, init.LoginPollURL, region)
 	return snap, nil
 }
 
@@ -172,22 +177,11 @@ func (m *QRSessionManager) waitForLogin(ctx context.Context, sessionID, pollURL,
 		}
 		return
 	}
-	// 按「带局域网 IP 的灯具 → 在线设备 → 名称」排序，方便管理员一眼找到台灯。
-	sort.SliceStable(devices, func(i, j int) bool {
-		li := isLightModel(devices[i].Model) && devices[i].IP != ""
-		lj := isLightModel(devices[j].Model) && devices[j].IP != ""
-		if li != lj {
-			return li
-		}
-		if devices[i].Online != devices[j].Online {
-			return devices[i].Online
-		}
-		return devices[i].Name < devices[j].Name
-	})
-	sess.devices = devices
+	// Copy the provider list so later changes cannot change a model after inspection.
+	sess.devices = append([]CloudDevice(nil), devices...)
 	sess.cloudSession = cloudSession
 	sess.status = QRStatusReady
-	sess.message = "扫码成功，请选择要绑定的台灯"
+	sess.message = "扫码成功，请核对设备类型和安装位置。"
 }
 
 // GetSession 查询扫码状态与脱敏设备列表；仅会话发起人可访问。
@@ -201,7 +195,8 @@ func (m *QRSessionManager) GetSession(sessionID, requesterUserID string) (QRSess
 	if sess.ownerUserID != requesterUserID {
 		return QRSessionSnapshot{}, ErrQRSessionForbidden
 	}
-	if sess.status == QRStatusPending && time.Now().After(sess.expiresAt) {
+	if (sess.status == QRStatusPending || sess.status == QRStatusReady) && time.Now().After(sess.expiresAt) {
+		sess.devices, sess.cloudSession = nil, nil
 		sess.status = QRStatusExpired
 		sess.message = "二维码已过期，请重新生成"
 		if sess.cancel != nil {
@@ -227,9 +222,13 @@ func (m *QRSessionManager) PeekCloudSession(sessionID, requesterUserID string) (
 
 // PeekDevice 校验会话归属、未过期与就绪状态，返回选中的单台设备（不销毁会话，便于调用方先做校验与落盘）。
 func (m *QRSessionManager) PeekDevice(sessionID, requesterUserID, deviceID string) (CloudDevice, error) {
-	deviceID = strings.TrimSpace(deviceID)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.peekDeviceLocked(sessionID, requesterUserID, deviceID)
+}
+
+func (m *QRSessionManager) peekDeviceLocked(sessionID, requesterUserID, deviceID string) (CloudDevice, error) {
+	deviceID = strings.TrimSpace(deviceID)
 	sess, ok := m.sessions[sessionID]
 	if !ok {
 		return CloudDevice{}, ErrQRSessionNotFound
@@ -247,12 +246,55 @@ func (m *QRSessionManager) PeekDevice(sessionID, requesterUserID, deviceID strin
 	if sess.status != QRStatusReady {
 		return CloudDevice{}, ErrQRSessionNotReady
 	}
+	var chosen *CloudDevice
 	for i := range sess.devices {
-		if sess.devices[i].DeviceID == deviceID {
-			return sess.devices[i], nil
+		if deviceID != "" && sess.devices[i].DeviceID == deviceID {
+			// An ambiguous provider ID cannot authorise either of the entries.
+			if chosen != nil {
+				return CloudDevice{}, ErrQRDeviceNotFound
+			}
+			chosen = &sess.devices[i]
 		}
 	}
-	return CloudDevice{}, ErrQRDeviceNotFound
+	if chosen == nil {
+		return CloudDevice{}, ErrQRDeviceNotFound
+	}
+	return *chosen, nil
+}
+
+// AcquireDevice reserves a one-use login across both binding endpoints without
+// holding the manager lock during I/O. Defer finish(false) to permit a retry on
+// failure, then call finish(true) once the binding is committed.
+func (m *QRSessionManager) AcquireDevice(sessionID, requesterUserID, deviceID string) (CloudDevice, func(bool), error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	chosen, err := m.peekDeviceLocked(sessionID, requesterUserID, deviceID)
+	if err != nil {
+		return CloudDevice{}, nil, err
+	}
+	sess := m.sessions[sessionID]
+	if sess.claimed {
+		return CloudDevice{}, nil, ErrQRSessionBusy
+	}
+	sess.claimed = true
+	var once sync.Once
+	return chosen, func(committed bool) {
+		once.Do(func() {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if m.sessions[sessionID] != sess {
+				return
+			}
+			if committed || !time.Now().Before(sess.expiresAt) {
+				if sess.cancel != nil {
+					sess.cancel()
+				}
+				delete(m.sessions, sessionID)
+				return
+			}
+			sess.claimed = false
+		})
+	}, nil
 }
 
 // DeleteSession 销毁内存中的扫码会话并释放全部设备 token。
@@ -271,11 +313,11 @@ func (m *QRSessionManager) DeleteSession(sessionID, requesterUserID string) {
 
 // ConsumeDevice 取出用户选中的单台设备（含 token），并立即销毁该内存会话。
 func (m *QRSessionManager) ConsumeDevice(sessionID, requesterUserID, deviceID string) (CloudDevice, error) {
-	chosen, err := m.PeekDevice(sessionID, requesterUserID, deviceID)
+	chosen, finish, err := m.AcquireDevice(sessionID, requesterUserID, deviceID)
 	if err != nil {
 		return CloudDevice{}, err
 	}
-	m.DeleteSession(sessionID, requesterUserID)
+	finish(true)
 	return chosen, nil
 }
 
@@ -301,24 +343,39 @@ func snapshotOf(sess *qrSession) QRSessionSnapshot {
 	}
 	if sess.status == QRStatusReady {
 		snap.Devices = make([]SafeCloudDevice, 0, len(sess.devices))
+		counts := make(map[string]int, len(sess.devices))
 		for _, d := range sess.devices {
+			counts[d.DeviceID]++
+		}
+		for _, d := range sess.devices {
+			p := d.Profile()
+			if counts[d.DeviceID] > 1 {
+				p.Bindable = false
+				p.Reason = "扫码结果中有重复的设备编号，无法唯一确定这台设备。"
+			}
 			snap.Devices = append(snap.Devices, SafeCloudDevice{
 				DeviceID: d.DeviceID,
 				Name:     d.Name,
 				Model:    d.Model,
 				IP:       d.IP,
 				Online:   d.Online,
-				IsLight:  isLightModel(d.Model),
+				IsLight:  p.isLight(),
+				Profile:  p,
 			})
 		}
+		sort.SliceStable(snap.Devices, func(i, j int) bool {
+			a, b := snap.Devices[i], snap.Devices[j]
+			if a.Profile.Bindable != b.Profile.Bindable {
+				return a.Profile.Bindable
+			}
+			if a.Profile.Bindable && (a.IP != "") != (b.IP != "") {
+				return a.IP != ""
+			}
+			if a.Online != b.Online {
+				return a.Online
+			}
+			return a.Name < b.Name
+		})
 	}
 	return snap
-}
-
-func isLightModel(model string) bool {
-	m := strings.ToLower(strings.TrimSpace(model))
-	return strings.Contains(m, ".light.") ||
-		strings.Contains(m, "lamp") ||
-		strings.Contains(m, "mjtd") ||
-		strings.Contains(m, "yeelink")
 }

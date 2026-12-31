@@ -17,6 +17,7 @@ import (
 var reValidUsername = regexp.MustCompile(`^[a-zA-Z0-9_.-]{2,32}$`)
 
 type sessionUserResponse struct {
+	MijiaAvailable *bool                  `json:"mijiaAvailable,omitempty"`
 	Panel          bool                   `json:"panel,omitempty"`
 	Id             openapi_types.UUID     `json:"id"`
 	Username       string                 `json:"username"`
@@ -30,7 +31,7 @@ type sessionUserResponse struct {
 	TimeZone       string                 `json:"timeZone"`
 }
 
-func sessionUserPayload(a Account) sessionUserResponse {
+func (s *Server) sessionUserPayload(a Account) sessionUserResponse {
 	resp := sessionUserResponse{
 		Id:            a.ID,
 		Username:      a.Username,
@@ -54,6 +55,10 @@ func sessionUserPayload(a Account) sessionUserResponse {
 	}
 	if a.Role == "admin" && a.InviteToken != "" {
 		resp.InviteToken = a.InviteToken
+	}
+	if a.Role == "admin" && !a.Policy.Restricted {
+		available := s.mijiaQR != nil && (s.options.Demo || s.options.AllowCloudDevices)
+		resp.MijiaAvailable = &available
 	}
 	return resp
 }
@@ -128,7 +133,7 @@ func (s *Server) Register(w http.ResponseWriter, r *http.Request) {
 	if !s.issueSession(w, r, acct) {
 		return
 	}
-	writeJSON(w, http.StatusCreated, sessionUserPayload(acct))
+	writeJSON(w, http.StatusCreated, s.sessionUserPayload(acct))
 }
 
 type bindHouseholdRequest struct {
@@ -169,7 +174,7 @@ func (s *Server) BindHousehold(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "绑定家庭失败")
 		return
 	}
-	writeJSON(w, http.StatusOK, sessionUserPayload(updated))
+	writeJSON(w, http.StatusOK, s.sessionUserPayload(updated))
 }
 
 // RotateHouseholdInviteToken 管理员重新生成本家庭的绑定邀请码。

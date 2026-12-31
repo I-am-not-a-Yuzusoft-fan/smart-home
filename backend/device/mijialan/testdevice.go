@@ -33,13 +33,6 @@ type TestTransport struct {
 	validToken string
 }
 
-// supportedModels 是本地测试设备认可的型号。真实支持范围由 #80 按硬件核实。
-var supportedModels = map[string]bool{
-	"mjtd01yl":  true,
-	"mjtd02yl":  true,
-	"test-lamp": true,
-}
-
 // NewTestTransport 返回一台初始为关、亮度 50、色温 4500K 的测试台灯。
 func NewTestTransport() *TestTransport {
 	return &TestTransport{
@@ -97,7 +90,7 @@ func (t *TestTransport) Probe(_ context.Context, binding device.Binding) (device
 	}
 
 	model, _ := binding["model"].(string)
-	if !supportedModels[strings.ToLower(strings.TrimSpace(model))] {
+	if !supportsLamp(model, true) {
 		return device.ProbeResult{OK: false, Code: "UNSUPPORTED_MODEL", Message: "该型号不支持局域网控制"}, nil
 	}
 	ip, _ := binding["ip"].(string)

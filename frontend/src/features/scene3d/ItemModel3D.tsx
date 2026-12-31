@@ -1,5 +1,6 @@
 import { Component, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { lampLevel } from './lighting.ts'
+import { mijiaSensorBase } from '../device/mijiaIdentity.ts'
 import { useFrame } from '@react-three/fiber'
 import { Html, useGLTF } from '@react-three/drei'
 import * as THREE from 'three'
@@ -453,7 +454,8 @@ export function ItemModel3D({
     }
   }, [hovered])
 
-  const spec = resolveModelSpec(type, item.typeKey)
+  const sensor = mijiaSensorBase(item.typeKey)
+  const spec = resolveModelSpec(sensor ? undefined : type, sensor ?? item.typeKey)
   const widthM = Math.max(0.12, (type?.defaultWidth ?? 60) * CM_TO_M)
   const depthM = Math.max(0.12, (type?.defaultDepth ?? 60) * CM_TO_M)
   const mount = type?.mount ?? 'floor'
@@ -481,7 +483,7 @@ export function ItemModel3D({
 
   const proceduralFallback = (
     <ProceduralItemMesh
-      typeKey={item.typeKey}
+      typeKey={sensor ?? item.typeKey}
       spec={spec}
       widthM={widthM}
       depthM={depthM}

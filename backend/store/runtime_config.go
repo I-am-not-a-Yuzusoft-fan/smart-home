@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	storegen "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store/gen"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -132,12 +133,25 @@ func (s *RuntimeConfigStore) Put(ctx context.Context, namespace, configKey strin
 	if s == nil || s.pool == nil {
 		return errors.New("运行期配置存储未初始化")
 	}
+	return s.put(ctx, s.pool, namespace, configKey, ownerUserID, plaintext)
+}
+
+// PutTx shares the caller's transaction, including the layout lock. No
+// additional pool slot is needed while a scanned device is being bound.
+func (s *RuntimeConfigStore) PutTx(ctx context.Context, tx pgx.Tx, namespace, configKey string, ownerUserID *uuid.UUID, plaintext []byte) error {
+	if s == nil || tx == nil || s.pool == nil {
+		return errors.New("运行期配置事务未初始化")
+	}
+	return s.put(ctx, tx, namespace, configKey, ownerUserID, plaintext)
+}
+
+func (s *RuntimeConfigStore) put(ctx context.Context, db storegen.DBTX, namespace, configKey string, ownerUserID *uuid.UUID, plaintext []byte) error {
 	ciphertext, err := s.encrypt(namespace, configKey, plaintext)
 	if err != nil {
 		return err
 	}
 	now := time.Now().UTC()
-	_, err = s.pool.Exec(ctx, `
+	_, err = db.Exec(ctx, `
 		INSERT INTO runtime_secret_config (namespace, config_key, owner_user_id, deploy_epoch, ciphertext, last_active_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $6)
 		ON CONFLICT (namespace, config_key) DO UPDATE SET

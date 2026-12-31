@@ -1,4 +1,6 @@
 import type { Workspace } from './AgentProvider.tsx'
+import { bindingComplete, mijiaBindingOf } from '../device/binding'
+import { isIdentity } from './bindingIntent'
 
 // Only the editable geometry. Never serialize a full Plan, Item, underlay, or device state.
 export function editorContext(
@@ -25,6 +27,8 @@ export function editorContext(
           key: t.key,
           name: t.name,
           mount: t.mount,
+          width: t.defaultWidth,
+          depth: t.defaultDepth,
           writable: t.capabilities
             .filter((c) => c.writable)
             .map(
@@ -63,6 +67,13 @@ export function editorContext(
           return {
             name: i.name,
             key: i.typeKey,
+            link: isIdentity(i.typeKey)
+              ? 'identity'
+              : i.typeKey === 'mijia_desk_lamp'
+                ? bindingComplete(mijiaBindingOf(i))
+                  ? 'paired'
+                  : 'unpaired'
+                : undefined,
             wall: i.wallId ? plan.walls.findIndex((w) => w.id === i.wallId) + 1 : undefined,
             wallOffset: i.wallOffset,
             type: t?.name ?? i.typeKey,

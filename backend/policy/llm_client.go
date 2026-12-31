@@ -132,7 +132,7 @@ type chatRequest struct {
 
 type chatMessage struct {
 	Role    string `json:"role"`
-	Content string `json:"content"`
+	Content any    `json:"content"`
 }
 
 type typeOption struct {
@@ -361,6 +361,14 @@ type ChatTurn struct {
 }
 
 func (c *LLMClient) Chat(ctx context.Context, system string, history []ChatTurn, prompt string, structured bool) (string, error) {
+	return c.ChatWithImage(ctx, system, history, prompt, structured, "")
+}
+
+// Only the current turn may contain an image. History is always plain text.
+func (c *LLMClient) ChatWithImage(ctx context.Context, system string, history []ChatTurn, prompt string, structured bool, jpegBase64 string) (string, error) {
+	if jpegBase64 != "" && (!structured || !c.Vision() || len(jpegBase64) > 180<<10) {
+		return "", errors.New("LLM_UNAVAILABLE")
+	}
 	req := chatRequest{Model: c.cfg.Model, MaxTokens: 2400, Temperature: 0.4, Thinking: c.thinkingMode()}
 	if structured {
 		req.ResponseFormat = &typeOption{Type: "json_object"}
@@ -376,7 +384,11 @@ func (c *LLMClient) Chat(ctx context.Context, system string, history []ChatTurn,
 			req.Messages = append(req.Messages, chatMessage{Role: "user", Content: turn.User}, chatMessage{Role: "assistant", Content: turn.Assistant})
 		}
 	}
-	req.Messages = append(req.Messages, chatMessage{Role: "user", Content: prompt})
+	var content any = prompt
+	if jpegBase64 != "" {
+		content = []any{map[string]string{"type": "text", "text": prompt}, map[string]any{"type": "image_url", "image_url": map[string]string{"url": "data:image/jpeg;base64," + jpegBase64}}}
+	}
+	req.Messages = append(req.Messages, chatMessage{Role: "user", Content: content})
 	body, err := json.Marshal(req)
 	if err != nil {
 		return "", err

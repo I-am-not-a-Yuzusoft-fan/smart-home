@@ -112,8 +112,10 @@ def run(page):
     expect(chat.get_by_text(re.compile("模型请求失败")).first).to_be_visible()
     models.select_option("gpt-4.1-mini")
     click("开启全程 AI")
-    data=send("新会话")
-    assert not data["history"] and data["expectedModel"]=="gpt-4.1-mini"
+    data=send("换个模型继续刚才的话题")
+    assert data["expectedModel"]=="gpt-4.1-mini"
+    assert data["history"][-1]["user"]=="模拟不可用" and "模型请求失败" in data["history"][-1]["assistant"]
+    assert any("读书时听轻音乐" in t["assistant"] for t in data["history"])
     def positions():
         return sorted(i["x"] for i in page.request.get("/api/items").json())
     def plan():
@@ -182,7 +184,7 @@ def run(page):
         click("确认控制")
     assert result.value.status==202,result.value.text()
     receipt=result.value.json()
-    assert receipt["verified"]=="simulator" and receipt["value"]==True
+    assert receipt["verified"]=="simulator" and receipt["value"] is True
     assert receipt["requestId"]==result.value.request.post_data_json["requestId"]
     expect(chat.get_by_text(re.compile("设备已执行.*仿真状态已核对"))).to_be_visible()
     assert positions()==[210,210]

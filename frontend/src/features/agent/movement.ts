@@ -1,8 +1,216 @@
 import type { MoveRequest } from './client.ts'
+import { normalizeDistances } from './distance.ts'
 
-type Target = { id: string; name: string; typeKey: string; room?: string; typeName?: string }
-const table = (key: string) => key === 'desk' || key === 'table'
-const lamp = (key: string) => key === 'desk_lamp' || key === 'lamp'
+import { isTableLamp as lamp, isTable as table } from '../plan/tabletop'
+export type Target = { id: string; name: string; typeKey: string; room?: string; typeName?: string }
+export type Turn = { user: string; assistant: string }
+type Placement = { move: MoveRequest; ask?: never; continued: boolean } | { ask: string; move?: never }
+export const compact = (s: string) =>
+  s
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/^\$layout\s+/, '')
+    .replace(/[\s,，。！!、]/g, '')
+const stopTopic = /算了|不要|不用|别动|先别|取消|撤回|撤销|不必|换个话题|不移|不挪|不放|不搬|别移|暂时不/
+export const placeVerb = /(?:转移|移动|挪动|搬动|摆放|放置|移|挪|搬|摆|放|搁)(?:一下|一挪)?(?:过去|到|至|去|在)?/
+// “移动净化器到阳台” and “净化器移动到阳台” carry the same roles.
+// A verb inside the name, e.g. 人体移动传感器, is part of the object.
+export function splitPlacement(s: string, items: Target[]) {
+  const names = items
+    .flatMap((i) => [i.name, i.typeName].filter((v): v is string => !!v).map(compact))
+    .filter((v) => placeVerb.test(v))
+  const op = Array.from(s.matchAll(new RegExp(placeVerb.source, 'g'))).find(
+    (m) =>
+      !names.some((n) => {
+        const at = s.lastIndexOf(n, m.index)
+        return at >= 0 && at + n.length > m.index
+      }),
+  )
+  if (!op) return
+  const left = s.slice(0, op.index)
+  const right = s.slice(op.index + op[0].length)
+  if (!/(?:到|至|在|去|过去)$/.test(op[0]) && !matchingItems(left, items).length) {
+    const tail = /^(.+?)(?:到|至|在|去)(.+)$/.exec(right)
+    if (tail) return { source: left + tail[1], dest: tail[2] }
+  }
+  return { source: left, dest: right }
+}
+const deskWord = /茶几|茶桌|咖啡桌|矮桌|书桌|写字台|办公桌|桌面|桌子|桌上|那张|这张/
+const lampWord = /台灯|床头灯|盏灯|那盏|这盏|小米|米家|mijia|homekit/
+const onTop = /上(?:面|边|头)?(?:去|来)?(?:吧|呀|哈|就行|好了|可以了)?$|桌面(?:去|吧)?$/
+const choice = (i: Target) => [i.room, i.name].filter(Boolean).join(' · ')
+const choices = (a: Target[]) =>
+  a
+    .slice(0, 4)
+    .map((i) => '「' + choice(i) + '」')
+    .join('、')
+export const named = (s: string, items: Target[]) => {
+  const found = items.filter((i) => i.name && s.includes(compact(i.name)))
+  return found.filter(
+    (i) => !found.some((o) => compact(o.name) !== compact(i.name) && compact(o.name).includes(compact(i.name))),
+  )
+}
+
+// Match the two sides separately. A destination's room must never narrow the
+// lamp, and a selected ceiling light must never mask an explicitly named lamp.
+function candidates(side: 'lamp' | 'table', phrase: string, items: Target[]) {
+  const pool = items.filter((i) => (side === 'lamp' ? lamp(i.typeKey) : table(i.typeKey)))
+  const rooms = items.filter((i) => i.room && phrase.includes(compact(i.room)))
+  const matches = rooms.length ? pool.filter((i) => rooms.some((r) => r.room === i.room)) : pool
+  if (side === 'lamp') {
+    if (/米家|小米|mijia/.test(phrase)) return matches.filter((i) => i.typeKey === 'mijia_desk_lamp')
+    if (/homekit|苹果/.test(phrase)) return matches.filter((i) => i.typeKey === 'homekit_desk_lamp')
+  }
+  const byName = named(phrase, matches)
+  if (byName.length) return byName
+  if (side === 'table') {
+    if (/茶几|茶桌|咖啡桌|矮桌/.test(phrase)) return matches.filter((i) => i.typeKey === 'table')
+    if (/书桌|办公桌|写字台/.test(phrase)) return matches.filter((i) => i.typeKey === 'desk')
+  }
+  return matches
+}
+
+// Only prior user references can fill a missing slot. A model answer, selected
+// ceiling light, unrelated topic or cancelled turn is never an object binding.
+function placementHistory(history: Turn[], items: Target[]) {
+  let source = '',
+    base = '',
+    pending = false
+  for (const { user, assistant } of history.slice(-4).reverse()) {
+    const text = compact(user)
+    if (stopTopic.test(text) || /已拒绝|已取消|已撤回|已停止/.test(assistant)) break
+    const op = splitPlacement(text, items)
+    const left = op?.source ?? text
+    const right = op?.dest ?? text
+    const lamps = named(
+      left,
+      items.filter((i) => lamp(i.typeKey)),
+    )
+    const mentioned = lamps.length > 0 || lampWord.test(left)
+    const desk =
+      deskWord.test(right) ||
+      named(
+        right,
+        items.filter((i) => table(i.typeKey)),
+      ).length > 0
+    if (!mentioned && !desk && !/移动|移过去|挪过去|放上去|那张|那盏|这盏|能放|位置|为什么|^它/.test(text)) break
+    if (!base && desk) base = right
+    if (
+      !source &&
+      mentioned &&
+      (lamps.length || /米家|小米|mijia|homekit/.test(left) || candidates('lamp', left, items).length === 1)
+    )
+      source = left
+    if (op && desk && editInstruction(user) && !/已在画布|已移动|可说「撤回|已在「/.test(assistant)) pending = true
+  }
+  return { source, base, pending }
+}
+
+export function resolvePlacement(
+  prompt: string,
+  items: Target[],
+  selectedId?: string,
+  history: Turn[] = [],
+): Placement | undefined {
+  const s = compact(prompt)
+  if (
+    !editInstruction(prompt) ||
+    stopTopic.test(s) ||
+    /晚点|待会|明天|每天|提醒|定时|以后|再说|稍后|假如|考虑|打算|想问|请问|大概|怎么样|行不行|[么呢]$|上方|旁边|旁侧|左边|右边|左侧|右侧|靠墙|墙角|角落|[上下左右]\d|^(\$(?!layout))/.test(
+      s,
+    )
+  )
+    return
+  const op = splitPlacement(s, items)
+  const past = placementHistory(history, items)
+  let left = op?.source ?? ''
+  let right = op?.dest ?? ''
+  const complement = !op && past.pending && s.length <= 36
+  if (complement) {
+    if (
+      /开|关|调|亮|功率|控制|温度|定时|提醒|旋转|删除|换掉|改名|谁|几[点个]|多少|在哪|读|查询|看|检查|状态|介绍|说说|聊天|耗电|颜色|型号/.test(
+        s,
+      )
+    )
+      return
+    if (/灯|盏|米家|小米|homekit/.test(s) || named(s, items).some((i) => lamp(i.typeKey))) left = s
+    else if (deskWord.test(s) || named(s, items).some((i) => table(i.typeKey))) right = s
+    else return
+  }
+  if (!op && !complement) return
+  const shorthand =
+    /^(?:就|再|现在|可以|那|请|帮我|把它|那就)*(?:放上去|放那儿|放那里|移过去|挪过去|搬过去|放过去|移上去)(?:吧|呀)?$/.test(
+      s,
+    )
+  if (
+    !complement &&
+    !shorthand &&
+    (!onTop.test(right) || (!deskWord.test(right) && !named(right, items).some((i) => table(i.typeKey))))
+  )
+    return
+  if (/(?:新建|添加|新增|买|画|设计|生成|布置|创建|装一|加一)/.test(left) || /一[盏个]灯|一盏台灯/.test(right)) return
+  const clicked = items.find((i) => i.id === selectedId)
+  const sourceNames = named(left, items)
+  const explicit = sourceNames.length > 0 || lampWord.test(left) || /灯|homekit/.test(left)
+  const useSelection = /选中|点选|选的/.test(left)
+  if (
+    !explicit &&
+    !useSelection &&
+    !/^(?:就是|就|现在|再|请|继续|帮我|请你|麻烦|给我|把|将|它|这个|这件|那个|那就|直接|这款)*$/.test(left)
+  )
+    return
+  const dest = !right || shorthand ? past.base : right
+  if (!dest) return
+  const from = explicit ? left : useSelection ? '' : past.source
+  const tables = candidates('table', dest, items)
+  const lamps = from
+    ? candidates('lamp', from, items)
+    : clicked && lamp(clicked.typeKey)
+      ? [clicked]
+      : items.filter((i) => lamp(i.typeKey))
+  const overhead = /主灯|吊灯|吸顶灯|天花灯/.test(left)
+  const other =
+    sourceNames.find((i) => !lamp(i.typeKey)) ??
+    (overhead
+      ? (items.find(
+          (i) => i.typeKey === 'ceiling_light' && (!i.room || left.includes(i.room) || i.id === selectedId),
+        ) ?? items.find((i) => i.typeKey === 'ceiling_light'))
+      : undefined)
+  if (overhead && !other)
+    return { ask: '主灯通常是吸顶灯，不能摆上桌面。想放哪盏台灯？' + choices(items.filter((i) => lamp(i.typeKey))) }
+  if (other || (useSelection && clicked && !lamp(clicked.typeKey))) {
+    const picked = other ?? clicked!
+    return {
+      ask:
+        '「' +
+        picked.name +
+        '」' +
+        (picked.typeKey === 'ceiling_light' ? '是吸顶灯，' : '') +
+        '不能摆上桌面。你想放哪盏台灯？' +
+        choices(items.filter((i) => lamp(i.typeKey))),
+    }
+  }
+  if (tables.length !== 1) {
+    const job = lamps.length === 1 ? '把「' + lamps[0].name + '」放到' : '放到'
+    return {
+      ask: tables.length
+        ? job + '哪张桌子？' + choices(tables)
+        : '我没有找到这张桌子。' + (choices(items.filter((i) => table(i.typeKey))) || '可以先在画布上添加茶几或书桌。'),
+    }
+  }
+  if (lamps.length !== 1)
+    return {
+      ask:
+        '你想把哪盏灯放到「' +
+        choice(tables[0]) +
+        '」上？' +
+        (choices(lamps) || '没有找到对应的台灯，可以让我看一下画布。'),
+    }
+  return {
+    move: { itemId: lamps[0].id, ontoId: tables[0].id, dx: 0, dy: 0 },
+    continued: complement || (!explicit && !!from),
+  }
+}
 
 // Only an explicit correction undoes an edit. Never interpret questions or negations as undo.
 export function isAgentUndo(prompt: string) {
@@ -18,80 +226,82 @@ export function isAgentUndo(prompt: string) {
   return command.test(text) || feedback.test(text)
 }
 export function editInstruction(text: string) {
-  return !/(?<!识)别|不要|不用|不想|不能|不移|取消|撤销|撤回|如果|假设|建议|如何|怎么|能否|是否|可不可以|可以吗|[?？吗]|先不|暂不|什么|为什么|能不能|有没有|不该|不应|不准|不会|讨论|讲解|举例|解释|不对|[“”「」"]/.test(
+  return !/(?<!识)别|不要|不用|不想|不能|不移|取消|撤销|撤回|如果|假设|建议|如何|怎么|能否|是否|可不可以|可以吗|[?？吗]|先不|暂不|什么|为什么|能不能|有没有|不该|不应|不准|不会|讨论|讲解|举例|解释|不对|怎么样|行不行|先别|不必|多少|看看|暂时不|提醒|明天|待会|稍后|[“”「」"]/.test(
     text,
   )
 }
 
 export function isMovement(prompt: string) {
-  return /移|挪|搬|放到|放在|[向往][上下左右]\s*(?:半|\d)/.test(prompt)
+  return /移|挪|搬|摆|放|搁|转运|靠|贴墙|推|拉到|拖|换到|[向往朝偏][上下左右前后]|前进|后退|[左右上下][侧边角]|\b(move|place|nudge|shift|put)\b/i.test(
+    prompt,
+  )
 }
+
+export function matchingItems(text: string, items: Target[]) {
+  const s = compact(text)
+  const exact = named(s, items)
+  const pool = exact.length ? exact : items.filter((i) => i.typeName && s.includes(compact(i.typeName)))
+  const scoped = pool.filter((i) => i.room && s.includes(compact(i.room)))
+  return scoped.length ? scoped : pool
+}
+const directionOf = (s: string) =>
+  s.replace(/然后|之后|前面说的|一下|上次|上回|上轮|接下来/g, '').match(/[左右上下前后]/g)
+const small = /一点|一丁点|稍微|稍稍|一些|一丢丢|小幅|轻轻|微调/
+const distance = /\d+(?:\.\d+)?cm/g
 export function moveCommand(prompt: string, items: Target[], selectedId?: string): MoveRequest {
-  const s = prompt.normalize('NFKC').replace(/\s/g, '').toLowerCase().replace('半米', '0.5米')
-  if (!editInstruction(prompt) || /[+-]\d|[一二三四五六七八九十]米/.test(s))
+  const placement = resolvePlacement(prompt, items, selectedId)
+  if (placement?.move) return placement.move
+  if (placement?.ask) throw Error(placement.ask)
+  const s = compact(normalizeDistances(prompt))
+  if (!editInstruction(prompt) || /[+-]\d/.test(s))
     throw Error('请明确要移动的物品、方向和距离，例如“茶几向右移动 30 厘米”。')
-  const explicit = items.filter((i) => s.includes(i.name.normalize('NFKC').replace(/\s/g, '').toLowerCase()))
-  const names = explicit.length ? explicit : items.filter((i) => i.typeName && s.includes(i.typeName))
-  const matches = names.filter((i) => !names.some((o) => o.name !== i.name && o.name.includes(i.name)))
-  const namedRoom = matches.filter((i) => i.room && s.includes(i.room))
-  const referring = /它|这件|这个|选中|刚才那个|当前物品/.test(s) || /^(请|再|继续)?[往向]?[左右上下]/.test(s)
-  const clicked = referring ? items.find((i) => i.id === selectedId) : undefined
-  const selection = namedRoom.length
-    ? namedRoom
-    : !matches.length && referring
-      ? items.filter((i) => i.id === selectedId)
-      : matches
-  if (
-    clicked &&
-    lamp(clicked.typeKey) &&
-    selection.length === 1 &&
-    table(selection[0].typeKey) &&
-    s.includes(selection[0].name + '上')
-  ) {
-    return { itemId: clicked.id, ontoId: selection[0].id, dx: 0, dy: 0 }
-  }
-  const upper = selection.filter((i) => lamp(i.typeKey))
-  const lower = selection.filter((i) => table(i.typeKey))
-  if (
-    upper.length === 1 &&
-    lower.length === 1 &&
-    selection.length === 2 &&
-    s.includes(lower[0].name + '上') &&
-    !/[左右上下]\d/.test(s)
-  ) {
-    return { itemId: upper[0].id, ontoId: lower[0].id, dx: 0, dy: 0 }
-  }
-  if (selection.length !== 1) throw Error('请指定一件物品的完整名称，重名时加上房间。')
-  const direction = s.replace(selection[0].name, '').match(/[左右上下]/g)
-  const n = s.match(/(\d+(?:\.\d+)?)(厘米|公分|cm|米|m)/g)
+  const matches = matchingItems(prompt, items)
+  const referring =
+    /它|这件|这个|选中|刚才那个|当前物品/.test(s) || /^(请|再|继续|然后|那就|就)*[往向朝]?[左右上下前后]/.test(s)
+  const selection = !matches.length && referring ? items.filter((i) => i.id === selectedId) : matches
+  if (selection.length !== 1) throw Error('请指定一件物品，重名时可以加上房间。')
+  const direction = directionOf(s.replace(compact(selection[0].name), ''))
+  const n = s.match(distance)
   if (direction?.length !== 1 || n?.length !== 1) throw Error('一次请指定一个方向和距离，例如“把茶几向右移 30 厘米”。')
-  const value = Number.parseFloat(n[0]) * (/厘米|公分|cm/.test(n[0]) ? 1 : 100)
+  const value = Number.parseFloat(n[0])
   if (!Number.isFinite(value) || value < 0.1 || value > 5000) throw Error('请将距离控制在 0.1 至 5000 厘米。')
   const d = direction[0]
   return {
     itemId: selection[0].id,
     dx: d === '左' ? -value : d === '右' ? value : 0,
-    dy: d === '上' ? -value : d === '下' ? value : 0,
+    dy: d === '上' || d === '前' ? -value : d === '下' || d === '后' ? value : 0,
   }
 }
 
-// An untrusted model must not substitute another target or reverse an explicit distance.
-export function verifyModelMove(prompt: string, items: Target[], selectedId: string | undefined, move: MoveRequest) {
-  const referred = /它|选中|这件|这个|^(?:请|再|继续)?[往向]?[左右上下]/.test(prompt)
-  const named = items.filter((i) => prompt.includes(i.name))
-  if (
-    !items.some((i) => i.id === move.itemId) ||
-    (referred && selectedId !== move.itemId) ||
-    (!referred && named.length && !named.some((i) => i.id === move.itemId)) ||
-    (move.ontoId && named.length && !named.some((i) => i.id === move.ontoId))
-  ) {
-    throw Error('模型给出的目标与指令不符，未移动。请点选或指定完整名称。')
+// Independently check explicit subject, direction and distance. A verified
+// semantic target (room, wall, landmark) has its own checks in spatialIntent.
+export function verifyModelMove(
+  prompt: string,
+  items: Target[],
+  selectedId: string | undefined,
+  move: MoveRequest,
+  history: Turn[] = [],
+) {
+  if (!editInstruction(prompt)) throw Error('这句是讨论或取消，画布保持原样。')
+  const placement = resolvePlacement(prompt, items, selectedId, history)
+  if (placement?.ask) throw Error(placement.ask)
+  if (placement?.move || move.ontoId) {
+    if (placement?.move?.itemId === move.itemId && placement.move.ontoId === move.ontoId && !move.dx && !move.dy) return
+    throw Error('需要核对要摆放的灯和目标桌面。')
   }
+  const s = compact(normalizeDistances(prompt))
+  const names = matchingItems(prompt, items)
+  const referred = /它|选中|这件|这个|^(?:请|再|继续|然后|那就|就)*[往向朝]?[左右上下前后]/.test(s)
   if (
-    (referred || named.length) &&
-    /[左右上下]/.test(prompt) &&
-    /(\d+(\.\d+)?\s*(厘米|公分|cm|米|m)|半米)/i.test(prompt)
-  ) {
+    !isMovement(prompt) ||
+    !items.some((i) => i.id === move.itemId) ||
+    names.length > 1 ||
+    (names.length === 1 && names[0].id !== move.itemId) ||
+    (!names.length && referred && selectedId !== move.itemId)
+  )
+    throw Error(names.length > 1 ? '有多件同名物品，请补充房间。' : '我还没有确认要移动的那件物品。')
+  const explicit = s.match(distance)
+  if (explicit && /[左右上下前后]/.test(s) && (names.length || referred)) {
     const exact = moveCommand(prompt, items, selectedId)
     if (
       exact.itemId !== move.itemId ||
@@ -99,6 +309,16 @@ export function verifyModelMove(prompt: string, items: Target[], selectedId: str
       Math.abs(exact.dx - move.dx) > 0.01 ||
       Math.abs(exact.dy - move.dy) > 0.01
     )
-      throw Error('模型给出的位移与指令不符，未移动。请核对物品和距离。')
+      throw Error('建议的位移与指定的方向或距离不一致。')
+  }
+  const directions = directionOf(names.length ? s.replace(compact(names[0].name), '') : s)
+  if (!explicit && (small.test(s) || /[往向朝偏][左右上下前后]/.test(s))) {
+    if (small.test(s) && Math.hypot(move.dx, move.dy) > 30) throw Error('小幅微调不应超过 30 厘米。')
+    if (directions?.length === 1) {
+      const dir = directions[0]
+      const horizontal = /[左右]/.test(dir)
+      const [forward, cross] = horizontal ? [move.dx, move.dy] : [move.dy, move.dx]
+      if (cross !== 0 || forward * (/[左上前]/.test(dir) ? -1 : 1) <= 0) throw Error('微调的方向与请求不一致。')
+    }
   }
 }

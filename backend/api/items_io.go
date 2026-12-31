@@ -276,6 +276,10 @@ func (s *Server) ImportItems(w http.ResponseWriter, r *http.Request) {
 		}
 		name := strings.TrimSpace(rec.Name)
 		typeKey := strings.TrimSpace(rec.TypeKey)
+		if mijiaIdentityType(typeKey) {
+			report.Errors = append(report.Errors, importRowError{Row: rowNum, Message: identityRequiresScan})
+			continue
+		}
 		if name == "" {
 			report.Errors = append(report.Errors, importRowError{Row: rowNum, Message: "名称不能为空"})
 			continue

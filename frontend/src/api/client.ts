@@ -31,6 +31,7 @@ export type PublicConfig = {
 
 /** 会话用户，包含所属家庭组与管理员邀请码（仅管理员可见）。 */
 export type SessionUser = {
+  mijiaAvailable?: boolean
   panel?: boolean
   id: string
   username: string
@@ -405,6 +406,7 @@ export type ItemFilter = {
 }
 
 export type ItemInput = {
+  placement?: { nearId?:string; ontoId?:string; relation?:string; againstWall?:boolean }
   typeKey: string
   name: string
   roomHash?: string
@@ -502,8 +504,21 @@ export const pairHomekitItem = (id: string, binding: HomekitBinding, setupCode: 
 /** 米家云支持扫码拉取设备列表的区域。 */
 export type MijiaCloudRegion = 'cn' | 'sg' | 'us' | 'de' | 'ru'
 
+/** 由服务端根据真实型号识别，设备昵称不能决定安装方式或驱动。 */
+export type MijiaDeviceProfile = {
+  bindingMode?: 'control' | 'identity'
+  category: string
+  purpose: string
+  mount: Mount | 'unknown'
+  tabletop: boolean
+  typeKey?: string
+  bindable: boolean
+  reason?: string
+}
+
 /** 米家扫码返回的脱敏设备信息（绝不包含 token）。 */
 export type MijiaCloudDevice = {
+  profile?: MijiaDeviceProfile
   deviceId: string
   name: string
   model: string
@@ -529,16 +544,42 @@ export type MijiaBindResult = {
   probe: DeviceProbeResult
 }
 
+export type MijiaPlacement = {
+  sessionId: string
+  deviceId: string
+  ip?: string
+  name: string
+  x: number
+  y: number
+  rotation?: number
+  wallId?: string
+  wallOffset?: number
+  roomHash?: string
+}
+
+/** 仅在管理员确认后提交一次，类型由服务端从本次扫码结果确定。 */
+export const placeMijiaDevice = (input: MijiaPlacement) =>
+  request<{item: Item; binding: Partial<DeviceBinding>; probe: DeviceProbeResult}>('/api/mijia/placements', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+
 /** 发起米家二维码扫码登录会话（仅管理员，会话仅驻留后端内存）。 */
-export const createMijiaQRSession = (region: MijiaCloudRegion = 'cn') =>
+export const createMijiaQRSession = (region: MijiaCloudRegion = 'cn', signal?: AbortSignal) =>
   request<MijiaQRSessionSnapshot>('/api/mijia/qr-sessions', {
     method: 'POST',
+    signal,
     body: JSON.stringify({ region }),
   })
 
 /** 轮询米家扫码登录状态与脱敏设备列表（仅会话发起管理员可访问）。 */
-export const getMijiaQRSession = (sessionId: string) =>
-  request<MijiaQRSessionSnapshot>(`/api/mijia/qr-sessions/${encodeURIComponent(sessionId)}`)
+export const getMijiaQRSession = (sessionId: string, signal?: AbortSignal) =>
+  request<MijiaQRSessionSnapshot>(`/api/mijia/qr-sessions/${encodeURIComponent(sessionId)}`, { signal, cache: 'no-store' })
+
+export const cancelMijiaQRSession = (sessionId: string) =>
+  request<void>(`/api/mijia/qr-sessions/${encodeURIComponent(sessionId)}`, {
+    method: 'DELETE', signal: AbortSignal.timeout(5000), keepalive: true,
+  })
 
 /** 确认绑定扫码选中的单台米家设备：后端合并写入本地 token、保存非敏感绑定并自动探测。 */
 export const bindMijiaItem = (
@@ -1076,7 +1117,7 @@ export type ButlerHabitReport = {
 
 export type ModelProvider = 'deepseek' | 'openai' | 'gemini' | 'custom'
 export const providerLabels = { deepseek:'DeepSeek', openai:'OpenAI', gemini:'Gemini', custom:'部署者配置的接口' }
-export type ButlerModelStatus = { providers?: ButlerModelStatus[]; model: string; provider:ModelProvider; vision:boolean; visionModels?:string[]; configured: boolean; personal: boolean }
+export type ButlerModelStatus = {chatScope?:string;  providers?: ButlerModelStatus[]; model: string; provider:ModelProvider; vision:boolean; visionModels?:string[]; configured: boolean; personal: boolean }
 // A stored provider key can serve both image and text-only model versions.
 // Older servers describe the selected version only. Never assume the rest.
 export function selectModelVersion(option: ButlerModelStatus, model: string): ButlerModelStatus {
@@ -1085,7 +1126,7 @@ export function selectModelVersion(option: ButlerModelStatus, model: string): Bu
 }
 const modelPath = '/api/butler/model'
 const modelHeaders = (account?:string) => account ? { 'X-Model-User':account } : undefined
-export const getButlerModel = (account?:string) => request<ButlerModelStatus>(modelPath,{headers:modelHeaders(account)})
+export const getButlerModel = (account?:string, signal?: AbortSignal) => request<ButlerModelStatus>(modelPath,{headers:modelHeaders(account),signal})
 export const saveButlerModel = (model: string, apiKey?: string, account?:string) =>
   request<ButlerModelStatus>(modelPath, { method: 'PUT', headers:modelHeaders(account), body: JSON.stringify({ model, apiKey }) })
 export const clearButlerModel = (account:string|undefined, provider:ModelProvider) => request<ButlerModelStatus>(modelPath+'?provider='+encodeURIComponent(provider), { method: 'DELETE',headers:modelHeaders(account) })
@@ -1108,6 +1149,10 @@ export const parseButler = (input: {
   expectedPersonal?: boolean
   direct?: boolean
   fullEditor?: boolean
+  canvasImage?: string
+  canvasImageConsent?: boolean
+  focusItem?: number
+  toolFeedback?: string
   canvas?: import('../features/agent/editorContext.ts').EditorContext
   shareDevices?: boolean
   history?: Array<{user:string; assistant:string}>

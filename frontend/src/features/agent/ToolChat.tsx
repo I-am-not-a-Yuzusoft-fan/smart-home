@@ -95,8 +95,8 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
       if (submitted.current !== ticket.token) void client.cancel(rev, ticket.token).catch(() => {})
     }
   }, [ticket, client, rev])
-  const line = (s: string, user = false) => {
-    if (route?.dot) route.dot.append({ text: s, user })
+  const line = (s: string, user = false,sensitive=false) => {
+    if (route?.dot) route.dot.append({ text: s, user,sensitive })
     else setMessages((old) => [...old.slice(-29), { user, text: s }])
   }
   async function checkHome(signal: AbortSignal) {
@@ -121,9 +121,10 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
 
     setPending({ rev, card: next })
   }
-  function sync(next: Dashboard, notice: string) {
+  function sync(next: Dashboard, notice: string, sensitive=false) {
     accept(next)
-    line(notice)
+    line(notice,false,sensitive)
+    route?.dot?.remember(sensitive?'个人记录已更新，不外发内容。':'确认结果 '+notice)
   }
   async function previewRoutine(draft: RoutineDraft, id?: string) {
     if (!canPlan) return line('请使用管理员账号，在工具权限中开启读取物品与状态。')
@@ -203,7 +204,7 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
             ? '已保存 ' + card.summary
             : card.change.op === 'done'
               ? '已完成本次提醒。'
-              : '已移除。',
+              : '已移除。',true,
         )
       }
     }, true)
@@ -288,6 +289,7 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
     request.current?.abort()
     request.current = controller
     run(async () => {
+      let recorded=false
       try {
         setPlanning(controller)
         const proposal = await client.infer(rev, input, controller.signal).finally(() => setPlanning(undefined))
@@ -295,6 +297,7 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
         setQuestion(undefined)
         setText('')
         line(display ?? input.prompt, true)
+        recorded=true
         if (proposal.evidence) {
           const { room, name, readings } = proposal.evidence
           const title = ['已查询', room, name].filter(Boolean).join(' · ')
@@ -314,7 +317,7 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
         }
         const source = input.model + ' · ' + proposal.steps + ' 轮'
         if (session) {
-          const summary = proposal.tool === 'reply' ? proposal.text : '已提出方案，是否执行以确认结果为准'
+          const summary = proposal.tool === 'reply' ? proposal.text : proposal.tool==='switch' ? '待确认设备 '+(data.items.find(i=>i.id===proposal.itemId)?.name||'')+'，未执行。' : '已提出方案，是否执行以确认结果为准'
           route?.dot?.remember('用户 ' + input.prompt.slice(0, 220) + '\n助手 ' + summary.slice(0, 265))
         }
         if (proposal.tool === 'reply') {
@@ -350,7 +353,13 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
       } catch (e) {
         if (controller.signal.aborted) return
         setQuestion(undefined)
-        line(errorText(e))
+        if(!recorded){
+          line(display ?? input.prompt, true)
+          setText('')
+        }
+        const reason=errorText(e).slice(0,350)
+        line(reason)
+        if(session)route?.dot?.remember('用户 '+(display??input.prompt).slice(0,210)+'\n助手 这一步没能完成。'+reason.slice(0,240))
       }
     })
   }
@@ -496,6 +505,7 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
               {title}
             </Button>
           ))}
+          {route?.dot&&messages.length>0&&<Button size="xs" variant="ghost" disabled={busy} onClick={route.dot.clear}>清空对话</Button>}
         </div>
       )}
       <div
@@ -633,6 +643,7 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
               onReject={() => {
                 setPending(undefined)
                 line('已拒绝，未执行。')
+                route?.dot?.remember('用户拒绝了上一方案，未执行。')
               }}
               onRevise={revise}
               hint={card.kind === 'routine' ? '例如改为工作日，去掉开窗…' : undefined}

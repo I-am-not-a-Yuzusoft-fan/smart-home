@@ -1,6 +1,14 @@
 import { useEffect, useState } from 'react'
+import { accessSignal } from '../../api/sessionBoundary.ts'
+import { channelKey, readTab, writeTab, useThread } from './sessionChat.ts'
 import { Check, Cloud, Cpu, KeyRound } from 'lucide-react'
-import { getButlerModel, providerLabels, selectModelVersion, type ButlerModelStatus, type ModelProvider } from '../../api/client.ts'
+import {
+  getButlerModel,
+  providerLabels,
+  selectModelVersion,
+  type ButlerModelStatus,
+  type ModelProvider,
+} from '../../api/client.ts'
 
 export const catalog = {
   deepseek: ['deepseek-flash', 'deepseek-v4-pro'],
@@ -11,13 +19,14 @@ export type KeyProvider = keyof typeof catalog
 export const keyProviders = Object.keys(catalog) as KeyProvider[]
 export const modelChangeEvent = 'butler-keys-updated'
 
-export type DotLine = { user?: boolean; text: string; privateRevision?: number }
+export type DotLine = { sensitive?: boolean; user?: boolean; text: string; privateRevision?: number }
 type DotTranscript = { messages: DotLine[]; history: string[] }
-type Approval = { canvas: boolean; devices: boolean; session: number; dot?: DotTranscript }
+type Approval = { canvas: boolean; devices: boolean; session: number }
 export type ChatRoute = {
   dot?: DotTranscript & {
     append: (line: DotLine) => void
     remember: (text: string) => void
+    clear: () => void
   }
   target?: ButlerModelStatus
   direct: boolean
@@ -26,89 +35,134 @@ export type ChatRoute = {
   session: number
 }
 type Selection = { provider: ModelProvider; model: string }
-const preference = (account: string) => 'butler:model:' + account
+const preference = (account: string) => 'smarthome:butler-model:' + account
 function versions(option: ButlerModelStatus) {
   return option.provider === 'custom' ? [option.model] : catalog[option.provider]
 }
 
-export function useChatModels(account?: string) {
+function dotText(value: unknown): DotTranscript {
+  const data = value as Partial<DotTranscript> | null
+  const messages = Array.isArray(data?.messages)
+    ? data.messages
+        .slice(-100)
+        .flatMap((m) =>
+          m && typeof m.text === 'string' && m.privateRevision === undefined && !m.sensitive
+            ? [{ text: m.text.slice(0, 4000), user: m.user === true }]
+            : [],
+        )
+    : []
+  const history = Array.isArray(data?.history)
+    ? data.history
+        .filter((t) => typeof t === 'string')
+        .slice(-4)
+        .map((t) => t.slice(0, 500))
+    : []
+  return { messages, history }
+}
+
+export function useChatModels(account: string | undefined, scope: string, open: boolean, canEdit: boolean) {
   const [choices, setChoices] = useState<ButlerModelStatus[]>([])
   const [selection, setSelection] = useState<Selection>()
   const [failed, setFailed] = useState(false)
   const [revision, reload] = useState(0)
-  const [approval, setApproval] = useState<Approval>()
+  const [approval, approve] = useState<Approval>()
   const [review, setReview] = useState(false)
+  const [requested, request] = useState(open)
+  const [login, setLogin] = useState('')
+  const [access] = useState(accessSignal)
+  const pref = preference(scope)
+  const grant = login ? channelKey(scope, login) + ':mode' : ''
   useEffect(() => {
+    if (open) request(true)
+    else setReview(false)
+  }, [open])
+  useEffect(() => {
+    if (!requested || !account) return
     let current = true
-    setApproval(undefined)
+    approve(undefined)
     setReview(false)
     setChoices([])
     setSelection(undefined)
     setFailed(false)
-    if (!account) return
     function refresh() {
       reload((n) => n + 1)
     }
     window.addEventListener(modelChangeEvent, refresh)
-    getButlerModel(account)
+    const pending = new AbortController()
+    getButlerModel(account, AbortSignal.any([pending.signal, access, AbortSignal.timeout(10000)]))
       .then((status) => {
-        if (!current) return
+        if (!current || access.aborted) return
         const options = status.providers ?? [status]
-        let chosen: Selection = status
-        try {
-          const saved = JSON.parse(sessionStorage.getItem(preference(account)) ?? 'null') as Selection | null
-          const option = options.find((o) => o.provider === saved?.provider)
-          if (saved && option && versions(option).includes(saved.model)) chosen = saved
-        } catch {
-          /* only the selection is cached */
-        }
+        const saved = readTab(pref) as Selection | null
+        const option = options.find((o) => o.provider === saved?.provider)
+        const chosen = saved && option && versions(option).includes(saved.model) ? saved : status
+        const selected = options.find((o) => o.provider === chosen.provider)
+        const session = status.chatScope ?? ''
         setChoices(options)
         setSelection(chosen)
+        setLogin(session)
+        const key = channelKey(scope, session) + ':mode'
+        // Store only the approved route and scope. Always recompute capabilities
+        // and make a fresh in-memory review epoch. One-shot grants never resume.
+        const prior = readTab(key) as (Selection & { personal: boolean; canvas: boolean }) | null
+        if (
+          session &&
+          !revision &&
+          selected?.configured &&
+          prior?.provider === chosen.provider &&
+          prior.model === chosen.model &&
+          prior.personal === selected.personal &&
+          prior.canvas === canEdit
+        ) {
+          approve({ session: Date.now(), canvas: canEdit, devices: true })
+        } else writeTab(key, undefined)
       })
       .catch(() => {
-        if (current) setFailed(true)
+        if (current && !access.aborted) setFailed(true)
       })
     return () => {
       current = false
+      pending.abort()
       window.removeEventListener(modelChangeEvent, refresh)
     }
-  }, [account, revision])
+  }, [account, scope, requested, revision, access, canEdit, pref])
   const option = choices.find((o) => o.provider === selection?.provider)
   const target = option && selection ? selectModelVersion(option, selection.model) : undefined
+  function setApproval(next?: Approval) {
+    if (access.aborted) return
+    if (grant)
+      writeTab(
+        grant,
+        next && target
+          ? { provider: target.provider, model: target.model, personal: target.personal, canvas: next.canvas }
+          : undefined,
+      )
+    approve(next)
+  }
   function select(next: Selection) {
-    if (!account) return
+    if (!account || access.aborted) return
     const choice = { provider: next.provider, model: next.model }
-    try {
-      sessionStorage.setItem(preference(account), JSON.stringify(choice))
-    } catch {
-      /* tab only */
-    }
+    writeTab(pref, choice)
     setSelection(choice)
     if (approval) {
       setApproval(undefined)
       setReview(true)
     }
   }
-  // Only text survives a tab switch. Approvals, tokens and open proposals
-  // stay in the tool view and are cancelled as soon as that view closes.
-  function updateDot(update: (prev: DotTranscript) => DotTranscript) {
-    setApproval((old) =>
-      old && old.session === approval?.session
-        ? { ...old, dot: update(old.dot ?? { messages: [], history: [] }) }
-        : old,
-    )
-  }
+  const direct = !!(approval && target?.configured)
+  const thread = channelKey(scope, login, direct ? target : undefined)
+  const [dot, updateDot] = useThread(thread + ':dot', dotText)
   const route: ChatRoute = {
-    dot: approval
-      ? {
-          messages: approval.dot?.messages ?? [],
-          history: approval.dot?.history ?? [],
-          append: (line) => updateDot((d) => ({ ...d, messages: [...d.messages.slice(-29), line] })),
-          remember: (text) => updateDot((d) => ({ ...d, history: [...d.history.slice(-3), text.slice(0, 500)] })),
-        }
-      : undefined,
+    dot: {
+      ...dot,
+      append: (line) => updateDot((d) => ({ ...d, messages: [...d.messages.slice(-99), line] })),
+      remember: (text) => {
+        if (direct) updateDot((d) => ({ ...d, history: [...d.history.slice(-3), text.slice(0, 500)] }))
+      },
+      clear: () => updateDot({ messages: [], history: [] }),
+    },
     target,
-    direct: !!approval,
+    direct,
     canvas: !!approval?.canvas,
     devices: !!approval?.devices,
     session: approval?.session ?? 0,
@@ -121,6 +175,8 @@ export function useChatModels(account?: string) {
     review,
     setReview,
     setApproval,
+    thread,
+    loading: open && !!account && !failed && !target,
     retry: () => reload((n) => n + 1),
   }
 }
@@ -184,14 +240,15 @@ export function ChatModels({
         <select
           className={control}
           aria-label="模型版本"
-          title={target.model + (target.vision ? " · 支持识图" : " · 仅文字与几何")}
+          title={target.model + (target.vision ? ' · 支持识图' : ' · 仅文字与几何')}
           disabled={disabled || review}
           value={target.model}
           onChange={(e) => select({ ...target, model: e.target.value })}
         >
           {versions(target).map((m) => (
             <option key={m} value={m}>
-              {m}{selectModelVersion(target, m).vision ? " · 识图" : ""}
+              {m}
+              {selectModelVersion(target, m).vision ? ' · 识图' : ''}
             </option>
           ))}
         </select>
@@ -224,7 +281,8 @@ export function ChatModels({
           {target.configured ? (
             <>
               <p>
-                本次聊天会将你的消息、最近四轮对话和可见设备信息发给所选模型，可能产生费用。服务不可用时停止，不会自动降级。
+                所选模型会收到你的消息、最多四轮相关对话和可见设备信息，可能产生费用。服务不可用时停止，不会自动降级。本地聊天单独保存。切换供应商或模型会沿用这次登录的
+                API 对话，确认后新的供应商也能收到相关历史。
               </p>
               {canShareCanvas && (
                 <div className="rounded-lg border border-accent-border bg-accent-soft p-2 text-text-primary">
@@ -235,8 +293,8 @@ export function ChatModels({
                 </div>
               )}
               <p>
-                删除和设备控制会先请你确认。原始图片、密钥和私人记忆不随画布发送。关闭聊天或切换模型即结束授权。Dot
-                仍使用单独的工具权限。
+                删除和设备控制会先请你确认。若画布操作受阻，助手可将原因发给本次模型再解释一次，可能额外计费。图片只在单次确认后发送。当前标签页本次登录内，收起、重开或刷新会保留模式。关闭全程
+                AI、切换模型或退出登录即结束授权。Dot 仍使用单独的工具权限。
               </p>
             </>
           ) : (

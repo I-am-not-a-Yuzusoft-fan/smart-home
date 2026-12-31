@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { ChevronDown, Paperclip, Undo2, X } from 'lucide-react'
+import { ChevronDown, Paperclip, ScanEye, Undo2, X } from 'lucide-react'
 import type { AssistantScope } from './AgentProvider.tsx'
 import type { ChatRoute } from '../mascot/ChatModels.tsx'
 import { describeItem, type Attachment } from './editorActions.ts'
@@ -11,11 +11,12 @@ type Props = {
   route: ChatRoute
   input: string
   disabled: boolean
+  reviewCanvas:()=>void
   send: (text: string, attachment?: Attachment) => void
   open: (tool: 'trace' | 'memory') => void
 }
 
-export default function EditorToolbar({ scope: s, route, input, disabled, send, open }: Props) {
+export default function EditorToolbar({ scope: s, route, input, disabled, send, open,reviewCanvas }: Props) {
   const [menu, setMenu] = useState(false)
   const chooser = useRef<HTMLInputElement>(null)
   const scanner = useRef<HTMLInputElement>(null)
@@ -80,6 +81,13 @@ export default function EditorToolbar({ scope: s, route, input, disabled, send, 
           工具
           <ChevronDown size={12} />
         </button>
+        {route.direct&&route.canvas&&route.target?.vision&&(
+          <button type="button" title="预览当前二维画布，确认后发送给所选模型复核"
+            disabled={disabled||!s.canEdit} onClick={()=>{setMenu(false);setImage(undefined);reviewCanvas()}}
+            className="inline-flex shrink-0 items-center gap-0.5 rounded-md px-1 py-1 text-accent hover:bg-accent-soft disabled:opacity-50">
+            <ScanEye size={13}/>看画布
+          </button>
+        )}
         {s.canUndo && (
           <button
             type="button"

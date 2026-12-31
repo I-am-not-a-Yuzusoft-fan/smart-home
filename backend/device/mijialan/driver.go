@@ -2,7 +2,7 @@
 //
 // 它只实现设备层契约：由控制层按 item_type.driver=mijia-lan 路由命令，
 // 插件本身不写数据库、不广播、不直接暴露 HTTP。传输层可替换：当前默认用
-// 进程内测试设备；真实硬件（MJTD01SYL）核验后暂缓，详见 docs/notes/13。
+// 进程内测试设备；真实硬件由服务启动时注入 miIO 或云端 RPC 传输。
 package mijialan
 
 import (
@@ -24,6 +24,7 @@ type Options struct {
 
 // Driver 是米家台灯驱动工厂。
 type Driver struct {
+	simulated    bool
 	newTransport func(binding device.Binding) Transport
 }
 
@@ -42,7 +43,7 @@ func NewDriverWithOptions(options Options) *Driver {
 			return transport
 		}
 	}
-	return &Driver{newTransport: factory}
+	return &Driver{newTransport: factory, simulated: options.NewTransport == nil}
 }
 
 // NewDriverWithTransport 允许 #80 或测试只替换传输层。
@@ -52,9 +53,17 @@ func NewDriverWithTransport(factory func(binding device.Binding) Transport) *Dri
 
 func (d *Driver) Name() string { return DriverName }
 
+func (d *Driver) supports(binding device.Binding) bool {
+	model, _ := binding["model"].(string)
+	return supportsLamp(model, d.simulated)
+}
+
 func (d *Driver) Probe(ctx context.Context, binding device.Binding) (device.ProbeResult, error) {
 	if err := validateProbeBinding(binding); err != nil {
 		return device.ProbeResult{}, err
+	}
+	if !d.supports(binding) {
+		return device.ProbeResult{Code: "UNSUPPORTED_MODEL", Message: "当前台灯驱动不支持此型号，请核对设备型号。"}, nil
 	}
 	transport := d.newTransport(binding)
 	if transport == nil {
@@ -69,6 +78,9 @@ func (d *Driver) Open(_ context.Context, binding device.Binding) (device.Adapter
 	if err := validateProbeBinding(binding); err != nil {
 		return nil, err
 	}
+	if !d.supports(binding) {
+		return nil, device.NewValidationError("当前台灯驱动不支持此型号，请核对设备型号。")
+	}
 	transport := d.newTransport(binding)
 	if transport == nil {
 		return nil, errors.New("mijia-lan 传输未初始化")
@@ -81,6 +93,9 @@ func (d *Driver) Open(_ context.Context, binding device.Binding) (device.Adapter
 func (d *Driver) PollState(ctx context.Context, binding device.Binding) (map[string]any, error) {
 	if err := validateProbeBinding(binding); err != nil {
 		return nil, err
+	}
+	if !d.supports(binding) {
+		return nil, device.NewValidationError("当前台灯驱动不支持此型号，请核对设备型号。")
 	}
 	transport := d.newTransport(binding)
 	if transport == nil {

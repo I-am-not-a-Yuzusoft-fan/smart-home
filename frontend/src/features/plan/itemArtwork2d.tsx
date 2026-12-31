@@ -3,6 +3,7 @@ import { Circle as KonvaCircle, Line as KonvaLine, Rect as KonvaRect } from 'rea
 import type { ItemType } from '../../api/client.ts'
 import type { CanvasTheme } from '../../lib/useCanvasTheme.ts'
 import { colorTempToHex } from '../scene3d/geometry3d.ts'
+import { mijiaSensorBase } from '../device/mijiaIdentity.ts'
 
 // 素材缩略图、拖动图案和画布共用同一份几何，SVG 整体设置透明度，避免内部图形叠加变深。
 const canvasShapes = { Circle: KonvaCircle, Line: KonvaLine, Rect: KonvaRect }
@@ -40,6 +41,7 @@ export const ItemGraphic = memo(function ItemGraphic({ type, theme }: { type: It
 
 type ArtworkProps = {
   svg?: boolean
+  viewportScale?: number
   typeKey: string
   kind: 'furniture' | 'device'
   width: number
@@ -57,6 +59,7 @@ type ArtworkProps = {
  */
 export function ItemArtwork2D({
   svg = false,
+  viewportScale,
   typeKey,
   kind,
   width,
@@ -78,6 +81,45 @@ export function ItemArtwork2D({
     return typeof v === 'number' && Number.isFinite(v) ? v : fallback
   }
 
+  // QR identity associations have no live readings. Show the device category
+  // without reusing the simulator's "active" indicator.
+  const sensor = mijiaSensorBase(typeKey)
+  if (sensor) {
+    // A tiny sensor stays recognisable at room scale. This symbol lives in
+    // the hit layer only, the placement solver still uses the actual cm size.
+    const scale = viewportScale && viewportScale > 0 ? viewportScale : 1
+    const x = w / 2, y = d / 2, r = Math.max(svg ? 4 : 12 / scale, Math.min(w, d) / 2)
+    const glyph = r * 0.6
+    return (
+      <>
+        <Circle x={x} y={y} radius={r} fill="#fff" stroke={stroke} strokeWidth={strokeWidth / scale} />
+        {sensor === 'sensor_th' ? (
+          <>
+            <Line points={[x, y-glyph, x, y+glyph*.5]} stroke="#0369a1" strokeWidth={glyph*.5} lineCap="round" />
+            <Circle x={x} y={y+glyph*.5} radius={glyph*.52} fill="#0369a1" />
+          </>
+        ) : sensor === 'sensor_lux' ? (
+          <>
+            <Circle x={x} y={y} radius={glyph*.55} fill="#b45309" />
+            {[0,1,2,3,4,5,6,7].map(n => {
+              const dx = Math.cos(n*Math.PI/4)*glyph, dy = Math.sin(n*Math.PI/4)*glyph
+              return <Line key={n} points={[x+dx*.78,y+dy*.78,x+dx,y+dy]} stroke="#b45309" strokeWidth={glyph*.23} />
+            })}
+          </>
+        ) : sensor === 'sensor_pir' ? (
+          <>
+            <Circle x={x} y={y-glyph*.52} radius={glyph*.5} fill="#be123c" />
+            <Rect x={x-glyph*.77} y={y+glyph*.1} width={glyph*1.54} height={glyph*.82} cornerRadius={glyph*.38} fill="#be123c" />
+          </>
+        ) : (
+          <>
+            <Rect x={x-glyph*.84} y={y-glyph} width={glyph*.86} height={glyph*2} cornerRadius={glyph*.2} fill="#6d28d9" />
+            <Rect x={x+glyph*.31} y={y-glyph*.8} width={glyph*.49} height={glyph*1.6} cornerRadius={glyph*.2} fill="#6d28d9" />
+          </>
+        )}
+      </>
+    )
+  }
   switch (typeKey) {
     case 'sofa': {
       const arm = Math.min(20, w * 0.12)

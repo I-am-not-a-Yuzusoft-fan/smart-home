@@ -17,7 +17,6 @@ import (
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device/mijialan"
 	itemstore "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
-	storegen "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store/gen"
 )
 
 type apiFakeMijiaCloud struct {
@@ -42,6 +41,7 @@ func TestMijiaQRLoginBindTokenIsolationAndProbe(t *testing.T) {
 		existingToken = "11111111111111111111111111111111"
 		lampID        = "123950296"
 		lampToken     = "00112233445566778899aabbccddeeff"
+		sensorID      = "blt.3.test-sensor"
 		vacuumID      = "999999999"
 		vacuumToken   = "ffeeddccbbaa99887766554433221100"
 	)
@@ -75,7 +75,7 @@ func TestMijiaQRLoginBindTokenIsolationAndProbe(t *testing.T) {
 	cmdHandler := control.NewCommandHandler(pool, multi, time.Second)
 	codec := api.NewSessionCodec("test-secret-for-mijia-qr-sessions", time.Hour)
 	srv := api.New(
-		api.NewPGAccounts(storegen.New(pool)),
+		api.NewPGAccountsWithPool(pool),
 		api.NewPGPlan(pool),
 		api.NewPGItemTypes(pool),
 		itemstore.NewItems(pool),
@@ -88,7 +88,9 @@ func TestMijiaQRLoginBindTokenIsolationAndProbe(t *testing.T) {
 	qrMgr := mijialan.NewQRSessionManager(&apiFakeMijiaCloud{
 		devices: []mijialan.CloudDevice{
 			{DeviceID: lampID, Name: "米家台灯 1S", Model: "mjtd01yl", IP: "192.168.4.2", Token: lampToken, Online: true},
-			{DeviceID: vacuumID, Name: "扫地机", Model: "roborock.vacuum.a10", IP: "192.168.4.9", Token: vacuumToken, Online: true},
+			{DeviceID: vacuumID, Name: "米家台灯", Model: "roborock.vacuum.a10", IP: "192.168.4.9", Token: vacuumToken, Online: true},
+			{DeviceID: sensorID, Name: "米家台灯 1S", Model: "lumi.motion.bmgl01", Online: true},
+			{DeviceID: "missing-auth", Name: "台灯", Model: "yeelink.light.lamp4", IP: "192.168.4.2", Token: "invalid"},
 		},
 	})
 	srv.SetMijiaQR(qrMgr, tokenStore)
@@ -134,6 +136,9 @@ func TestMijiaQRLoginBindTokenIsolationAndProbe(t *testing.T) {
 	if w := do(t, h, http.MethodGet, "/api/mijia/qr-sessions/"+started.SessionID, "", member); w.Code != http.StatusForbidden {
 		t.Fatalf("member poll qr session: want 403, got %d", w.Code)
 	}
+	if w := do(t, h, http.MethodDelete, "/api/mijia/qr-sessions/"+started.SessionID, "", member); w.Code != http.StatusForbidden {
+		t.Fatalf("member cancel qr session: want 403, got %d", w.Code)
+	}
 
 	// 4. 管理员轮询直到 ready，且响应体绝不包含任何 token
 	var ready mijialan.QRSessionSnapshot
@@ -152,8 +157,44 @@ func TestMijiaQRLoginBindTokenIsolationAndProbe(t *testing.T) {
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if ready.Status != mijialan.QRStatusReady || len(ready.Devices) != 2 {
-		t.Fatalf("expected ready with 2 devices, got %+v", ready)
+	if ready.Status != mijialan.QRStatusReady || len(ready.Devices) != 4 {
+		t.Fatalf("expected ready with 4 devices, got %+v", ready)
+	}
+
+	var sensor, lamp mijialan.DeviceProfile
+	for _, d := range ready.Devices {
+		switch d.DeviceID {
+		case sensorID:
+			sensor = d.Profile
+		case lampID:
+			lamp = d.Profile
+		}
+	}
+	if !sensor.Bindable || sensor.BindingMode != "identity" || sensor.TypeKey != "sensor_pir" || !lamp.Bindable || lamp.BindingMode != "control" || lamp.TypeKey != "mijia_desk_lamp" {
+		t.Fatalf("unexpected scanner profiles %+v %+v", sensor, lamp)
+	}
+	// Failed attempts must leave the same owner's session available for retry.
+	for _, body := range []map[string]any{
+		{"deviceId": vacuumID},
+		{"deviceId": sensorID, "ip": "192.168.4.8"},
+		{"deviceId": sensorID, "profile": map[string]any{"bindingMode": "control", "bindable": true}},
+		{"deviceId": "missing-auth"},
+		{"deviceId": lampID, "ip": "not-an-ip"},
+		{"deviceId": lampID, "ip": "192.0.2.1"},
+	} {
+		body["sessionId"] = started.SessionID
+		b, _ := json.Marshal(body)
+		w := do(t, h, http.MethodPost, "/api/items/"+created.ID+"/mijia/bind", string(b), admin)
+		if w.Code != http.StatusBadRequest || strings.Contains(w.Body.String(), vacuumToken) || strings.Contains(w.Body.String(), lampToken) {
+			t.Fatalf("invalid binding status %d", w.Code)
+		}
+	}
+	var untouched bool
+	if err := pool.QueryRow(context.Background(), "SELECT NOT (attrs ? 'binding') FROM item WHERE id=$1", created.ID).Scan(&untouched); err != nil || !untouched {
+		t.Fatalf("rejected binding modified the item: %v", err)
+	}
+	if data, err := os.ReadFile(credPath); err != nil || strings.Contains(string(data), lampToken) || strings.Contains(string(data), vacuumToken) || strings.Contains(string(data), sensorID) {
+		t.Fatal("rejected binding modified the credential file")
 	}
 
 	// 5. 确认绑定选中台灯

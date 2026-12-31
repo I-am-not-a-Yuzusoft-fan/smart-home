@@ -1,10 +1,17 @@
+import CanvasReview, { takeCanvasShot, wantsCanvasReview, type CanvasShot } from '../agent/CanvasReview'
 import SkillPicker from '../agent/SkillPicker.tsx'
 import { isHomeCheck } from '../agent/client.ts'
 import DecisionActions from '../agent/DecisionActions.tsx'
 import EditorToolbar from '../agent/EditorToolbar.tsx'
 import { editorSession, type Attachment, type EditorReview } from '../agent/editorActions.ts'
+import { BindingCard } from '../agent/BindingCard'
+import { bindingSummary, type ScanRequest } from '../agent/bindingIntent'
+import { capturePlanGuard } from '../../api/planSession'
+import { editorTurn, type Offer } from '../agent/editorTurn.ts'
+import { decodeFocus, type WorkFocus } from '../agent/spatialIntent.ts'
 import { isAgentUndo } from '../agent/movement.ts'
 import { editorContext } from '../agent/editorContext.ts'
+import { useThread, safeLines, contextTurns } from './sessionChat.ts'
 import { randomId } from '../../lib/randomId.ts'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useAssistantScope } from '../agent/AgentProvider.tsx'
@@ -46,18 +53,10 @@ import {
   type ButlerParseResult,
 } from '../../api/client.ts'
 import { useLiveStore } from '../../store/liveState.ts'
-import {
-  blockedReason,
-  parsePermissions,
-  previousReading,
-  reviewActions,
-  transcript,
-  type ReviewedActions,
-} from './approval.ts'
+import { blockedReason, parsePermissions, previousReading, reviewActions, type ReviewedActions } from './approval.ts'
 import type { MascotEvent } from './director.ts'
 import type { LoadedSakuraPack } from './sakuraImport.ts'
 
-const chatKey = (scope: string) => `smarthome:butler-chat-v3:${scope}`
 const conversationKey = (scope: string) => `smarthome:butler-conversation-v3:${scope}`
 function getConversationId(scope: string) {
   try {
@@ -106,16 +105,14 @@ type Props = {
   onClearPack: () => Promise<void>
 }
 
-function loadMessages(scope: string): ChatMessage[] {
-  if (typeof sessionStorage === 'undefined') return []
-  try {
-    const raw = sessionStorage.getItem(chatKey(scope))
-    if (!raw) return []
-    const parsed = JSON.parse(raw) as ChatMessage[]
-    return Array.isArray(parsed) ? transcript(parsed) : []
-  } catch {
-    return []
-  }
+function assistantExplanation(error: unknown) {
+  if (error instanceof DOMException || error instanceof TypeError || !(error instanceof Error))
+    return '这次没有收到完整回复。可以继续刚才的话题，若已提交操作请先核对画布或设备状态。'
+  const message = error.message.replace(/[\r\n]+/g, ' ').slice(0, 400)
+  if (/未给出|指令与画布|不匹配|不符/.test(message))
+    return '我还没能把你的描述对应到画布上的具体物品，暂时没有修改。可以补充它所在的房间，或让我看一下画布。'
+  if (/请求失败|模型未返回|回复格式/.test(message)) return message + ' 对话还在，稍后可以接着说。'
+  return message || '我还没有完成这一步。可以继续补充要求。'
 }
 
 const AgentPanel = lazy(() => import('../agent/AgentPanel.tsx'))
@@ -140,11 +137,15 @@ export default function ButlerPanel({
   const mode = scope && !restricted ? selectedMode : 'ai'
   const [settings, setSettings] = useState(false)
   const [tab, setTab] = useState<'chat' | 'habits'>('chat')
-  const [messages, setMessages] = useState<ChatMessage[]>(() => loadMessages(storageScope))
-  const [conversationId, setConversationId] = useState(() => getConversationId(storageScope))
   const canUseModel = !!userId?.trim() && !restricted
-  const models = useChatModels(open && canUseModel ? userId : undefined)
-  const { route } = models
+  const models = useChatModels(canUseModel ? userId : undefined, storageScope, open, scope?.user.role === 'admin')
+  const { route, thread } = models
+  const [messages, setMessages] = useThread<ChatMessage[]>(thread + ':assistant', safeLines)
+  const [focus, remember] = useThread<WorkFocus | undefined>(thread + ':focus', decodeFocus)
+  const pendingPlacement = useRef<Offer>(undefined)
+  const [conversation, setConversation] = useState(() => ({ thread, id: getConversationId(thread) }))
+  if (conversation.thread !== thread) setConversation({ thread, id: getConversationId(thread) })
+  const conversationId = conversation.id
   const [tool, setTool] = useState<'trace' | 'memory'>()
   const editorOpen = open && !!scope && mode === 'ai'
   // The popover defers outside-click handling until after the click. A rejected
@@ -155,7 +156,8 @@ export default function ButlerPanel({
   useEffect(() => {
     if (!keepScenesOpen) return
     const capture = (event: PointerEvent) => {
-      scenePointer.current = event.target instanceof Element && event.target.closest('[data-dot-routines]') ? event : null
+      scenePointer.current =
+        event.target instanceof Element && event.target.closest('[data-dot-routines]') ? event : null
     }
     document.addEventListener('pointerdown', capture, true)
     return () => {
@@ -164,7 +166,19 @@ export default function ButlerPanel({
     }
   }, [keepScenesOpen])
   const controller = useRef<AbortController | null>(null)
+  const [shot, setShot] = useState<CanvasShot>()
   const [reviewEdit, setReviewEdit] = useState<EditorReview & { session: number; prompt: string }>()
+  const [binding, setBinding] = useState<{
+    request: ScanRequest
+    current: () => boolean
+    session: number
+    opening: boolean
+  }>()
+  const bindingActive = useRef<ScanRequest | undefined>(undefined)
+  useEffect(() => {
+    bindingActive.current = undefined
+    setBinding(undefined)
+  }, [mode, route.session, storageScope])
   const confirmingEdit = useRef(false)
   const [minimized, setMinimized] = useState(false)
   const [offset, setOffset] = useState({ x: 0, y: 0 })
@@ -179,6 +193,8 @@ export default function ButlerPanel({
   }, [])
   useEffect(() => {
     setReviewEdit(undefined)
+    pendingPlacement.current = undefined
+    setShot(undefined)
     setTool(undefined)
     if (!open) {
       setMinimized(false)
@@ -191,6 +207,28 @@ export default function ButlerPanel({
       ...prev,
       { id: randomId(), role: 'assistant', createdAt: Date.now(), text, execStatus: error ? 'error' : undefined },
     ])
+  const openBinding = () => {
+    if (!binding || binding.opening || bindingActive.current) return
+    if (!scope?.openMijiaBinding || !binding.current() || binding.session !== route.session) {
+      setBinding(undefined)
+      append('画布或授权已经更新，没有发起扫码。请重新选择设备。')
+      return
+    }
+    const { request } = binding
+    bindingActive.current = request
+    setBinding({ ...binding, opening: true })
+    scope.openMijiaBinding({
+      itemId: request.itemId,
+      typeKey: request.typeKey,
+      onFinish: (item, online) => {
+        if (bindingActive.current !== request) return
+        bindingActive.current = undefined
+        setBinding(undefined)
+        if (item) remember({ id: item.id, selection: item.id })
+        append(bindingSummary(item, online))
+      },
+    })
+  }
   const resolveEdit = async (approve: boolean) => {
     if (!reviewEdit || confirmingEdit.current || sending || executingId) return
     setReviewEdit(undefined)
@@ -208,13 +246,6 @@ export default function ButlerPanel({
     try {
       const result = await reviewEdit.apply()
       append(result)
-      history.current = {
-        session: route.session,
-        turns: [
-          ...(history.current.session === route.session ? history.current.turns : []),
-          { user: reviewEdit.prompt, assistant: result.slice(0, 4000) },
-        ].slice(-4),
-      }
     } catch (e) {
       append(e instanceof Error ? e.message : '执行失败，请核对当前状态。', true)
     } finally {
@@ -224,10 +255,6 @@ export default function ButlerPanel({
     }
   }
   const [toolBusy, setToolBusy] = useState(false)
-  const history = useRef<{ session: number; turns: Array<{ user: string; assistant: string }> }>({
-    session: 0,
-    turns: [],
-  })
   const [previewQuestion, setPreviewQuestion] = useState<string>()
   const inFlight = useRef(false)
   const [input, setInput] = useState('')
@@ -270,12 +297,10 @@ export default function ButlerPanel({
   const folderInputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
-    try {
-      sessionStorage.setItem(chatKey(storageScope), JSON.stringify(transcript(messages.filter(m => m.privateRevision === undefined))))
-    } catch {
-      // ignore quota errors
-    }
-  }, [messages, storageScope])
+    setInput('')
+    setPreviewQuestion(undefined)
+    setReviewedId(undefined)
+  }, [thread])
 
   useEffect(() => {
     if (open && listRef.current) {
@@ -312,27 +337,66 @@ export default function ButlerPanel({
     target?: ButlerModelStatus,
     attachments?: Attachment,
     revising?: string,
+    image?: CanvasShot,
   ) => {
     const text = rawText.trim()
-    if (!text || inFlight.current || sending || executingId || (reviewEdit && !revising) || confirmingEdit.current)
+    if (
+      !text ||
+      binding ||
+      inFlight.current ||
+      sending ||
+      executingId ||
+      (reviewEdit && !revising) ||
+      confirmingEdit.current
+    )
       return
-    if (models.review) return
-    const checkHome = !revising && !attachments && !clarifyItemId && !!scope && isHomeCheck(text)
+    if (models.review || models.loading) return
+    const checkHome = !image && !revising && !attachments && !clarifyItemId && !!scope && isHomeCheck(text)
     const direct = route.direct && canUseModel && !checkHome
     if (direct && (!route.target?.configured || clarifyItemId || approvedQuestion)) {
       toast.error('请在全程 AI 中重新输入问题。')
       return
     }
+    if (
+      image &&
+      (!image.jpeg ||
+        !image.current() ||
+        image.session !== route.session ||
+        !direct ||
+        !route.canvas ||
+        !route.target?.vision ||
+        !scope?.canEdit)
+    ) {
+      setShot(undefined)
+      append('这次没有发送图片。画布或授权已经更新，请重新查看画布。')
+      return
+    }
+    if (
+      !image &&
+      !revising &&
+      !attachments &&
+      direct &&
+      route.canvas &&
+      route.target?.vision &&
+      scope &&
+      wantsCanvasReview(text)
+    ) {
+      setShot(takeCanvasShot(scope, text, route.session))
+      return
+    }
+    setShot(undefined)
     const destination = direct ? route.target : target
     const permissions = direct
       ? { allowExternalLLM: true, forceFallback: false }
       : parsePermissions(canUseModel, text, approvedQuestion, clarifyItemId)
-    const turns = history.current.session === route.session ? history.current.turns : []
+    const turns = direct ? contextTurns(messages, text) : []
     if (approvedQuestion !== undefined && !permissions.allowExternalLLM) {
       setPreviewQuestion(undefined)
       toast.error('内容或权限已变化，请重新核对后发送。')
       return
     }
+    const offer = pendingPlacement.current
+    pendingPlacement.current = undefined
     inFlight.current = true
     setPreviewQuestion(undefined)
     setReviewedId(undefined)
@@ -359,10 +423,16 @@ export default function ButlerPanel({
       if (checkHome && scope) {
         const report = await scope.client.checkup(task.signal)
         if (!task.signal.aborted) {
-          setMessages(prev => [...prev, {
-            id: randomId(), role: 'assistant', text: report.text,
-            createdAt: Date.now(), privateRevision: report.revision,
-          }])
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: randomId(),
+              role: 'assistant',
+              text: report.text,
+              createdAt: Date.now(),
+              privateRevision: report.revision,
+            },
+          ])
           onMascotEvent({ type: 'BUTLER_REPLY', mood: '中性', bubble: '已完成只读检查，请在聊天中核对。' })
         }
         return
@@ -370,24 +440,20 @@ export default function ButlerPanel({
       const full = !!(direct && route.canvas && scope?.user.role === 'admin')
       const editor = scope && scope.user.role === 'admin' ? editorSession(scope, task.signal, full) : undefined
       if (editor && scope && attachments) {
+        remember(undefined)
         const result = await editor.attach(attachments, text)
         if (!task.signal.aborted) {
           append(result)
-          if (full)
-            history.current = {
-              session: route.session,
-              turns: [...turns, { user: text, assistant: result.slice(0, 4000) }].slice(-4),
-            }
         }
         return
       }
-      if (editor && scope && isAgentUndo(text)) {
+      if (!image && editor && scope && isAgentUndo(text)) {
         if (!scope.canUndo) {
           append('本页没有可撤回的助手编辑。手动修改和其他页面的内容会保留。')
           return
         }
+        remember(undefined)
         const ok = await scope.undoAgent()
-        if (ok) history.current = { session: 0, turns: [] }
         append(ok ? '已撤回上一次助手编辑。' : '暂时无法撤回，请核对当前户型。', !ok)
         return
       }
@@ -402,48 +468,82 @@ export default function ButlerPanel({
         setInput(text)
         return
       }
-      if (permissions.allowExternalLLM) waitingModel.current = task
-      const res = await parseButler(
-        {
-          utterance: text,
-          conversationId,
-          ...permissions,
-          expectedProvider: destination?.provider,
-          expectedModel: destination?.model,
-          expectedPersonal: destination?.personal,
-          ...(direct
-            ? {
-                direct: true,
-                shareDevices: route.devices,
-                history: turns,
-                fullEditor: full,
-                canvas: full && scope ? editorContext(scope, true) : undefined,
-              }
-            : {}),
-          clarifyItemId,
-        },
-        userId,
-        AbortSignal.any([task.signal, AbortSignal.timeout(45000)]),
-      )
-      waitingModel.current = null
-      if (task.signal.aborted) return
-      if (res.edit) {
-        setSendingMode('saving')
-        if (!editor || !full) throw Error('画布授权已结束，未执行。')
-        const outcome = await editor.edit(res.edit, text)
+      const send = async (hints: { focusItem?: number; toolFeedback?: string } = {}) => {
+        if (permissions.allowExternalLLM) {
+          waitingModel.current = task
+          setSendingMode('external')
+        }
+        try {
+          return await parseButler(
+            {
+              utterance: text,
+              conversationId,
+              ...permissions,
+              expectedProvider: destination?.provider,
+              expectedModel: destination?.model,
+              expectedPersonal: destination?.personal,
+              ...(direct
+                ? {
+                    direct: true,
+                    shareDevices: route.devices,
+                    history: turns,
+                    fullEditor: full,
+                    ...hints,
+                    ...(image ? { canvasImage: image.jpeg, canvasImageConsent: true } : {}),
+                    canvas: full && scope ? editorContext(scope, true) : undefined,
+                  }
+                : {}),
+              clarifyItemId,
+            },
+            userId,
+            AbortSignal.any([task.signal, AbortSignal.timeout(45000)]),
+          )
+        } finally {
+          if (waitingModel.current === task) waitingModel.current = null
+        }
+      }
+      let res: ButlerParseResult
+      if (full && scope && !image) {
+        const result = await editorTurn({
+          scope,
+          text,
+          history: turns,
+          session: String(route.session),
+          signal: task.signal,
+          focus,
+          remember,
+          pending: offer,
+          propose: (p) => {
+            pendingPlacement.current = p
+          },
+          send,
+          saving: () => setSendingMode('saving'),
+        })
         if (task.signal.aborted) return
-        if (typeof outcome !== 'string') {
-          setReviewEdit({ ...outcome, session: route.session, prompt: text })
+        if ('binding' in result) {
+          setBinding({ request: result.binding, current: capturePlanGuard(), session: route.session, opening: false })
           return
         }
-        res.reply = outcome
-      }
-      if (direct) {
-        history.current = {
-          session: route.session,
-          turns: [...turns, { user: text, assistant: res.reply.slice(0, 4000) }].slice(-4),
+        if ('review' in result) {
+          setReviewEdit({ ...result.review, session: route.session, prompt: text })
+          return
+        }
+        if ('notice' in result) {
+          append(result.notice)
+          return
+        }
+        res = result.answer
+      } else {
+        res = await send()
+        if (task.signal.aborted) return
+        if (res.edit) throw Error('当前仅允许对话，画布没有改动。')
+        if (image) {
+          if (res.actions?.length || res.status !== 'answer') throw Error('画布复核只提供建议，没有执行操作。')
+          res.reply =
+            '画布复核 · ' + res.reply + (image.current() ? '' : '\n发送后画布已变化，以上内容对应刚才的截图。')
         }
       }
+
       setMessages((prev) => [
         ...prev,
         {
@@ -461,8 +561,8 @@ export default function ButlerPanel({
       ])
       onMascotEvent({ type: 'BUTLER_REPLY', mood: res.emotion, bubble: res.reply })
     } catch (e) {
-      if (waitingModel.current?.signal.aborted) return
-      const msg = e instanceof Error ? e.message : '解析请求失败'
+      if (controller.current?.signal.aborted) return
+      const msg = assistantExplanation(e)
       setMessages((prev) => [
         ...prev,
         {
@@ -471,10 +571,9 @@ export default function ButlerPanel({
           text: msg,
           createdAt: Date.now(),
           externalApproved: !direct && permissions.allowExternalLLM,
-          execStatus: 'error',
         },
       ])
-      onMascotEvent({ type: 'COMMAND_REJECTED', reason: msg })
+      onMascotEvent({ type: 'BUTLER_REPLY', mood: '中性', bubble: msg })
     } finally {
       onMascotEvent({ type: 'BUTLER_FINISHED' })
       waitingModel.current = null
@@ -560,13 +659,18 @@ export default function ButlerPanel({
     <PopoverContent
       aria-label="智能管家对话"
       onInteractOutside={(e) => {
-        if (scenePointer.current === e.detail.originalEvent ||
-          (e.target instanceof Element && ((editorOpen && e.target.closest('main[data-agent-canvas]')) ||
-            (keepScenesOpen && e.target.closest('[data-dot-routines]'))))) e.preventDefault()
+        if (
+          bindingActive.current ||
+          scenePointer.current === e.detail.originalEvent ||
+          (e.target instanceof Element &&
+            ((editorOpen && e.target.closest('main[data-agent-canvas]')) ||
+              (keepScenesOpen && e.target.closest('[data-dot-routines]'))))
+        )
+          e.preventDefault()
       }}
       side={layout.side}
       sideOffset={scope && !restricted && !minimized ? layout.chatOffset : layout.sideOffset}
-      data-expanded-chat={scope && !restricted && !minimized ? "" : undefined}
+      data-expanded-chat={scope && !restricted && !minimized ? '' : undefined}
       collisionPadding={layout.collisionPadding}
       updatePositionStrategy="always"
       onOpenAutoFocus={(e) => {
@@ -630,17 +734,19 @@ export default function ButlerPanel({
               {live2d ? '智能管家 · ' + (characterName ?? '夜乃樱') : (pack?.name ?? '智能管家 · 小樱')}
             </div>
             <p className="truncate text-[11px] text-text-muted">
-              {mode === 'dot'
-                ? '私人记忆 · 住宅时区'
-                : route.direct
-                  ? route.canvas
-                    ? '全程 AI · 可编辑画布'
-                    : '全程 AI · 可控制设备'
-                  : scope
-                    ? '本地控制与导入'
-                    : canUseModel
-                      ? '默认本地解析'
-                      : '仅本地解析'}
+              {models.loading
+                ? '正在同步聊天模式'
+                : mode === 'dot'
+                  ? '私人记忆 · 住宅时区'
+                  : route.direct
+                    ? route.canvas
+                      ? '全程 AI · 可编辑画布'
+                      : '全程 AI · 可控制设备'
+                    : scope
+                      ? '本地控制与导入'
+                      : canUseModel
+                        ? '默认本地解析'
+                        : '仅本地解析'}
             </p>
           </div>
         </div>
@@ -650,7 +756,7 @@ export default function ButlerPanel({
             <button
               type="button"
               onClick={() => (scope ? scope.open() : setSettings((v) => !v))}
-              disabled={sending || toolBusy || !!executingId || models.review || !!reviewEdit}
+              disabled={sending || toolBusy || !!executingId || models.review || !!reviewEdit || !!binding}
               aria-pressed={settings}
               aria-label={scope ? '工具权限' : '模型密钥'}
               title={scope ? '工具权限' : '模型密钥'}
@@ -749,7 +855,7 @@ export default function ButlerPanel({
               key={key}
               type="button"
               aria-pressed={mode === key}
-              disabled={sending || !!executingId || toolBusy || models.review || !!reviewEdit}
+              disabled={sending || !!executingId || toolBusy || models.review || !!reviewEdit || !!binding}
               onClick={() => {
                 setTool(undefined)
                 setMode(key)
@@ -770,11 +876,19 @@ export default function ButlerPanel({
         </nav>
       )}
 
-      <div data-chat-body="" inert={models.review} className={'flex min-h-0 flex-1 flex-col ' + (models.review ? 'opacity-20' : '')}>
-        {scope && (mode === 'dot' || tool) ? (
+      <div
+        data-chat-body=""
+        inert={models.review}
+        className={'flex min-h-0 flex-1 flex-col ' + (models.review ? 'opacity-20' : '')}
+      >
+        {models.loading ? (
+          <div role="status" className="p-4 text-xs text-text-secondary">
+            正在恢复本次对话…
+          </div>
+        ) : scope && (mode === 'dot' || tool) ? (
           <Suspense fallback={<p className="p-4 text-sm">正在打开助手…</p>}>
             <AgentPanel
-              key={tool ?? mode}
+              key={thread + (tool ?? mode)}
               route={route}
               onLock={setToolBusy}
               mode={tool ?? 'dot'}
@@ -783,6 +897,14 @@ export default function ButlerPanel({
               onClose={tool ? () => setTool(undefined) : onClose}
             />
           </Suspense>
+        ) : shot && scope && route.target ? (
+          <CanvasReview
+            shot={shot}
+            model={route.target.model}
+            send={(text) => void sendUtterance(text, undefined, undefined, undefined, undefined, undefined, shot)}
+            cancel={() => setShot(undefined)}
+            refresh={(text) => setShot(takeCanvasShot(scope, text, route.session))}
+          />
         ) : canUseModel && previewQuestion ? (
           <ExternalReview
             target={route.target}
@@ -815,7 +937,7 @@ export default function ButlerPanel({
                 {!restricted && (
                   <button
                     type="button"
-                    disabled={!!reviewEdit || sending}
+                    disabled={!!reviewEdit || !!binding || sending}
                     onClick={() => setTab('habits')}
                     className={`flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors ${
                       tab === 'habits'
@@ -835,17 +957,18 @@ export default function ButlerPanel({
                     <button
                       type="button"
                       onClick={() => {
-                        history.current = { session: 0, turns: [] }
                         setMessages([])
+                        remember(undefined)
+                        pendingPlacement.current = undefined
                         const next = randomId()
-                        setConversationId(next)
+                        setConversation({ thread, id: next })
                         try {
-                          sessionStorage.setItem(conversationKey(storageScope), next)
+                          sessionStorage.setItem(conversationKey(thread), next)
                         } catch {
                           /* ignore */
                         }
                       }}
-                      disabled={sending || !!executingId || !!reviewEdit}
+                      disabled={sending || !!executingId || !!reviewEdit || !!binding}
                       title="清空对话与本页记录"
                       className="text-text-muted hover:text-text-primary"
                     >
@@ -908,266 +1031,253 @@ export default function ButlerPanel({
                     </div>
                   ) : null}
 
-                  {messages.filter(m => m.privateRevision === undefined || m.privateRevision === scope?.tick?.revision).map((msg) => {
-                    const pr = msg.parseResult
-                    const blocked =
-                      pr?.status === 'confirm' && !msg.executed && !msg.cancelled
-                        ? blockedReason(pr, msg.preview, states ?? {}, connected, Date.now() - msg.createdAt)
-                        : ''
-                    const isExternal = !!msg.source && msg.source !== 'keyword-fallback'
-                    const provider = isExternal ? providerLabels[msg.source as ModelProvider] : '本地解析'
-                    const isExecFailure =
-                      msg.execStatus === 'rejected' || msg.execStatus === 'partial' || msg.execStatus === 'error'
-                    return (
-                      <div
-                        key={msg.id}
-                        className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
-                      >
+                  {messages
+                    .filter((m) => m.privateRevision === undefined || m.privateRevision === scope?.tick?.revision)
+                    .map((msg) => {
+                      const pr = msg.parseResult
+                      const blocked =
+                        pr?.status === 'confirm' && !msg.executed && !msg.cancelled
+                          ? blockedReason(pr, msg.preview, states ?? {}, connected, Date.now() - msg.createdAt)
+                          : ''
+                      const isExternal = !!msg.source && msg.source !== 'keyword-fallback'
+                      const provider = isExternal ? providerLabels[msg.source as ModelProvider] : '本地解析'
+                      const isExecFailure =
+                        msg.execStatus === 'rejected' || msg.execStatus === 'partial' || msg.execStatus === 'error'
+                      return (
                         <div
-                          className={`max-w-[94%] rounded-xl px-3 py-2.5 ${
-                            msg.role === 'user'
-                              ? 'bg-accent text-accent-foreground shadow-xs'
-                              : 'border border-border-default bg-bg-app text-text-primary'
-                          }`}
+                          key={msg.id}
+                          className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
                         >
-                          {msg.role === 'assistant' ? (
-                            <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-[10px]">
-                              <span className="text-text-muted">AI 管家</span>
-                              {msg.source ? (
-                                isExternal ? (
-                                  <span
-                                    className="inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 font-medium"
+                          <div
+                            className={`max-w-[94%] rounded-xl px-3 py-2.5 ${
+                              msg.role === 'user'
+                                ? 'bg-accent text-accent-foreground shadow-xs'
+                                : 'border border-border-default bg-bg-app text-text-primary'
+                            }`}
+                          >
+                            {msg.role === 'assistant' ? (
+                              <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-[10px]">
+                                <span className="text-text-muted">AI 管家</span>
+                                {msg.source ? (
+                                  isExternal ? (
+                                    <span
+                                      className="inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 font-medium"
+                                      style={{
+                                        backgroundColor: 'var(--butler-ext-bg)',
+                                        color: 'var(--butler-ext-text)',
+                                        borderColor: 'var(--butler-ext-border)',
+                                      }}
+                                    >
+                                      <Sparkles className="h-2.5 w-2.5" />
+                                      {provider}
+                                      {msg.model && ' · ' + msg.model}
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 rounded-full border border-border-default bg-bg-subtle px-1.5 py-0.5 font-medium text-text-secondary">
+                                      <Cpu className="h-2.5 w-2.5" />
+                                      本地解析
+                                    </span>
+                                  )
+                                ) : null}
+                              </div>
+                            ) : null}
+
+                            {/* 外部模型降级说明：低饱和度中性提示，避免大面积黄色警告 */}
+                            {msg.externalApproved && !isExternal && (
+                              <div
+                                className="mb-2 flex items-start gap-1.5 rounded-lg border px-2 py-1.5 text-[11px] leading-snug"
+                                style={{
+                                  backgroundColor: 'var(--butler-info-bg)',
+                                  color: 'var(--butler-info-text)',
+                                  borderColor: 'var(--butler-info-border)',
+                                }}
+                              >
+                                <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-80" />
+                                <span>
+                                  外部模型未返回结果或已降级，本次自动回退为本地解析（授权外发内容可能已送达外部服务）。
+                                </span>
+                              </div>
+                            )}
+
+                            <div className="whitespace-pre-wrap break-words leading-relaxed">{msg.text}</div>
+
+                            {/* 歧义候选点选（FR-8.6） */}
+                            {pr?.status === 'clarify' &&
+                            !msg.cancelled &&
+                            pr.clarifyOptions &&
+                            pr.clarifyOptions.length > 0 ? (
+                              <div className="mt-2 flex flex-wrap gap-1.5">
+                                {pr.clarifyOptions.map((opt) => (
+                                  <button
+                                    key={opt.itemId}
+                                    type="button"
+                                    disabled={sending}
+                                    onClick={() => void sendUtterance(msg.utterance ?? '', opt.itemId)}
+                                    className="rounded-md border border-accent/40 bg-accent/10 px-2 py-1 text-[11px] font-medium text-accent transition-colors hover:bg-accent/20"
+                                  >
+                                    {opt.roomName ? `${opt.roomName} · ${opt.itemName}` : opt.itemName}
+                                  </button>
+                                ))}
+                              </div>
+                            ) : null}
+
+                            {/* 无法解析时的示例提示 */}
+                            {pr?.status === 'unparseable' && pr.examples && pr.examples.length > 0 ? (
+                              <div className="mt-2 flex flex-wrap gap-1">
+                                {pr.examples.map((ex) => (
+                                  <button
+                                    key={ex}
+                                    type="button"
+                                    onClick={() => void sendUtterance(ex)}
+                                    className="rounded-full border border-border-default bg-bg-surface px-2 py-0.5 text-[10px] text-text-secondary hover:border-accent hover:text-accent"
+                                  >
+                                    {ex}
+                                  </button>
+                                ))}
+                              </div>
+                            ) : null}
+
+                            {/* 第二阶段 · 操作确认卡片 + 第三阶段 · 执行反馈 */}
+                            {pr?.status === 'confirm' ? (
+                              <div className="mt-2.5 space-y-2 rounded-lg border border-border-default bg-bg-surface p-2.5">
+                                {pr.highRisk ? (
+                                  <div
+                                    className="flex items-start gap-1.5 rounded-md border px-2 py-1.5 text-[11px] leading-snug"
                                     style={{
-                                      backgroundColor: 'var(--butler-ext-bg)',
-                                      color: 'var(--butler-ext-text)',
-                                      borderColor: 'var(--butler-ext-border)',
+                                      backgroundColor: 'var(--butler-warn-bg)',
+                                      color: 'var(--butler-warn-text)',
+                                      borderColor: 'var(--butler-warn-border)',
                                     }}
                                   >
-                                    <Sparkles className="h-2.5 w-2.5" />
-                                    {provider}
-                                    {msg.model && ' · ' + msg.model}
-                                  </span>
-                                ) : (
-                                  <span className="inline-flex items-center gap-1 rounded-full border border-border-default bg-bg-subtle px-1.5 py-0.5 font-medium text-text-secondary">
-                                    <Cpu className="h-2.5 w-2.5" />
-                                    本地解析
-                                  </span>
-                                )
-                              ) : null}
-                            </div>
-                          ) : null}
+                                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                                    <span>{pr.highRiskReason || '该操作属于高危操作，请核对影响范围后二次确认。'}</span>
+                                  </div>
+                                ) : null}
 
-                          {/* 外部模型降级说明：低饱和度中性提示，避免大面积黄色警告 */}
-                          {msg.externalApproved && !isExternal && (
-                            <div
-                              className="mb-2 flex items-start gap-1.5 rounded-lg border px-2 py-1.5 text-[11px] leading-snug"
-                              style={{
-                                backgroundColor: 'var(--butler-info-bg)',
-                                color: 'var(--butler-info-text)',
-                                borderColor: 'var(--butler-info-border)',
-                              }}
-                            >
-                              <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-80" />
-                              <span>
-                                外部模型未返回结果或已降级，本次自动回退为本地解析（授权外发内容可能已送达外部服务）。
-                              </span>
-                            </div>
-                          )}
+                                {(pr.actions?.length ?? 0) > 0 ? (
+                                  <ul className="divide-y divide-border-default/60">
+                                    {pr.actions.map((a, idx) => (
+                                      <li
+                                        key={`${a.itemId}-${a.capabilityKey}-${idx}`}
+                                        className="flex flex-col gap-1 py-1.5 first:pt-0 last:pb-0 text-[11px]"
+                                      >
+                                        <div className="flex items-center justify-between gap-2">
+                                          <span className="break-words font-semibold text-text-primary">
+                                            {a.roomName ? `${a.roomName} · ` : ''}
+                                            {a.itemName}
+                                          </span>
+                                          <span className="shrink-0 text-[10px] text-text-muted">{provider}</span>
+                                        </div>
+                                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                                          <span className="text-text-secondary">{a.capabilityName}</span>
+                                          <span className="rounded bg-bg-subtle px-1.5 py-0.5 font-medium text-text-primary">
+                                            {previousReading(msg.preview?.[idx]?.previous, a.unit)} → {a.displayValue}
+                                          </span>
+                                        </div>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                ) : null}
 
-                          {/* 普通回复文本（解析失败独立错误态使用清晰红色提示） */}
-                          {msg.role === 'assistant' && !pr && msg.execStatus === 'error' ? (
-                            <div
-                              className="flex items-start gap-1.5 rounded-lg border px-2.5 py-2 text-[11px] leading-relaxed"
-                              style={{
-                                backgroundColor: 'var(--butler-danger-bg)',
-                                color: 'var(--butler-danger-text)',
-                                borderColor: 'var(--butler-danger-border)',
-                              }}
-                            >
-                              <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                              <span className="whitespace-pre-wrap break-words">{msg.text}</span>
-                            </div>
-                          ) : (
-                            <div className="whitespace-pre-wrap break-words leading-relaxed">{msg.text}</div>
-                          )}
-
-                          {/* 歧义候选点选（FR-8.6） */}
-                          {pr?.status === 'clarify' &&
-                          !msg.cancelled &&
-                          pr.clarifyOptions &&
-                          pr.clarifyOptions.length > 0 ? (
-                            <div className="mt-2 flex flex-wrap gap-1.5">
-                              {pr.clarifyOptions.map((opt) => (
-                                <button
-                                  key={opt.itemId}
-                                  type="button"
-                                  disabled={sending}
-                                  onClick={() => void sendUtterance(msg.utterance ?? '', opt.itemId)}
-                                  className="rounded-md border border-accent/40 bg-accent/10 px-2 py-1 text-[11px] font-medium text-accent transition-colors hover:bg-accent/20"
-                                >
-                                  {opt.roomName ? `${opt.roomName} · ${opt.itemName}` : opt.itemName}
-                                </button>
-                              ))}
-                            </div>
-                          ) : null}
-
-                          {/* 无法解析时的示例提示 */}
-                          {pr?.status === 'unparseable' && pr.examples && pr.examples.length > 0 ? (
-                            <div className="mt-2 flex flex-wrap gap-1">
-                              {pr.examples.map((ex) => (
-                                <button
-                                  key={ex}
-                                  type="button"
-                                  onClick={() => void sendUtterance(ex)}
-                                  className="rounded-full border border-border-default bg-bg-surface px-2 py-0.5 text-[10px] text-text-secondary hover:border-accent hover:text-accent"
-                                >
-                                  {ex}
-                                </button>
-                              ))}
-                            </div>
-                          ) : null}
-
-                          {/* 第二阶段 · 操作确认卡片 + 第三阶段 · 执行反馈 */}
-                          {pr?.status === 'confirm' ? (
-                            <div className="mt-2.5 space-y-2 rounded-lg border border-border-default bg-bg-surface p-2.5">
-                              {pr.highRisk ? (
-                                <div
-                                  className="flex items-start gap-1.5 rounded-md border px-2 py-1.5 text-[11px] leading-snug"
-                                  style={{
-                                    backgroundColor: 'var(--butler-warn-bg)',
-                                    color: 'var(--butler-warn-text)',
-                                    borderColor: 'var(--butler-warn-border)',
-                                  }}
-                                >
-                                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                                  <span>{pr.highRiskReason || '该操作属于高危操作，请核对影响范围后二次确认。'}</span>
-                                </div>
-                              ) : null}
-
-                              {(pr.actions?.length ?? 0) > 0 ? (
-                                <ul className="divide-y divide-border-default/60">
-                                  {pr.actions.map((a, idx) => (
-                                    <li
-                                      key={`${a.itemId}-${a.capabilityKey}-${idx}`}
-                                      className="flex flex-col gap-1 py-1.5 first:pt-0 last:pb-0 text-[11px]"
-                                    >
-                                      <div className="flex items-center justify-between gap-2">
-                                        <span className="break-words font-semibold text-text-primary">
-                                          {a.roomName ? `${a.roomName} · ` : ''}
-                                          {a.itemName}
-                                        </span>
-                                        <span className="shrink-0 text-[10px] text-text-muted">{provider}</span>
-                                      </div>
-                                      <div className="flex items-center justify-between gap-2 text-[11px]">
-                                        <span className="text-text-secondary">{a.capabilityName}</span>
-                                        <span className="rounded bg-bg-subtle px-1.5 py-0.5 font-medium text-text-primary">
-                                          {previousReading(msg.preview?.[idx]?.previous, a.unit)} → {a.displayValue}
-                                        </span>
-                                      </div>
-                                    </li>
-                                  ))}
-                                </ul>
-                              ) : null}
-
-                              {/* 第三阶段 · 真实执行反馈（仅设备返回成功后显示绿色成功） */}
-                              {msg.executed ? (
-                                <div
-                                  role="status"
-                                  className="flex items-start gap-1.5 rounded-md border px-2 py-1.5 text-[11px] font-medium leading-snug"
-                                  style={{
-                                    backgroundColor: 'var(--butler-success-bg)',
-                                    color: 'var(--butler-success-text)',
-                                    borderColor: 'var(--butler-success-border)',
-                                  }}
-                                >
-                                  <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                                  <span className="whitespace-pre-wrap break-words">
-                                    {msg.outcome || '设备已执行成功'}
-                                  </span>
-                                </div>
-                              ) : isExecFailure ? (
-                                <div
-                                  role="alert"
-                                  className="flex items-start gap-1.5 rounded-md border px-2 py-1.5 text-[11px] leading-snug"
-                                  style={{
-                                    backgroundColor: 'var(--butler-danger-bg)',
-                                    color: 'var(--butler-danger-text)',
-                                    borderColor: 'var(--butler-danger-border)',
-                                  }}
-                                >
-                                  <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                                  <span className="whitespace-pre-wrap break-words">
-                                    {msg.outcome || '指令执行失败，请检查设备状态后重试'}
-                                  </span>
-                                </div>
-                              ) : msg.cancelled ? (
-                                <div role="status" className="text-[11px] text-text-muted">
-                                  {msg.outcome || '已取消本次操作'}
-                                </div>
-                              ) : blocked ? (
-                                <div
-                                  role="status"
-                                  className="flex items-start gap-1.5 rounded-md border px-2 py-1.5 text-[11px] leading-snug"
-                                  style={{
-                                    backgroundColor: 'var(--butler-info-bg)',
-                                    color: 'var(--butler-info-text)',
-                                    borderColor: 'var(--butler-info-border)',
-                                  }}
-                                >
-                                  <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-80" />
-                                  <span>{blocked}</span>
-                                </div>
-                              ) : (
-                                <div className="space-y-2 border-t border-border-default/60 pt-2">
-                                  <p className="text-[11px] text-text-muted">
-                                    5 分钟内单次有效。如需调整，请重新输入。
-                                  </p>
-                                  {pr.highRisk && (
-                                    <label className="flex cursor-pointer items-start gap-1.5 text-xs text-text-primary">
-                                      <input
-                                        type="checkbox"
-                                        className="mt-0.5 shrink-0 accent-accent"
-                                        checked={reviewedId === msg.id}
-                                        onChange={(e) => setReviewedId(e.target.checked ? msg.id : undefined)}
-                                      />
-                                      <span>我已核对影响范围和当前安全条件</span>
-                                    </label>
-                                  )}
-                                  <DecisionActions
-                                    busy={!!executingId || sending}
-                                    disabled={pr.highRisk && reviewedId !== msg.id}
-                                    danger={pr.highRisk}
-                                    confirm={
-                                      executingId === msg.id
-                                        ? '正在执行…'
-                                        : pr.highRisk
-                                          ? '高危二次确认执行'
-                                          : '确认执行'
-                                    }
-                                    onReject={() => handleCancelAction(msg.id)}
-                                    onConfirm={() => void handleConfirmExecute(msg)}
-                                    onRevise={(note) => {
-                                      handleCancelAction(msg.id)
-                                      if (!route.direct) {
-                                        setInput(note)
-                                        return
-                                      }
-                                      void sendUtterance(
-                                        '调整上次未执行的控制方案，原指令：' +
-                                          (msg.utterance ?? '').slice(0, 3000) +
-                                          '。修改要求：' +
-                                          note,
-                                      )
+                                {/* 第三阶段 · 真实执行反馈（仅设备返回成功后显示绿色成功） */}
+                                {msg.executed ? (
+                                  <div
+                                    role="status"
+                                    className="flex items-start gap-1.5 rounded-md border px-2 py-1.5 text-[11px] font-medium leading-snug"
+                                    style={{
+                                      backgroundColor: 'var(--butler-success-bg)',
+                                      color: 'var(--butler-success-text)',
+                                      borderColor: 'var(--butler-success-border)',
                                     }}
-                                  />
-                                </div>
-                              )}
-                            </div>
-                          ) : null}
+                                  >
+                                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                                    <span className="whitespace-pre-wrap break-words">
+                                      {msg.outcome || '设备已执行成功'}
+                                    </span>
+                                  </div>
+                                ) : isExecFailure ? (
+                                  <div
+                                    role="alert"
+                                    className="flex items-start gap-1.5 rounded-md border px-2 py-1.5 text-[11px] leading-snug"
+                                    style={{
+                                      backgroundColor: 'var(--butler-danger-bg)',
+                                      color: 'var(--butler-danger-text)',
+                                      borderColor: 'var(--butler-danger-border)',
+                                    }}
+                                  >
+                                    <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                                    <span className="whitespace-pre-wrap break-words">
+                                      {msg.outcome || '指令执行失败，请检查设备状态后重试'}
+                                    </span>
+                                  </div>
+                                ) : msg.cancelled ? (
+                                  <div role="status" className="text-[11px] text-text-muted">
+                                    {msg.outcome || '已取消本次操作'}
+                                  </div>
+                                ) : blocked ? (
+                                  <div
+                                    role="status"
+                                    className="flex items-start gap-1.5 rounded-md border px-2 py-1.5 text-[11px] leading-snug"
+                                    style={{
+                                      backgroundColor: 'var(--butler-info-bg)',
+                                      color: 'var(--butler-info-text)',
+                                      borderColor: 'var(--butler-info-border)',
+                                    }}
+                                  >
+                                    <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-80" />
+                                    <span>{blocked}</span>
+                                  </div>
+                                ) : (
+                                  <div className="space-y-2 border-t border-border-default/60 pt-2">
+                                    <p className="text-[11px] text-text-muted">
+                                      5 分钟内单次有效。如需调整，请重新输入。
+                                    </p>
+                                    {pr.highRisk && (
+                                      <label className="flex cursor-pointer items-start gap-1.5 text-xs text-text-primary">
+                                        <input
+                                          type="checkbox"
+                                          className="mt-0.5 shrink-0 accent-accent"
+                                          checked={reviewedId === msg.id}
+                                          onChange={(e) => setReviewedId(e.target.checked ? msg.id : undefined)}
+                                        />
+                                        <span>我已核对影响范围和当前安全条件</span>
+                                      </label>
+                                    )}
+                                    <DecisionActions
+                                      busy={!!executingId || sending}
+                                      disabled={pr.highRisk && reviewedId !== msg.id}
+                                      danger={pr.highRisk}
+                                      confirm={
+                                        executingId === msg.id
+                                          ? '正在执行…'
+                                          : pr.highRisk
+                                            ? '高危二次确认执行'
+                                            : '确认执行'
+                                      }
+                                      onReject={() => handleCancelAction(msg.id)}
+                                      onConfirm={() => void handleConfirmExecute(msg)}
+                                      onRevise={(note) => {
+                                        handleCancelAction(msg.id)
+                                        if (!route.direct) {
+                                          setInput(note)
+                                          return
+                                        }
+                                        void sendUtterance(
+                                          '调整上次未执行的控制方案，原指令：' +
+                                            (msg.utterance ?? '').slice(0, 3000) +
+                                            '。修改要求：' +
+                                            note,
+                                        )
+                                      }}
+                                    />
+                                  </div>
+                                )}
+                              </div>
+                            ) : null}
+                          </div>
                         </div>
-                      </div>
-                    )
-                  })}
+                      )
+                    })}
 
                   {/* 第一阶段 · 解析中加载态 */}
                   {sending ? (
@@ -1188,6 +1298,19 @@ export default function ButlerPanel({
                   ) : null}
                 </div>
 
+                {binding && (
+                  <BindingCard
+                    request={binding.request}
+                    available={scope?.user.mijiaAvailable}
+                    waiting={binding.opening}
+                    open={openBinding}
+                    cancel={() => {
+                      if (bindingActive.current) return
+                      setBinding(undefined)
+                      append(bindingSummary())
+                    }}
+                  />
+                )}
                 {reviewEdit && (
                   <section
                     aria-label="操作确认"
@@ -1221,22 +1344,25 @@ export default function ButlerPanel({
                     />
                   </section>
                 )}
-                {scope?.user.role === 'admin' && !reviewEdit && (
+                {scope?.user.role === 'admin' && !reviewEdit && !binding && (
                   <div className="shrink-0 border-t border-border-default px-2 pt-1">
                     <EditorToolbar
-                      key={[route.session, route.target?.provider, route.target?.model, route.target?.personal].join('/')}
+                      key={[route.session, route.target?.provider, route.target?.model, route.target?.personal].join(
+                        '/',
+                      )}
                       scope={scope}
                       route={route}
                       input={input}
                       disabled={sending || !!executingId || !!pending || models.review}
                       open={setTool}
+                      reviewCanvas={() => setShot(takeCanvasShot(scope, input, route.session))}
                       send={(text, files) => void sendUtterance(text, undefined, undefined, undefined, files)}
                     />
                   </div>
                 )}
                 {/* 输入框 */}
                 <form
-                  hidden={!!reviewEdit}
+                  hidden={!!reviewEdit || !!binding}
                   onSubmit={(e) => {
                     e.preventDefault()
                     void sendUtterance(input)
@@ -1245,8 +1371,14 @@ export default function ButlerPanel({
                 >
                   <div className="flex items-center justify-between gap-1 text-[11px] text-text-secondary">
                     {scope && !restricted && (
-                      <SkillPicker mode="agent" client={scope.client} disabled={sending || !!executingId || !!pending || models.review}
-                        direct={route.direct} onChoose={setInput} check={() => void sendUtterance('离家检查')} />
+                      <SkillPicker
+                        mode="agent"
+                        client={scope.client}
+                        disabled={sending || !!executingId || !!pending || models.review}
+                        direct={route.direct}
+                        onChoose={setInput}
+                        check={() => void sendUtterance('离家检查')}
+                      />
                     )}
                     <span className="truncate">
                       {route.direct
@@ -1255,7 +1387,7 @@ export default function ButlerPanel({
                           : '全程 AI · 控制需确认'
                         : '本地模式 · 不外发'}
                     </span>
-                    {canUseModel && !route.direct && (
+                    {canUseModel && route.target && !route.direct && (
                       <button
                         type="button"
                         className="shrink-0 rounded-md border border-border-default bg-bg-app px-2 py-0.5 text-[11px] font-medium text-accent transition-colors hover:bg-bg-subtle disabled:cursor-not-allowed disabled:text-text-muted"
@@ -1379,11 +1511,11 @@ export default function ButlerPanel({
           </>
         )}
       </div>
-      {canUseModel && !settings && !tool && !reviewEdit && tab === 'chat' && (
+      {canUseModel && !settings && !tool && !reviewEdit && !binding && tab === 'chat' && (
         <ChatModels
           canShareCanvas={scope?.user.role === 'admin'}
           models={models}
-          disabled={sending || !!executingId || toolBusy || !!previewQuestion || !!pending}
+          disabled={sending || !!executingId || toolBusy || !!previewQuestion || !!pending || !!reviewEdit || !!shot}
           openKeys={() => (scope ? scope.openModel() : setSettings(true))}
         />
       )}

@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -297,6 +299,13 @@ func (s *Server) GetButlerModel(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	active.Providers = &options
+	// A non-credential namespace lets the same tab resume after a reload,
+	// without ever exposing the login session ID or resurrecting a new login.
+	if sid, _ := r.Context().Value(sessionKey{}).(string); sid != "" {
+		sum := sha256.Sum256([]byte("butler-chat-v1/" + sid))
+		scope := hex.EncodeToString(sum[:16])
+		active.ChatScope = &scope
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, 200, active)
 }

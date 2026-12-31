@@ -62,9 +62,17 @@ it('已确认的设备请求绑定设备、目标状态和上一次读数', asyn
   const r = await propose(command)
   expect(r.details).toMatch(/小灯.*关 → 开/)
   expect(http).not.toHaveBeenCalled()
-  http.mockImplementationOnce(async (_url, init) => new Response(JSON.stringify({
-    status: 'ok', verified: 'simulator', requestId: JSON.parse(String(init.body)).requestId, value: true,
-  })))
+  http.mockImplementationOnce(
+    async (_url, init) =>
+      new Response(
+        JSON.stringify({
+          status: 'ok',
+          verified: 'simulator',
+          requestId: JSON.parse(String(init.body)).requestId,
+          value: true,
+        }),
+      ),
+  )
   await expect(r.apply()).resolves.toMatch(/已执行.*仿真.*关 → 开/)
   await expect(r.apply()).rejects.toThrow(/已处理/)
   expect(http).toHaveBeenCalledTimes(1)
@@ -121,11 +129,54 @@ it.each([{ value: false }, { verified: undefined }, { requestId: 'old' }, { stat
   '回执不匹配时不能宣称完成，也不能自动重试 %o',
   async (override) => {
     const r = await propose(command)
-    http.mockImplementationOnce(async (_url, init) => new Response(JSON.stringify({
-      status: 'ok', verified: 'device', requestId: JSON.parse(String(init.body)).requestId, value: true, ...override,
-    })))
+    http.mockImplementationOnce(
+      async (_url, init) =>
+        new Response(
+          JSON.stringify({
+            status: 'ok',
+            verified: 'device',
+            requestId: JSON.parse(String(init.body)).requestId,
+            value: true,
+            ...override,
+          }),
+        ),
+    )
     await expect(r.apply()).rejects.toThrow(/核实/)
     await expect(r.apply()).rejects.toThrow(/已处理/)
     expect(http).toHaveBeenCalledTimes(1)
   },
 )
+it('新设备缺少快照时在确认前读取一次，有新读数时不能复用旧确认', async () => {
+  useLiveStore.setState({ states: {} })
+  http.mockImplementationOnce(async () => new Response(JSON.stringify([{ ...reading, updatedAt: reading.ts }])))
+  const r = await propose(command)
+  expect(r.details).toContain('关 → 开')
+  expect(http).toHaveBeenCalledTimes(1)
+  expect(String(http.mock.calls[0][0])).toContain('/api/items/lamp/states')
+  useLiveStore.setState({ states: { 'lamp:on': { ...reading, value: true } } })
+  await expect(r.apply()).rejects.toThrow(/状态已变化/)
+  expect(http).toHaveBeenCalledTimes(1)
+})
+it('新增取服务端分配的物品 ID，直接选中并保留实际落点', async () => {
+  const s = {
+    ...scope,
+    types: [...scope.types, { key: 'bed', name: '双人床' }],
+    plan: { ...scope.plan, rooms: [{ hash: 'r1', name: '书房' }] },
+  } as AssistantScope
+  const remember = vi.fn()
+  http.mockImplementationOnce(
+    async () =>
+      new Response(JSON.stringify({ name: '书房床', id: 'new-bed', x: 102, y: 120, rotation: 0, roomName: '书房' }), {
+        status: 201,
+        headers: { 'X-Plan-Revision': 'rev-2' },
+      }),
+  )
+  const r = await editorSession(s, new AbortController().signal, true, remember).edit(
+    { op: 'addItem', name: '书房床', typeKey: 'bed', x: 12, y: 15 },
+    '放张床到书房',
+  )
+  expect(r).toContain('102，120')
+  expect(JSON.parse(String(http.mock.calls[0][1].body))).toMatchObject({ placement: {}, roomHash: 'r1' })
+  expect(s.onApplied).toHaveBeenCalledWith(false, true, 'new-bed')
+  expect(remember).toHaveBeenCalledWith('new-bed', true)
+})

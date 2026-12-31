@@ -30,7 +30,7 @@ var skills = []definition{
 	define("home-check", "离家检查", "离家检查", "check_home", "离家检查 睡前检查 检查全屋 全屋检查 哪些没关 哪些还开 安全检查"),
 	define("observations", "查看状态", "客厅灯现在的亮度是多少？", "read inspect readings", "状态 读数 多少 开着 关着 亮着 有没有 开了吗 关了吗 未关 还开 查一下"),
 	define("controls", "调节设备", "把客厅灯的亮度调到 60%", "switch control", "打开 关闭 调 亮度 开灯 关灯 风速 开启 色温 音量 温度 拉开 拉上 关掉 熄灭"),
-	define("layout", "编辑户型", "画一个 5 米乘 4 米的客厅，放一张茶几和一盏桌灯", "edit layout move", "画 户型 墙 房间 门窗 放在 摆放 移动 挪 拉伸 旋转 改名 命名 删除 撤销 撤回 导入 对齐"),
+	define("layout", "编辑户型", "画一个 5 米乘 4 米的客厅，放一张茶几和一盏桌灯", "edit layout move", "画 户型 墙 房间 门窗 放在 放张 放一张 放到 摆放 布置 移动 挪 拉伸 旋转 改名 命名 删除 撤销 撤回 导入 对齐"),
 	define("routines", "定时流程", "每天 17:00 回家，先开灯再开加湿器", "routine list_routines", "定时 每天 每日 每周 工作日 周末 到家 回家 流程 预约 自动 任务 明天 分钟后"),
 	define("memory", "记忆与提醒", "每天晚上九点提醒我检查厨房电器", "remember remind note", "记住 记得 记忆 提醒 记下 备注 偏好 习惯 通知我"),
 }
@@ -54,9 +54,13 @@ func define(name, title, example, tools, terms string) definition {
 // Turn captures the tools already authorized by the host. Even an explicit
 // $skill in user input cannot add a missing tool to this snapshot.
 type Turn struct {
-	tools    []string
-	prompt   string
-	explicit string
+	tools        []string
+	prompt       string
+	explicit     string
+	focusItem    int
+	resumeLayout bool
+	spatial      bool
+	explaining   bool
 }
 
 func New(tools []string, prompt string) Turn {
@@ -109,6 +113,10 @@ func (t Turn) Catalog() []Entry {
 // choices win. Limit additional guidance per turn regardless of prompt length.
 func (t Turn) Instructions() string {
 	var b strings.Builder
+	if t.focusItem > 0 {
+		b.WriteString(focusGuide(t.focusItem))
+	}
+	spatial := t.spatial
 	count := 0
 	for _, s := range skills {
 		if !slices.ContainsFunc(s.Tools, t.Allows) {
@@ -118,17 +126,24 @@ func (t Turn) Instructions() string {
 			if t.explicit != "$"+s.Name {
 				continue
 			}
-		} else if !slices.ContainsFunc(s.terms, func(k string) bool { return strings.Contains(t.prompt, k) }) {
+		} else if !(s.Name == "layout" && t.resumeLayout) && !s.matches(t.prompt) {
 			continue
 		}
-		if b.Len() == 0 {
+		if count == 0 {
 			b.WriteString("\n本轮技能指引。仅限本轮明确提供的工具，未提供的工具不可调用。")
 		}
 		b.WriteString("\n[" + s.Name + "] " + s.body)
+		spatial = spatial || s.Name == "layout"
 		count++
 		if count == 3 {
 			break
 		}
+	}
+	if spatial {
+		b.WriteString(spatialGuide)
+	}
+	if t.explaining {
+		b.WriteString(feedbackGuide)
 	}
 	return b.String()
 }

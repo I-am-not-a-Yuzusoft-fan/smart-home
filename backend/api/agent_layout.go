@@ -139,6 +139,9 @@ func (a *agentRequest) prepareLayout(plan agentPlan) (*agentLayout, error) {
 	names := map[string]bool{}
 	var keys []string
 	for _, i := range plan.Items {
+		if mijiaIdentityType(i.Type) {
+			return nil, agentInvalid(identityRequiresScan)
+		}
 		if !validLabel(i.Name, 48) || !validLabel(i.Type, 64) || strings.Contains(i.Type, ":") || names[i.Name] || math.Abs(i.X) > 5500 || math.Abs(i.Y) > 5500 || math.Abs(i.Rotation) > 360 ||
 			(i.Room != "" && !validLabel(i.Room, 24)) || len(i.Hash) > 64 {
 			return nil, agentInvalid("请检查物品名称、类型、坐标和重名项。")
@@ -228,7 +231,7 @@ func (a *agentRequest) prepareLayout(plan agentPlan) (*agentLayout, error) {
 // Append reads the actual wall IDs from this home under its layout lock.
 // Clients cannot specify which existing wall or room a new object belongs to.
 func (l *agentLayout) existing(a *agentRequest) error {
-	rows, err := a.tx.Query(a.ctx, `SELECT w.id,x.x,x.y,y.x,y.y,w.arc_extent FROM wall w
+	rows, err := a.tx.Query(a.ctx, `SELECT w.id,x.x,x.y,y.x,y.y,w.arc_extent,w.thickness FROM wall w
  JOIN corner x ON x.id=w.a AND x.household_id=w.household_id JOIN corner y ON y.id=w.b AND y.household_id=w.household_id
  WHERE w.household_id=$1 ORDER BY w.id LIMIT 161`, a.home)
 	if err != nil {
@@ -248,7 +251,7 @@ func (l *agentLayout) existing(a *agentRequest) error {
 	}
 	for rows.Next() {
 		var w PlanWall
-		if err = rows.Scan(&w.ID, &w.AX, &w.AY, &w.BX, &w.BY, &w.ArcExtent); err != nil {
+		if err = rows.Scan(&w.ID, &w.AX, &w.AY, &w.BX, &w.BY, &w.ArcExtent, &w.Thickness); err != nil {
 			return err
 		}
 		if w.ArcExtent != 0 || len(l.lines) >= 160 {

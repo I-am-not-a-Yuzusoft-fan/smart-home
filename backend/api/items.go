@@ -83,6 +83,15 @@ func (s *Server) CreateItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, msg)
 		return
 	}
+	editor := r.Header.Get("X-Agent-Editor") == "1"
+	if mijiaIdentityType(body.TypeKey) {
+		writeError(w, 400, gen.VALIDATIONFAILED, identityRequiresScan)
+		return
+	}
+	if body.Placement != nil && (!editor || body.WallId != nil) {
+		writeError(w, 400, gen.VALIDATIONFAILED, "自动摆放仅用于助手在画布内放置非挂墙物品。")
+		return
+	}
 	typ, err := s.itemTypes.GetItemType(r.Context(), body.TypeKey)
 	if err != nil {
 		if errors.Is(err, ErrItemTypeNotFound) {
@@ -111,6 +120,10 @@ func (s *Server) CreateItem(w http.ResponseWriter, r *http.Request) {
 	}
 	var wallID *uuid.UUID
 	var wallOffset *float64
+	if editor && typ.Mount != "wall" && body.WallId != nil {
+		writeError(w, 400, gen.VALIDATIONFAILED, "落地物品靠墙摆放时仍需保留地面占地。")
+		return
+	}
 	if body.WallId != nil {
 		wall, err := s.plan.GetWall(r.Context(), *body.WallId)
 		if err != nil {
@@ -159,6 +172,19 @@ func (s *Server) CreateItem(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "attrs 必须是 JSON 对象")
 		return
+	}
+	if editor && wallID == nil {
+		p := s.editorScene(w, r)
+		if p == nil {
+			return
+		}
+		m := furnitureMove{ID: uuid.New(), Name: body.Name, TypeKey: body.TypeKey, FromX: placeX, FromY: placeY, Rotation: placeRot,
+			box: placedBox{Name: body.Name, Mount: typ.Mount, X: placeX, Y: placeY, Width: typ.DefaultWidth, Depth: typ.DefaultDepth, RotDeg: placeRot}}
+		placeX, placeY, roomHash, err = p.addPosition(m, body)
+		if err != nil {
+			explainPlacement(w, err)
+			return
+		}
 	}
 	item, err := s.items.CreateItem(r.Context(), itemstore.ItemCreate{
 		TypeKey:    typ.Key,
@@ -214,6 +240,10 @@ func (s *Server) UpdateItem(w http.ResponseWriter, r *http.Request, id openapi_t
 		return
 	}
 	update := itemstore.ItemUpdate{ID: itemID}
+	if mijiaIdentityType(existing.TypeKey) && (body.Attrs != nil || body.Status != nil) {
+		writeError(w, 400, gen.VALIDATIONFAILED, "扫码传感器的身份和在线状态不能手动写入。")
+		return
+	}
 	if body.Name != nil {
 		name := strings.TrimSpace(*body.Name)
 		if name == "" || utf8.RuneCountInString(name) > 64 {
@@ -361,6 +391,37 @@ func (s *Server) UpdateItem(w http.ResponseWriter, r *http.Request, id openapi_t
 		update.X, update.Y, update.Rotation = x, y, rotation
 	}
 
+	if r.Header.Get("X-Agent-Editor") == "1" && (update.PositionSet || update.RoomSet || update.WallSet) {
+		p := s.editorScene(w, r)
+		if p == nil {
+			return
+		}
+		m, found := p.item(itemID)
+		if !found {
+			explainPlacement(w, agentMissing())
+			return
+		}
+		if m.box.Mount != "wall" {
+			if update.WallSet {
+				explainPlacement(w, agentInvalid("不能把落地物品变为挂墙设备。"))
+				return
+			}
+			x, y := m.FromX, m.FromY
+			if update.PositionSet {
+				x, y = update.X, update.Y
+				m.Rotation, m.box.RotDeg = update.Rotation, update.Rotation
+			}
+			hash, problem := p.checkLanding(m, x, y, body.RoomHash)
+			if problem != nil {
+				explainPlacement(w, problem)
+				return
+			}
+			update.RoomSet, update.RoomHash = true, ""
+			if hash != nil {
+				update.RoomHash = *hash
+			}
+		}
+	}
 	updated, err := s.items.UpdateItem(r.Context(), update)
 	if err != nil {
 		if writeBindingConflict(w, err) {

@@ -1104,6 +1104,40 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /api/mijia/placements:
+    post:
+      operationId: createMijiaPlacement
+      summary: 管理员从本人扫码结果选择一台设备，验证身份和落点后在当前家庭创建物品
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [sessionId, deviceId, name, x, y]
+              properties:
+                sessionId: { type: string }
+                deviceId: { type: string }
+                ip: { type: string }
+                name: { type: string, minLength: 1, maxLength: 64 }
+                x: { type: number, format: double, minimum: 0, maximum: 5000 }
+                y: { type: number, format: double, minimum: 0, maximum: 5000 }
+                rotation: { type: number, format: double }
+                wallId: { type: string, format: uuid }
+                wallOffset: { type: number, format: double, minimum: 0 }
+                roomHash: { type: string }
+      responses:
+        "201":
+          description: 返回 item、非敏感的 binding 和 probe，身份关联设备无遥测且 probe.ok 为 false
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: 画布已变更或物理设备已被绑定
   /api/mijia/qr-sessions:
     post:
       operationId: createMijiaQRSession
@@ -1121,6 +1155,22 @@ paths:
           description: 米家云扫码服务暂不可用
 
   /api/mijia/qr-sessions/{sessionId}:
+    delete:
+      operationId: cancelMijiaQRSession
+      summary: 管理员取消自己发起的扫码并释放临时授权，重复取消安全
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: 该账号没有剩余的对应扫码会话
+        "401":
+          $ref: "#/components/responses/Unauthenticated"
+        "403":
+          $ref: "#/components/responses/Forbidden"
     get:
       operationId: getMijiaQRSession
       summary: 轮询米家扫码登录状态与脱敏设备列表（仅会话发起管理员可访问，不返回 token）
@@ -1310,6 +1360,10 @@ paths:
                 shareDevices: { type: boolean, default: false }
                 canvas: { $ref: '#/components/schemas/EditorCanvas' }
                 fullEditor: { type: boolean, default: false, description: 管理员在当前对话中授权全程 AI 编辑本家庭画布 }
+                canvasImage: { type: string, maxLength: 184320, description: 仅本轮只读复核使用的 JPEG 缩略图，Base64 编码且不含 URL 前缀 }
+                canvasImageConsent: { type: boolean, default: false, description: 用户预览并明确同意本次发送画布缩略图 }
+                focusItem: { type: integer, minimum: 1, description: 本轮画布中正在讨论的物品序号，仅作为指代线索 }
+                toolFeedback: { type: string, minLength: 1, maxLength: 400, description: 已确认未执行的工具结果，本轮只能生成文字解释 }
                 expectedPersonal: { type: boolean }
                 history:
                   type: array
@@ -1472,6 +1526,7 @@ components:
       type: object
       required: [model, configured, personal, provider, vision]
       properties:
+        chatScope: { type: string, description: 登录会话专属的非凭据标识，仅用于隔离当前标签页的聊天记录 }
         provider: { type: string }
         vision: { type: boolean }
         visionModels:
@@ -1604,6 +1659,7 @@ components:
       type: object
       required: [id, username, displayName, role]
       properties:
+        mijiaAvailable: { type: boolean, description: 只给管理员返回该部署是否启用米家扫码，不代表设备在线 }
         id:
           type: string
           format: uuid
@@ -1838,6 +1894,8 @@ components:
               key: { type: string }
               name: { type: string }
               mount: { type: string }
+              width: { type: number, format: double }
+              depth: { type: number, format: double }
               writable:
                 type: array
                 items: { type: string }
@@ -1897,6 +1955,7 @@ components:
               x: { type: number, format: double }
               y: { type: number, format: double }
               key: { type: string }
+              link: { type: string, enum: [unpaired, paired, identity], description: 仅表示米家绑定情况或只读身份，不表示当前在线 }
               wall: { type: integer }
               wallOffset: { type: number, format: double }
               rotation: { type: number, format: double }
@@ -2349,6 +2408,15 @@ components:
       required: [typeKey, name, x, y]
       additionalProperties: false
       properties:
+        placement:
+          type: object
+          description: 经授权的智能助手在指定房间或参照物附近寻找空位，不能与挂墙定位混用
+          additionalProperties: false
+          properties:
+            nearId: { type: string, format: uuid }
+            ontoId: { type: string, format: uuid }
+            relation: { type: string, maxLength: 16 }
+            againstWall: { type: boolean }
         typeKey:
           type: string
         name:

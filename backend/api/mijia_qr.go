@@ -8,10 +8,10 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/api/gen"
-	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/control"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device/mijialan"
 	itemstore "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 )
@@ -69,6 +69,8 @@ func writeQRSessionError(w http.ResponseWriter, err error, fallback string) {
 		writeError(w, http.StatusNotFound, gen.NOTFOUND, err.Error())
 	case errors.Is(err, mijialan.ErrQRSessionForbidden):
 		writeError(w, http.StatusForbidden, gen.FORBIDDEN, err.Error())
+	case errors.Is(err, mijialan.ErrQRSessionBusy):
+		writeError(w, http.StatusConflict, gen.CONFLICT, err.Error())
 	case errors.Is(err, mijialan.ErrQRSessionNotReady), errors.Is(err, mijialan.ErrQRDeviceNotFound):
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, err.Error())
 	default:
@@ -94,7 +96,20 @@ func (s *Server) GetMijiaQRSession(w http.ResponseWriter, r *http.Request, sessi
 	writeJSON(w, http.StatusOK, snap)
 }
 
-// BindMijiaItem 消费扫码选中的单台米家设备：先校验并落库非敏感 binding、再写入单设备 token、销毁内存会话并自动探测。
+// CancelMijiaQRSession is idempotent and does not indicate whether another
+// administrator is currently scanning. It cannot undo a committed binding.
+func (s *Server) CancelMijiaQRSession(w http.ResponseWriter, r *http.Request, sessionId string) {
+	if !requireAdmin(w, r) {
+		return
+	}
+	if s.mijiaQR != nil {
+		acct, _ := AccountFrom(r.Context())
+		s.mijiaQR.DeleteSession(sessionId, acct.ID.String())
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// BindMijiaItem updates an existing lamp through the same transaction as a new placement.
 func (s *Server) BindMijiaItem(w http.ResponseWriter, r *http.Request, id openapi_types.UUID) {
 	if !requireAdmin(w, r) {
 		return
@@ -125,93 +140,54 @@ func (s *Server) BindMijiaItem(w http.ResponseWriter, r *http.Request, id openap
 	}
 
 	acct, _ := AccountFrom(r.Context())
-	chosen, err := s.mijiaQR.PeekDevice(body.SessionID, acct.ID.String(), body.DeviceID)
+	chosen, finish, err := s.mijiaQR.AcquireDevice(body.SessionID, acct.ID.String(), body.DeviceID)
 	if err != nil {
 		writeQRSessionError(w, err, "读取扫码设备失败")
 		return
 	}
+	defer finish(false)
 
-	ip := chosen.IP
-	if body.IP != "" {
-		ip = body.IP
-	}
-	if chosen.Model == "" || chosen.DeviceID == "" || ip == "" || chosen.Token == "" {
-		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "所选设备缺少型号、局域网 IP 或 token，无法绑定")
+	// Only the model held by the owner's live QR session can establish
+	// compatibility. The device name and any client-side profile are untrusted.
+	profile := chosen.Profile()
+	if !profile.Bindable {
+		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, profile.Reason)
 		return
 	}
-
-	// 先更新数据库非敏感 binding，失败时不写 token 也不销毁会话，避免产生孤立 token 或迫使重新扫码。
-	existing, err := s.items.GetItem(r.Context(), uuid.UUID(id))
+	if profile.BindingMode != "control" {
+		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "此设备仅支持身份关联，不能绑定到米家智能台灯。")
+		return
+	}
+	ctx := r.Context()
+	home := itemstore.HouseholdFrom(ctx)
+	binding, err := (mijiaPlacementInput{IP: body.IP}).binding(home, chosen)
 	if err != nil {
-		writeError(w, http.StatusNotFound, gen.NOTFOUND, "物品不存在")
+		explainPlacement(w, err)
 		return
 	}
-	attrsMap := make(map[string]any)
-	if len(existing.Attrs) > 0 {
-		_ = json.Unmarshal(existing.Attrs, &attrsMap)
-	}
-	hhID := itemstore.HouseholdFrom(r.Context()).String()
-	binding := map[string]string{
-		"model":       chosen.Model,
-		"deviceId":    chosen.DeviceID,
-		"ip":          ip,
-		"householdId": hhID,
-	}
-	attrsMap[control.BindingAttrsKey] = binding
-	attrsJSON, err := json.Marshal(attrsMap)
+	attrs, err := json.Marshal(binding)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "序列化绑定属性失败")
+		writeError(w, 500, gen.INTERNAL, "无法保存扫码信息。")
 		return
 	}
-	if _, err := s.items.UpdateItem(r.Context(), itemstore.ItemUpdate{
-		ID:       existing.ID,
-		AttrsSet: true,
-		Attrs:    attrsJSON,
-	}); err != nil {
-		if writeBindingConflict(w, err) {
-			return
+	err = s.withScannedDevice(ctx, acct, body.SessionID, chosen, func(tx pgx.Tx) error {
+		// Merge the binding into the locked, live attributes. Do not replace
+		// attributes from a snapshot taken before waiting for this writer.
+		tag, err := tx.Exec(ctx, `UPDATE item SET attrs=jsonb_set(attrs,'{binding}',$1::jsonb),updated_at=now()
+            WHERE id=$2 AND household_id=$3 AND type_key=$4 AND jsonb_typeof(attrs)='object'`,
+			attrs, uuid.UUID(id), home, profile.TypeKey)
+		if err != nil {
+			return err
 		}
-		s.log.ErrorContext(r.Context(), "更新米家绑定属性失败", "err", err)
-		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "保存设备绑定失败")
-		return
-	}
-
-	credKey := mijialan.ScopedCredentialKey(hhID, chosen.DeviceID)
-	// 只合并写入选中设备的 32 位十六进制 token 到按家庭隔离的凭据存储（不记日志）。
-	if err := s.mijiaTokens.SetToken(credKey, chosen.Token); err != nil {
-		s.log.ErrorContext(r.Context(), "写入本地米家凭据文件失败", "err", err)
-		writeError(w, http.StatusInternalServerError, gen.INTERNAL, "保存本地设备凭据失败")
-		return
-	}
-	// 若启用了米家云控存储，同时保存该设备对应的云端 RPC 会话（按家庭隔离、不返回前端）。
-	if s.mijiaCloudSessions != nil {
-		if cloudSess, ok := s.mijiaQR.PeekCloudSession(body.SessionID, acct.ID.String()); ok {
-			if err := s.mijiaCloudSessions.SetSession(credKey, cloudSess); err != nil {
-				s.log.WarnContext(r.Context(), "保存米家云控会话失败", "err", err)
-			}
+		if tag.RowsAffected() != 1 {
+			return &agentError{409, gen.CONFLICT, "物品或设备类型已变化，未绑定。请重新读取画布。"}
 		}
-	}
-	// 落盘成功后立即销毁内存中的小米云会话。
-	s.mijiaQR.DeleteSession(body.SessionID, acct.ID.String())
-
-	// 自动触发一次真实连接探测
-	probeOut := probeResponse{OK: false, Code: "INTERNAL", Message: "当前设备层不支持连接探测"}
-	if prober, ok := s.commands.(ItemProber); ok {
-		bindingAny := map[string]any{
-			"model":       binding["model"],
-			"deviceId":    binding["deviceId"],
-			"ip":          binding["ip"],
-			"householdId": hhID,
-		}
-		if outcome, probeErr := prober.Probe(r.Context(), driver, bindingAny); probeErr == nil {
-			probeOut = probeResponse{OK: outcome.OK, Code: outcome.Code, Message: outcome.Message}
-		} else {
-			probeOut = probeResponse{OK: false, Code: "DEVICE_UNAVAILABLE", Message: "已保存绑定，但自动探测未通过"}
-		}
-	}
-
-	writeJSON(w, http.StatusOK, bindMijiaResponse{
-		Binding: binding,
-		Probe:   probeOut,
+		return nil
 	})
+	if err != nil {
+		writeScannedDeviceError(w, err)
+		return
+	}
+	finish(true)
+	writeJSON(w, http.StatusOK, bindMijiaResponse{Binding: binding, Probe: s.probePlacedLamp(ctx, binding)})
 }

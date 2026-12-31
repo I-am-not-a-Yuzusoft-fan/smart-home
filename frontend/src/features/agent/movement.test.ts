@@ -56,3 +56,47 @@ describe('家具移动', () => {
     expect(moveCommand('把台灯移到茶几上', targets)).toEqual({ itemId: 'lamp', ontoId: 'desk', dx: 0, dy: 0 })
   })
 })
+describe('口语、方向与补充', () => {
+  it.each([
+    ['请帮我把茶几往右挪二十公分', 20, 0],
+    ['茶几往上移半米', 0, -50],
+    ['茶几左移一米半', -150, 0],
+    ['茶几向下移动两米', 0, 200],
+    ['茶几往右一米二', 120, 0],
+    ['茶几往左移 一点五 米', -150, 0],
+    ['茶几向右移动十二点五厘米', 12.5, 0],
+    ['茶几往前挪 10 厘米', 0, -10],
+    ['茶几后退10厘米', 0, 10],
+  ] as const)('换算 %s', (q, dx, dy) => {
+    expect(moveCommand(q, targets)).toEqual({ itemId: 'desk', dx, dy })
+    expect(() => verifyModelMove(q, targets, 'lamp', { itemId: 'desk', dx, dy })).not.toThrow()
+    expect(() => verifyModelMove(q, targets, 'lamp', { itemId: 'desk', dx: -dx, dy: -dy })).toThrow()
+  })
+  it('小幅移动不能被扩大成大幅移动或方向反转', () => {
+    const q = '茶几往右挪一点'
+    expect(() => verifyModelMove(q, targets, undefined, { itemId: 'desk', dx: 12, dy: 0 })).not.toThrow()
+    for (const n of [-8, 500])
+      expect(() => verifyModelMove(q, targets, undefined, { itemId: 'desk', dx: n, dy: 0 })).toThrow()
+    expect(() => verifyModelMove('茶几往右挪一点', targets, 'desk', { itemId: 'desk', dx: 0, dy: 15 })).toThrow()
+  })
+  it('重复名称要按房间核实，用户明确说的物品优先于默认选中', () => {
+    const other = [...targets, { id: 'desk2', name: '茶几', room: '阳台', typeKey: 'table' }]
+    const m = { itemId: 'desk', dx: 20, dy: 0 }
+    expect(() => verifyModelMove('把客厅的茶几移到右边一点', other, 'lamp', m)).not.toThrow()
+    expect(() => verifyModelMove('把阳台的茶几移到右边一点', other, 'lamp', m)).toThrow()
+    expect(() => verifyModelMove('茶几往右移动一点', other, 'lamp', m)).toThrow()
+    expect(() => verifyModelMove('把这个茶几向右移动20厘米', targets, 'lamp', m)).not.toThrow()
+  })
+  it.each([
+    '先别把茶几往右挪一点',
+    '茶几往右移一点怎么样',
+    '茶几能不能移一下',
+    '你上一轮挪了多少',
+    '把茶几往右移动20厘米吗',
+    '先不移动了',
+    '只是讨论一下移动茶几',
+    '茶几',
+  ])('没有移动意图 %s', (q) => {
+    expect(() => verifyModelMove(q, targets, undefined, { itemId: 'desk', dx: 20, dy: 0 })).toThrow()
+  })
+})

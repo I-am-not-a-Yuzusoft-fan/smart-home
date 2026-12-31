@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -258,27 +259,45 @@ func (s *Server) ProbeButler(w http.ResponseWriter, r *http.Request, params gen.
 }
 
 type butlerParseRequest struct {
-	FullEditor       bool              `json:"fullEditor,omitempty"`
-	Canvas           *gen.EditorCanvas `json:"canvas,omitempty"`
-	Direct           bool              `json:"direct,omitempty"`
-	ShareDevices     bool              `json:"shareDevices,omitempty"`
-	ExpectedPersonal *bool             `json:"expectedPersonal,omitempty"`
-	History          []policy.ChatTurn `json:"history,omitempty"`
-	Utterance        string            `json:"utterance"`
-	ConversationID   string            `json:"conversationId"`
-	ExpectedProvider string            `json:"expectedProvider,omitempty"`
-	ExpectedModel    string            `json:"expectedModel,omitempty"`
-	AllowExternalLLM bool              `json:"allowExternalLLM,omitempty"`
-	ForceFallback    bool              `json:"forceFallback,omitempty"`
-	ClarifyItemID    string            `json:"clarifyItemId,omitempty"`
+	FocusItem          int               `json:"focusItem,omitempty"`
+	ToolFeedback       string            `json:"toolFeedback,omitempty"`
+	CanvasImage        string            `json:"canvasImage,omitempty"`
+	CanvasImageConsent bool              `json:"canvasImageConsent,omitempty"`
+	FullEditor         bool              `json:"fullEditor,omitempty"`
+	Canvas             *gen.EditorCanvas `json:"canvas,omitempty"`
+	Direct             bool              `json:"direct,omitempty"`
+	ShareDevices       bool              `json:"shareDevices,omitempty"`
+	ExpectedPersonal   *bool             `json:"expectedPersonal,omitempty"`
+	History            []policy.ChatTurn `json:"history,omitempty"`
+	Utterance          string            `json:"utterance"`
+	ConversationID     string            `json:"conversationId"`
+	ExpectedProvider   string            `json:"expectedProvider,omitempty"`
+	ExpectedModel      string            `json:"expectedModel,omitempty"`
+	AllowExternalLLM   bool              `json:"allowExternalLLM,omitempty"`
+	ForceFallback      bool              `json:"forceFallback,omitempty"`
+	ClarifyItemID      string            `json:"clarifyItemId,omitempty"`
 }
 
 // ParseButler 解析当前自然语言输入并完成本地白名单校验、指代消解、歧义反问与高危判定。
 // 直聊单独分流。普通指令逐句授权，澄清与受限账号仅在本服务解析。
 func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 	var req butlerParseRequest
-	// A canvas may be 40 KiB. Four chat turns and the current prompt also share this budget.
-	if !decodeBoundedJSON(w, r, &req, 128<<10) {
+	// The optional, separately consented JPEG can use at most 180 KiB.
+	const maxBody = 320 << 10
+	reader := &io.LimitedReader{R: r.Body, N: maxBody + 1}
+	r.Body = struct {
+		io.Reader
+		io.Closer
+	}{reader, r.Body}
+	if !decodeButlerParse(w, r, &req, maxBody) {
+		return
+	}
+	if (maxBody+1-reader.N)-int64(len(req.CanvasImage)) > 128<<10 {
+		writeError(w, http.StatusRequestEntityTooLarge, gen.VALIDATIONFAILED, "请求内容过大，请减少附带内容后再试。")
+		return
+	}
+	if (req.CanvasImage != "") != req.CanvasImageConsent || req.CanvasImageConsent && (!req.Direct || !req.FullEditor || len(req.CanvasImage) > 180<<10) {
+		writeError(w, 403, gen.FORBIDDEN, "需要单独确认这次画布复核，未发送图片。")
 		return
 	}
 	utterance := strings.TrimSpace(req.Utterance)
@@ -296,7 +315,7 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, gen.UNAUTHENTICATED, "未登录")
 		return
 	}
-	if req.FullEditor && (req.Canvas == nil || !req.ShareDevices) {
+	if req.FullEditor && (req.Canvas == nil || !req.ShareDevices) || (req.FocusItem != 0 || req.ToolFeedback != "") && !req.FullEditor {
 		writeError(w, 403, gen.FORBIDDEN, "本次请求缺少完整的画布授权。")
 		return
 	}
@@ -306,6 +325,10 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 	}
 	if !validCanvas(req.Canvas) {
 		writeError(w, 400, gen.VALIDATIONFAILED, "画布无效或过大，请取消共享后重试。")
+		return
+	}
+	if req.FocusItem != 0 && (req.Canvas.Items == nil || req.FocusItem > len(*req.Canvas.Items)) {
+		writeError(w, 400, gen.VALIDATIONFAILED, "当前画布没有对应的焦点物品。")
 		return
 	}
 	userID := uuid.UUID(acct.ID)

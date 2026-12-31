@@ -27,6 +27,8 @@ import { useLiveStore } from '../store/liveState.ts'
 import CapabilityForm, { type CapabilityValues } from './CapabilityForm.tsx'
 import HomekitBindingDialog from './HomekitBindingDialog.tsx'
 import MijiaBindingDialog from './MijiaBindingDialog.tsx'
+import { isMijiaSensor } from '../features/device/mijiaIdentity.ts'
+import { MIJIA_UNAVAILABLE } from '../features/device/mijiaQr.ts'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -158,6 +160,8 @@ export default function ItemInspector({
 
   const namedRooms = rooms.filter((room) => room.name)
   const mijia = isMijiaType(type)
+  const mijiaDisabled = mijia && user.mijiaAvailable === false
+  const identityOnly = isMijiaSensor(item.typeKey)
   const homekit = isHomekitType(type)
   const ready = deviceReady(item, type)
   const summary = stampedSummary(type, liveValues, updatedAtOf, nowMs)
@@ -166,7 +170,7 @@ export default function ItemInspector({
   const grant = user.policy?.grants?.find((g) => g.itemId === item.id)
   const writableCaps = (type?.capabilities ?? []).filter((c) => c.writable && canWrite(user, item, c.key, nowMs))
   const contextName = (item.roomName || '未分配房间') + ' ' + item.name
-  const validControls = liveConnected && !pending
+  const validControls = liveConnected && !pending && !mijiaDisabled
   const confirmedValue = (key: string) => liveValues[key]
   const reading = (key: string) => ({ value: confirmedValue(key), ts: updatedAtOf(key) })
   const draftValues: CapabilityValues = Object.fromEntries(writableCaps
@@ -394,17 +398,22 @@ export default function ItemInspector({
             <h3 className="text-xs font-semibold text-text-secondary">设备接入</h3>
             <Badge variant={ready ? 'success' : 'warning'}>{ready ? '已绑定' : '未接入'}</Badge>
           </div>
-          {ready ? (
+          {mijia && type?.key === 'mijia_desk_lamp' && (
+            <p className="text-xs leading-relaxed text-text-secondary">台灯用于局部照明，可放在地面、书桌或茶几上。</p>
+          )}
+          {mijiaDisabled ? (
+            <p role="status" className="text-xs leading-relaxed text-text-secondary">{MIJIA_UNAVAILABLE}</p>
+          ) : ready ? (
             <p className="break-all text-[11px] leading-relaxed text-text-muted">
               {homekit
                 ? `${homekitBinding.name || homekitBinding.accessoryId || 'HomeKit 配件'} · IP ${homekitBinding.ip}`
-                : `型号 ${binding.model} · device ${binding.deviceId} · IP ${binding.ip}`}
+                : `型号 ${binding.model} · 设备尾号 ${binding.deviceId.slice(-4)}`}
             </p>
           ) : (
             <p className="text-[11px] leading-relaxed text-text-muted">
               {homekit
                 ? '填写配件 IP 与一次性设置码完成配对后才能控制这盏灯。设置码不会保存。'
-                : '填写型号、device ID 与 IP 并测试连接后才能控制这盏灯。token 由本地未入库配置提供。'}
+                : '用米家 App 扫码，核对型号和摆放方式后绑定。'}
             </p>
           )}
           <Button
@@ -412,22 +421,29 @@ export default function ItemInspector({
             size="xs"
             onClick={() => (homekit ? setHomekitBindingOpen(true) : setBindingOpen(true))}
           >
-            {ready ? '编辑绑定' : '填写绑定'}
+            {mijiaDisabled ? '查看接入说明' : ready ? '编辑绑定' : '填写绑定'}
           </Button>
         </section>
       ) : null}
 
-      {item.kind === 'device' && (mijia || homekit) && !ready && !isAdmin ? (
+      {item.kind === 'device' && (mijia || homekit) && (!ready || mijiaDisabled) && !isAdmin ? (
         <div
           role="status"
           className="rounded-[var(--radius-sm)] border border-status-warning/30 bg-status-warning-soft px-2.5 py-1.5 text-[11px] text-status-warning"
         >
-          未接入：请联系管理员完成设备绑定后再控制。
+          {mijiaDisabled ? MIJIA_UNAVAILABLE : '未接入，请联系管理员完成设备绑定后再控制。'}
         </div>
       ) : null}
 
       {/* 设备控制区（运行模式下放在最顶部） */}
-      {item.kind === 'device' && type && ready ? (
+      {identityOnly && (
+        <section className="space-y-1.5 rounded-md border border-border-default bg-bg-subtle/40 p-3 text-xs text-text-secondary">
+          <h3 className="font-medium text-text-primary">米家传感器 · 已关联身份</h3>
+          {isAdmin && binding.model && <p className="break-all">型号 {binding.model}</p>}
+          <p>{type?.mount === 'wall' ? '沿墙面安装' : '地面或桌面摆放'}，目前没有接入实时读数。</p>
+        </section>
+      )}
+      {item.kind === 'device' && type && ready && !identityOnly && !mijiaDisabled ? (
         <section className="space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-xs font-semibold text-text-secondary">实时控制与状态</h3>
@@ -699,6 +715,8 @@ export default function ItemInspector({
       ) : null}
 
       <MijiaBindingDialog
+        mijiaAvailable={user.mijiaAvailable}
+        type={type}
         onBound={onBound}
         item={bindingOpen ? item : null}
         onClose={() => setBindingOpen(false)}

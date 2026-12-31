@@ -119,7 +119,7 @@ func TestDuplicateLegacyBindingsAreQuarantinedWithoutPickingAWinner(t *testing.T
 	pool := openTestPool(t)
 	a, b := addHome(t, pool), addHome(t, pool)
 	// This test's disposable schema models the pre-migration catalog.
-	if _, err := pool.Exec(a.ctx, "DROP INDEX IF EXISTS physical_target_owner"); err != nil {
+	if _, err := pool.Exec(a.ctx, "DROP INDEX IF EXISTS physical_target_owner, mijia_link_owner"); err != nil {
 		t.Fatal(err)
 	}
 	ids := []uuid.UUID{uuid.New(), uuid.New()}
@@ -133,9 +133,15 @@ func TestDuplicateLegacyBindingsAreQuarantinedWithoutPickingAWinner(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
+	identity, err := os.ReadFile(filepath.Join("..", "..", "sql", "0025_mijia_identity.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for range 2 {
-		if _, err = pool.Exec(a.ctx, string(sql)); err != nil {
-			t.Fatal(err)
+		for _, migration := range [][]byte{sql, identity} {
+			if _, err = pool.Exec(a.ctx, string(migration)); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	driver := &countingAdapter{}

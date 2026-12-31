@@ -77,7 +77,11 @@ func (s *Server) TransformSelection(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, gen.INTERNAL, "当前存储不支持批量编辑")
 		return
 	}
-	result, err := repo.transformSelection(r.Context(), b)
+	ctx := r.Context()
+	if r.Header.Get("X-Agent-Editor") == "1" {
+		ctx = context.WithValue(ctx, checkEditorSelection{}, true)
+	}
+	result, err := repo.transformSelection(ctx, b)
 	if writeBindingConflict(w, err) {
 		return
 	}
@@ -162,6 +166,11 @@ func (p *PGPlan) transformSelection(ctx context.Context, b gen.TransformSelectio
 			}
 			if err := transformItems(ctx, tx, q, b, walls, &out); err != nil {
 				return err
+			}
+			if len(out.ItemIds) > 0 && ctx.Value(checkEditorSelection{}) == true {
+				if err := checkSelectionSpace(ctx, tx, out.ItemIds); err != nil {
+					return err
+				}
 			}
 		}
 		if len(b.WallIds) > 0 {
@@ -416,6 +425,9 @@ func transformItems(ctx context.Context, tx pgx.Tx, q *storegen.Queries, b gen.T
 			return err
 		}
 		var mount *uuid.UUID
+		if b.Action == gen.Copy && mijiaIdentityType(item.TypeKey) {
+			return selectionError(identityRequiresScan)
+		}
 		if item.WallID.Valid {
 			wall, ok := walls[apiUUID(item.WallID)]
 			if !ok {

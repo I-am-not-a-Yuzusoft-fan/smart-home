@@ -17,7 +17,7 @@ func writeBindingConflict(w http.ResponseWriter, err error) bool {
 		return false
 	}
 	switch {
-	case pg.Code == "23505" && pg.ConstraintName == "physical_target_owner":
+	case pg.Code == "23505" && (pg.ConstraintName == "physical_target_owner" || pg.ConstraintName == "mijia_link_owner"):
 		writeError(w, http.StatusConflict, gen.CONFLICT, "该实体设备已有绑定。请管理员核实归属，解除原绑定后再重新绑定。")
 	case pg.Code == "55P03" && pg.ConstraintName == "physical_binding_busy":
 		writeError(w, http.StatusConflict, gen.CONFLICT, "设备正在执行或采样，请等待完成后再删除或变更绑定。")

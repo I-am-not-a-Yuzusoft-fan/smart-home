@@ -83,6 +83,14 @@ func (s *Server) readiness(w http.ResponseWriter, r *http.Request) {
             AND to_regclass('request_window') IS NOT NULL
             AND EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='room_name'::regclass AND attname='boundary_wall_ids'
                 AND atttypid='uuid[]'::regtype AND NOT attisdropped)
+            AND EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='item_type'::regclass AND attname='mijia_identity'
+                AND atttypid='boolean'::regtype AND attnotnull AND NOT attisdropped)
+            AND EXISTS(SELECT 1 FROM pg_index WHERE indexrelid=to_regclass('mijia_link_owner') AND indrelid='item'::regclass
+                AND indisunique AND indisvalid AND indisready)
+            AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid='item'::regclass AND tgname='require_mijia_identity'
+                AND tgenabled IN ('O','A'))
+            AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid='item_type'::regclass AND tgname='keep_mijia_identity_template'
+                AND tgenabled IN ('O','A'))
             AND (NOT $1::boolean OR (to_regclass('agent_profile') IS NOT NULL AND to_regclass('agent_memo') IS NOT NULL))
             AND EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='plan_meta'::regclass AND attname='layout_revision' AND NOT attisdropped)
             AND EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='app_user'::regclass AND attname='panel' AND NOT attisdropped)`, agentEnabled()).Scan(&ok)

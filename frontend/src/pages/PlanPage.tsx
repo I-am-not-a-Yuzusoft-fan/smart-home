@@ -40,6 +40,7 @@ import ItemInspector from '../components/ItemInspector.tsx'
 import ItemSidebar, { type ItemFilters } from '../components/ItemSidebar.tsx'
 import HomekitBindingDialog from '../components/HomekitBindingDialog.tsx'
 import MijiaBindingDialog from '../components/MijiaBindingDialog.tsx'
+import { isMijiaSensor } from '../features/device/mijiaIdentity.ts'
 import { deviceReady, isHomekitType, isMijiaType } from '../features/device/binding.ts'
 import { UnderlayPanel } from '../components/UnderlayPanel.tsx'
 const TypeManager = lazy(() => import('../components/TypeManager.tsx'))
@@ -66,6 +67,7 @@ import ModesPanel from '../features/modes/ModesPanel.tsx'
 import { deviceLabels, type DeviceLabel } from '../features/plan/deviceLabels.ts'
 import { editedPlacement, placementAt, type Placement } from '../features/plan/placement.ts'
 import { ItemArtwork2D, ItemGraphic } from '../features/plan/itemArtwork2d.tsx'
+import { revealSelection } from '../features/plan/reveal.ts'
 import { makeOBB2D, obbsIntersect, type OBB2D } from '../features/plan/collision.ts'
 import { useThemeStore } from '../lib/themeStore.ts'
 import { useCanvasTheme, type CanvasTheme } from '../lib/useCanvasTheme.ts'
@@ -106,7 +108,7 @@ import { usePlanTools } from '../features/plan/usePlanTools.ts'
 import { PlanToolBar, SelectionOverlay, WallBeacon, WallMarkers } from '../features/plan/PlanTools.tsx'
 import { bounds, wallPath } from '../features/plan/selection.ts'
 import { restoreHistory } from '../api/client.ts'
-import { emptyHistory, startPlanSession } from '../api/planSession.ts'
+import { capturePlanGuard, emptyHistory, startPlanSession } from '../api/planSession.ts'
 import { sampleAsFile, syntheticCalibrations, type UnderlaySample } from '../features/plan/samples.ts'
 import FamilyCenter from '../features/family/FamilyCenter.tsx'
 import { scopeOf } from '../features/access/session.ts'
@@ -114,7 +116,7 @@ import { recheckAccess } from '../api/sessionBoundary.ts'
 import { connectLiveState, useLiveStore } from '../store/liveState.ts'
 import { useNow } from '../features/control/useNow.ts'
 import { liveValuesFor, stampedSummary } from '../features/control/live.ts'
-import { AgentProvider } from '../features/agent/AgentProvider.tsx'
+import { AgentProvider, type Workspace } from '../features/agent/AgentProvider.tsx'
 import { Button } from '../components/ui/button.tsx'
 
 type Props = {
@@ -380,8 +382,16 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   const [items, setItems] = useState<Item[]>([])
   const [types, setTypes] = useState<ItemType[]>([])
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null)
+  const [revealId, setRevealId] = useState<string>()
   // 新布放的网络设备先落库，再打开接入对话框；取消则保留为“未接入”。
   const [bindingItem, setBindingItem] = useState<Item | null>(null)
+  const [mijiaDiscovery, setMijiaDiscovery] = useState<{
+    point?: Pt
+    scope: string
+    current: () => boolean
+    request?: Parameters<NonNullable<Workspace['openMijiaBinding']>>[0]
+  }>()
+  const allowMijia = user.role === 'admin' && !user.panel && !user.policy?.restricted
   const [homekitBindingItem, setHomekitBindingItem] = useState<Item | null>(null)
   // 非选中物品的轮换相位：每隔几秒换一个到顶层，让被压住的重叠设备也能被看到/点到。
   const [topPhase, setTopPhase] = useState(0)
@@ -702,6 +712,19 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
     fittedRef.current = true
     fitToContent()
   }, [fitToContent, loading, plan.corners.length, sizeReady])
+
+  useEffect(() => {
+    if (!revealId || loading || !sizeReady || viewMode !== '2d') return
+    const frame = requestAnimationFrame(() => {
+      const stage = stageRef.current?.container().getBoundingClientRect()
+      const chat = document.querySelector('[data-expanded-chat]')?.getBoundingClientRect()
+      if (stage && selectedItem?.id === revealId) {
+        setViewport(view => revealSelection(view, selectedItem, stage, chat))
+      }
+      setRevealId(undefined)
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [revealId, selectedItem, loading, sizeReady, viewMode, setViewport])
 
   function focusArea(points: Pt[]) {
     if (!points.length) return
@@ -1811,14 +1834,30 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   const [preview, setPreview] = useState<DragPreview | null>(null)
   const clearPreview = useCallback(() => setPreview(null), [])
 
-  function dropPosition(type: ItemType, pointer: PointerEvent) {
+  function dropPoint(pointer: PointerEvent) {
     const stage = stageRef.current?.container()
-    const { clientX, clientY, altKey } = pointer
+    const { clientX, clientY } = pointer
     // 捕获期间事件目标始终是素材按钮，需单独判断指针是否真正落在画布上。
     if (!stage || !stage.contains(document.elementFromPoint(clientX, clientY))) return null
     const rect = stage.getBoundingClientRect()
-    const world = toWorld({ x: clientX - rect.left, y: clientY - rect.top })
-    return placementAt(type, world, viewport.scale, altKey, planRef.current, items, typeByKey)
+    return toWorld({ x: clientX - rect.left, y: clientY - rect.top })
+  }
+
+  function dropPosition(type: ItemType, pointer: PointerEvent) {
+    const world = dropPoint(pointer)
+    return world && placementAt(type, world, viewport.scale, pointer.altKey, planRef.current, items, typeByKey)
+  }
+
+  function discoverMijia(pointer?: PointerEvent, request?: Parameters<NonNullable<Workspace['openMijiaBinding']>>[0]) {
+    if (!allowMijia || editBusy || bindingItem || mijiaDiscovery) {
+      request?.onFinish()
+      return
+    }
+    const point = pointer ? dropPoint(pointer) : undefined
+    if (point === null) return
+    setWorkspaceMode('edit')
+    setViewMode('2d')
+    setMijiaDiscovery({ point, scope: scopeOf(user), current: capturePlanGuard(), request })
   }
 
   async function onDropType(typ: ItemType, pointer: PointerEvent) {
@@ -1830,6 +1869,11 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   async function placeItem(placement: Placement, name: string) {
     if (effectiveMode !== 'edit' || editBusy) return false
     const { type: typ, x, y, rotation, wallId, wallOffset, blocked } = placement
+    if (isMijiaType(typ) && user.mijiaAvailable === false) {
+      setPlacing(undefined)
+      discoverMijia()
+      return false
+    }
     if (blocked) {
       toast.warning('无法放置：' + blocked)
       return false
@@ -2043,6 +2087,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       items={items}
       selected={selectedItem}
       canEdit={!editBusy && user.role === 'admin'}
+      openMijiaBinding={allowMijia ? (request) => discoverMijia(undefined, request) : undefined}
       inspect={(id) => { setWorkspaceMode('edit'); selectFromList(id) }}
       openSchedules={() => {
         setRightTab('modes')
@@ -2056,15 +2101,42 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       types={types}
       version={plan.version}
       canDraw={!saving && !loading && !underlayBusy && !readIssue && !plan.walls.length && !plan.staleRooms.length && !items.length}
-      onApplied={async (_uncertain = false, moved=false) => {
+      captureCanvas={viewMode==='2d'?()=>{
+        const stage=stageRef.current
+        if (!stage || !stage.width() || !stage.height())return undefined
+        // Remove empty editor margins on tall screens without revealing any
+        // off-screen parts of a zoomed floor plan or cropping the visible underlay.
+        let x=0,y=0,width=stage.width(),height=stage.height()
+        if (drawing.corners.length && !plan.underlay?.visible) {
+          const points=drawing.corners.map(({x,y})=>({x,y}))
+          for(const w of drawing.walls) if(Math.abs(w.arcExtent)>=0.5) {
+            points.push(...arcPoints({x:w.ax,y:w.ay},{x:w.bx,y:w.by},w.arcExtent))
+          }
+          for (const item of items) {
+            const type = typeByKey.get(item.typeKey)
+            const r=Math.hypot(type?.defaultWidth??60,type?.defaultDepth??60)/2
+            points.push({x:item.x-r,y:item.y-r},{x:item.x+r,y:item.y+r})
+          }
+          const b=bounds(points)
+          const left=Math.max(0,Math.floor(viewport.x+b.left*viewport.scale-24))
+          const top=Math.max(0,Math.floor(viewport.y+b.top*viewport.scale-24))
+          const right=Math.min(width,Math.ceil(viewport.x+b.right*viewport.scale+24))
+          const bottom=Math.min(height,Math.ceil(viewport.y+b.bottom*viewport.scale+24))
+          if(right-left>32&&bottom-top>32){x=left;y=top;width=right-left;height=bottom-top}
+        }
+        return stage.toCanvas({x,y,width,height,pixelRatio:Math.min(3,960/Math.max(width,height))})
+      }:undefined}
+      onApplied={async (_uncertain = false, moved=false, focusId) => {
         setWorkspaceMode('edit')
         setViewMode('2d')
         cad.clear()
         setSelectedId(null)
         setSelectedRoomHash(null)
-        if (!moved) setSelectedItemId(null)
-        fittedRef.current = false
+        if(focusId) setSelectedItemId(focusId)
+        else if (!moved) setSelectedItemId(null)
+        if (!focusId && !moved) fittedRef.current = false
         if (!(await load())) throw Error('请刷新页面核对户型，勿重复提交。')
+        if (focusId) setRevealId(focusId)
       }}
     >
     <div className="relative flex h-dvh flex-col overflow-hidden bg-bg-app text-text-primary">
@@ -2204,7 +2276,12 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
                 }}
                 onCancelDrag={clearPreview}
                 onDropType={onDropType}
-                onPlace={(type) => { if (!editBusy) setPlacing(type) }}
+                onPlace={(type) => {
+                  if (editBusy) return
+                  if (isMijiaType(type) && user.mijiaAvailable === false) discoverMijia()
+                  else setPlacing(type)
+                }}
+                onDiscoverMijia={allowMijia && !editBusy ? discoverMijia : undefined}
                 types={types}
                 items={items}
                 rooms={plan.rooms}
@@ -2701,7 +2778,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
                   theme={canvasTheme}
                   scale={viewport.scale}
                   label={labels.get(item.id)}
-                  summary={item.kind !== 'device' ? '' : !deviceReady(item, typ) ? '未接入' :
+                  summary={item.kind !== 'device' ? '' : isMijiaSensor(item.typeKey) ? '米家 · 未接入实时读数' : !deviceReady(item, typ) ? '未接入' :
                     (liveConnected ? '' : '缓存 · ') + summary.label}
                   updated={item.kind === 'device' ? summary.time : ''}
                   opacity={opacity}
@@ -2911,9 +2988,36 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       }} />
 
       <MijiaBindingDialog
+        key={scopeOf(user)}
+        mijiaAvailable={user.mijiaAvailable}
         onBound={syncBinding}
         item={bindingItem}
-        onClose={() => setBindingItem(null)}
+        type={bindingItem ? typeByKey.get(bindingItem.typeKey) : undefined}
+        discovery={mijiaDiscovery && allowMijia && mijiaDiscovery.scope === scopeOf(user) ? {
+          items, types: typeByKey, plan, scale: viewport.scale, busy: editBusy,
+          point: mijiaDiscovery.point, current: mijiaDiscovery.current,
+          reportInChat: !!mijiaDiscovery.request,
+          itemId: mijiaDiscovery.request?.itemId, typeKey: mijiaDiscovery.request?.typeKey,
+          onComplete: async (item, online) => {
+            const refreshed = await load()
+            const saved = refreshed?.find(i => i.id === item.id)
+            setMijiaDiscovery(undefined)
+            if (saved) {
+              cad.clear()
+              selectFromList(saved.id)
+              if (mijiaDiscovery.request && window.innerWidth < 1280) setRightOpen(false)
+              setRevealId(saved.id)
+            } else {
+              toast.warning('已收到绑定回执，画布尚未同步。请重新读取后核对。')
+            }
+            mijiaDiscovery.request?.onFinish(saved ?? item, !!saved && online)
+          },
+        } : undefined}
+        onClose={() => {
+          setBindingItem(null)
+          setMijiaDiscovery(undefined)
+          mijiaDiscovery?.request?.onFinish()
+        }}
         onSave={async (binding) => {
           if (!bindingItem) return
           const saved = await updateItem(bindingItem.id, {
@@ -3760,8 +3864,9 @@ function ItemShape({
     groupRef.current?.to({ opacity, duration: 0.35 })
   }, [opacity, moving])
   const labelWidth = label?.width ?? Math.max(width, 156 / scale)
-  const labelY = Math.abs(Math.cos(item.rotation * Math.PI / 180)) * depth / 2
-    + Math.abs(Math.sin(item.rotation * Math.PI / 180)) * width / 2 + 16 / scale
+  const halfHeight = Math.abs(Math.cos(item.rotation * Math.PI / 180)) * depth / 2
+    + Math.abs(Math.sin(item.rotation * Math.PI / 180)) * width / 2
+  const labelY = Math.max(halfHeight, isMijiaSensor(item.typeKey) ? 12 / scale : 0) + 16 / scale
   return (
     <>
       <Group
@@ -3797,6 +3902,7 @@ function ItemShape({
         )}
         <ItemArtwork2D
           typeKey={item.typeKey}
+          viewportScale={scale}
           kind={item.kind}
           width={width}
           depth={depth}

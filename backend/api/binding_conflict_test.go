@@ -18,7 +18,6 @@ import (
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device/mijialan"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
-	storegen "github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store/gen"
 )
 
 type bindingTokens struct{ writes int }
@@ -42,10 +41,10 @@ func TestMijiaDuplicateQRReturnsConflictBeforeWritingToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	handler := control.NewCommandHandler(pool, device.NewSimulatorAdapter(0, 0), time.Second)
-	srv := api.New(api.NewPGAccounts(storegen.New(pool)), api.NewPGPlan(pool), api.NewPGItemTypes(pool), store.NewItems(pool), handler,
+	srv := api.New(api.NewPGAccountsWithPool(pool), api.NewPGPlan(pool), api.NewPGItemTypes(pool), store.NewItems(pool), handler,
 		api.NewSessionCodec("test-session-qr-duplicate", time.Hour), false, "test", slog.New(slog.NewTextHandler(io.Discard, nil)))
 	mgr := mijialan.NewQRSessionManager(&apiFakeMijiaCloud{devices: []mijialan.CloudDevice{
-		{DeviceID: did, Name: "台灯", Model: "mjtd01yl", IP: "192.0.2.8", Online: true, Token: private},
+		{DeviceID: did, Name: "台灯", Model: "mjtd01yl", IP: "192.168.2.8", Online: true, Token: private},
 	}})
 	tokens := &bindingTokens{}
 	srv.SetMijiaQR(mgr, tokens)

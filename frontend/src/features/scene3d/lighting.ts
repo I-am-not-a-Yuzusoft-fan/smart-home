@@ -1,3 +1,4 @@
+import {isTableLamp} from '../plan/tabletop.ts'
 import { Color } from 'three'
 import type { Item, Room } from '../../api/client.ts'
 import { pointInPolygon } from '../plan/geometry.ts'
@@ -19,7 +20,6 @@ type LampState = {
   isOn: boolean
 }
 
-const lamps = new Set(['desk_lamp', 'mijia_desk_lamp', 'homekit_desk_lamp', 'lamp'])
 
 export function lampLevel(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.min(1, value / 100)) : 0.65
@@ -29,7 +29,7 @@ export function lampLevel(value: unknown): number {
 export function roomLight(rooms: Pick<Room, 'hash' | 'ring'>[], devices: LampState[], daylight: number) {
   const result = new Map<string, Color>()
   for (const { item, vals, isOn } of devices) {
-    if (!isOn || !lamps.has(item.typeKey)) continue
+    if (!isOn || !isTableLamp(item.typeKey)) continue
     const room = rooms.find((r) => r.hash === item.roomHash) ?? rooms.find((r) => pointInPolygon(item, r.ring))
     if (!room) continue
     const power = lampLevel(vals.brightness)

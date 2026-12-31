@@ -111,7 +111,7 @@ func layoutWrite(r *http.Request) bool {
 	if strings.HasPrefix(path, "/api/items/") && strings.HasSuffix(path, "/mijia/bind") {
 		return true
 	}
-	if path == "/api/plan" || path == "/api/plan/underlay" || path == "/api/plan/selection" || path == "/api/agent/plan" {
+	if path == "/api/plan" || path == "/api/plan/underlay" || path == "/api/plan/selection" || path == "/api/agent/plan" || path == "/api/mijia/placements" {
 		return true
 	}
 	for _, prefix := range []string{"/api/walls", "/api/openings", "/api/rooms", "/api/items"} {

@@ -125,6 +125,27 @@ func (e CommandResultStatus) Valid() bool {
 	}
 }
 
+// Defines values for EditorCanvasItemsLink.
+const (
+	Identity EditorCanvasItemsLink = "identity"
+	Paired   EditorCanvasItemsLink = "paired"
+	Unpaired EditorCanvasItemsLink = "unpaired"
+)
+
+// Valid indicates whether the value is a known member of the EditorCanvasItemsLink enum.
+func (e EditorCanvasItemsLink) Valid() bool {
+	switch e {
+	case Identity:
+		return true
+	case Paired:
+		return true
+	case Unpaired:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ErrorErrorCode.
 const (
 	CONFLICT               ErrorErrorCode = "CONFLICT"
@@ -991,6 +1012,8 @@ func (e TransformSelectionJSONBodyAction) Valid() bool {
 
 // ButlerModelStatus defines model for ButlerModelStatus.
 type ButlerModelStatus struct {
+	// ChatScope 登录会话专属的非凭据标识，仅用于隔离当前标签页的聊天记录
+	ChatScope  *string              `json:"chatScope,omitempty"`
 	Configured bool                 `json:"configured"`
 	Model      string               `json:"model"`
 	Personal   bool                 `json:"personal"`
@@ -1108,24 +1131,29 @@ type Corner struct {
 // EditorCanvas 管理员单独授权共享的当前编辑几何，坐标和尺寸以厘米计，面积为平方米。限 40 KiB。
 type EditorCanvas struct {
 	Catalog *[]struct {
+		Depth    *float64  `json:"depth,omitempty"`
 		Key      string    `json:"key"`
 		Mount    string    `json:"mount"`
 		Name     string    `json:"name"`
+		Width    *float64  `json:"width,omitempty"`
 		Writable *[]string `json:"writable,omitempty"`
 	} `json:"catalog,omitempty"`
 	Items *[]struct {
-		Depth      *float64 `json:"depth,omitempty"`
-		Key        *string  `json:"key,omitempty"`
-		Name       string   `json:"name"`
-		Room       *string  `json:"room,omitempty"`
-		Rotation   float64  `json:"rotation"`
-		Selected   *bool    `json:"selected,omitempty"`
-		Type       string   `json:"type"`
-		Wall       *int     `json:"wall,omitempty"`
-		WallOffset *float64 `json:"wallOffset,omitempty"`
-		Width      *float64 `json:"width,omitempty"`
-		X          float64  `json:"x"`
-		Y          float64  `json:"y"`
+		Depth *float64 `json:"depth,omitempty"`
+		Key   *string  `json:"key,omitempty"`
+
+		// Link 仅表示米家绑定情况或只读身份，不表示当前在线
+		Link       *EditorCanvasItemsLink `json:"link,omitempty"`
+		Name       string                 `json:"name"`
+		Room       *string                `json:"room,omitempty"`
+		Rotation   float64                `json:"rotation"`
+		Selected   *bool                  `json:"selected,omitempty"`
+		Type       string                 `json:"type"`
+		Wall       *int                   `json:"wall,omitempty"`
+		WallOffset *float64               `json:"wallOffset,omitempty"`
+		Width      *float64               `json:"width,omitempty"`
+		X          float64                `json:"x"`
+		Y          float64                `json:"y"`
 	} `json:"items,omitempty"`
 	Rooms []struct {
 		AreaM2   float64     `json:"areaM2"`
@@ -1151,6 +1179,9 @@ type EditorCanvas struct {
 		Thickness float64 `json:"thickness"`
 	} `json:"walls"`
 }
+
+// EditorCanvasItemsLink 仅表示米家绑定情况或只读身份，不表示当前在线
+type EditorCanvasItemsLink string
 
 // Error defines model for Error.
 type Error struct {
@@ -1215,6 +1246,14 @@ type ItemStatus string
 type ItemInput struct {
 	Attrs *map[string]interface{} `json:"attrs,omitempty"`
 	Name  string                  `json:"name"`
+
+	// Placement 经授权的智能助手在指定房间或参照物附近寻找空位，不能与挂墙定位混用
+	Placement *struct {
+		AgainstWall *bool               `json:"againstWall,omitempty"`
+		NearId      *openapi_types.UUID `json:"nearId,omitempty"`
+		OntoId      *openapi_types.UUID `json:"ontoId,omitempty"`
+		Relation    *string             `json:"relation,omitempty"`
+	} `json:"placement,omitempty"`
 
 	// RoomHash 仅允许当前已命名的房间
 	RoomHash *string          `json:"roomHash,omitempty"`
@@ -1596,8 +1635,11 @@ type RunStepStatus string
 type SessionUser struct {
 	DisplayName string             `json:"displayName"`
 	Id          openapi_types.UUID `json:"id"`
-	Role        SessionUserRole    `json:"role"`
-	Username    string             `json:"username"`
+
+	// MijiaAvailable 只给管理员返回该部署是否启用米家扫码，不代表设备在线
+	MijiaAvailable *bool           `json:"mijiaAvailable,omitempty"`
+	Role           SessionUserRole `json:"role"`
+	Username       string          `json:"username"`
 }
 
 // SessionUserRole defines model for SessionUser.Role.
@@ -1782,10 +1824,16 @@ type ParseButlerJSONBody struct {
 	AllowExternalLLM *bool `json:"allowExternalLLM,omitempty"`
 
 	// Canvas 管理员单独授权共享的当前编辑几何，坐标和尺寸以厘米计，面积为平方米。限 40 KiB。
-	Canvas         *EditorCanvas `json:"canvas,omitempty"`
-	ClarifyItemId  *string       `json:"clarifyItemId,omitempty"`
-	ConversationId string        `json:"conversationId"`
-	Direct         *bool         `json:"direct,omitempty"`
+	Canvas *EditorCanvas `json:"canvas,omitempty"`
+
+	// CanvasImage 仅本轮只读复核使用的 JPEG 缩略图，Base64 编码且不含 URL 前缀
+	CanvasImage *string `json:"canvasImage,omitempty"`
+
+	// CanvasImageConsent 用户预览并明确同意本次发送画布缩略图
+	CanvasImageConsent *bool   `json:"canvasImageConsent,omitempty"`
+	ClarifyItemId      *string `json:"clarifyItemId,omitempty"`
+	ConversationId     string  `json:"conversationId"`
+	Direct             *bool   `json:"direct,omitempty"`
 
 	// ExpectedModel 确认预览时显示的模型
 	ExpectedModel    *string `json:"expectedModel,omitempty"`
@@ -1793,7 +1841,10 @@ type ParseButlerJSONBody struct {
 
 	// ExpectedProvider 确认预览时显示的供应商
 	ExpectedProvider *string `json:"expectedProvider,omitempty"`
-	ForceFallback    *bool   `json:"forceFallback,omitempty"`
+
+	// FocusItem 本轮画布中正在讨论的物品序号，仅作为指代线索
+	FocusItem     *int  `json:"focusItem,omitempty"`
+	ForceFallback *bool `json:"forceFallback,omitempty"`
 
 	// FullEditor 管理员在当前对话中授权全程 AI 编辑本家庭画布
 	FullEditor *bool `json:"fullEditor,omitempty"`
@@ -1801,8 +1852,11 @@ type ParseButlerJSONBody struct {
 		Assistant string `json:"assistant"`
 		User      string `json:"user"`
 	} `json:"history,omitempty"`
-	ShareDevices *bool  `json:"shareDevices,omitempty"`
-	Utterance    string `json:"utterance"`
+	ShareDevices *bool `json:"shareDevices,omitempty"`
+
+	// ToolFeedback 已确认未执行的工具结果，本轮只能生成文字解释
+	ToolFeedback *string `json:"toolFeedback,omitempty"`
+	Utterance    string  `json:"utterance"`
 }
 
 // ProbeButlerParams defines parameters for ProbeButler.
@@ -1851,6 +1905,20 @@ type ListItemHistoryParams struct {
 	// To 截止时间（RFC3339）
 	To    *time.Time `form:"to,omitempty" json:"to,omitempty"`
 	Limit *int       `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
+// CreateMijiaPlacementJSONBody defines parameters for CreateMijiaPlacement.
+type CreateMijiaPlacementJSONBody struct {
+	DeviceId   string              `json:"deviceId"`
+	Ip         *string             `json:"ip,omitempty"`
+	Name       string              `json:"name"`
+	RoomHash   *string             `json:"roomHash,omitempty"`
+	Rotation   *float64            `json:"rotation,omitempty"`
+	SessionId  string              `json:"sessionId"`
+	WallId     *openapi_types.UUID `json:"wallId,omitempty"`
+	WallOffset *float64            `json:"wallOffset,omitempty"`
+	X          float64             `json:"x"`
+	Y          float64             `json:"y"`
 }
 
 // RestorePlanHistoryJSONBody defines parameters for RestorePlanHistory.
@@ -1912,6 +1980,9 @@ type UpdateItemJSONRequestBody = ItemUpdate
 
 // SendItemCommandJSONRequestBody defines body for SendItemCommand for application/json ContentType.
 type SendItemCommandJSONRequestBody = CommandInput
+
+// CreateMijiaPlacementJSONRequestBody defines body for CreateMijiaPlacement for application/json ContentType.
+type CreateMijiaPlacementJSONRequestBody CreateMijiaPlacementJSONBody
 
 // CreateModeJSONRequestBody defines body for CreateMode for application/json ContentType.
 type CreateModeJSONRequestBody = ModeInput
@@ -2047,9 +2118,15 @@ type ServerInterface interface {
 	// ListItemStates 读取物品当前能力状态
 	// (GET /api/items/{id}/states)
 	ListItemStates(w http.ResponseWriter, r *http.Request, id openapi_types.UUID)
+	// CreateMijiaPlacement 管理员从本人扫码结果选择一台设备，验证身份和落点后在当前家庭创建物品
+	// (POST /api/mijia/placements)
+	CreateMijiaPlacement(w http.ResponseWriter, r *http.Request)
 	// CreateMijiaQRSession 发起米家二维码扫码登录会话（仅管理员，会话仅存内存）
 	// (POST /api/mijia/qr-sessions)
 	CreateMijiaQRSession(w http.ResponseWriter, r *http.Request)
+	// CancelMijiaQRSession 管理员取消自己发起的扫码并释放临时授权，重复取消安全
+	// (DELETE /api/mijia/qr-sessions/{sessionId})
+	CancelMijiaQRSession(w http.ResponseWriter, r *http.Request, sessionId string)
 	// GetMijiaQRSession 轮询米家扫码登录状态与脱敏设备列表（仅会话发起管理员可访问，不返回 token）
 	// (GET /api/mijia/qr-sessions/{sessionId})
 	GetMijiaQRSession(w http.ResponseWriter, r *http.Request, sessionId string)
@@ -2326,9 +2403,21 @@ func (_ Unimplemented) ListItemStates(w http.ResponseWriter, r *http.Request, id
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
+// CreateMijiaPlacement 管理员从本人扫码结果选择一台设备，验证身份和落点后在当前家庭创建物品
+// (POST /api/mijia/placements)
+func (_ Unimplemented) CreateMijiaPlacement(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
 // CreateMijiaQRSession 发起米家二维码扫码登录会话（仅管理员，会话仅存内存）
 // (POST /api/mijia/qr-sessions)
 func (_ Unimplemented) CreateMijiaQRSession(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNotImplemented)
+}
+
+// CancelMijiaQRSession 管理员取消自己发起的扫码并释放临时授权，重复取消安全
+// (DELETE /api/mijia/qr-sessions/{sessionId})
+func (_ Unimplemented) CancelMijiaQRSession(w http.ResponseWriter, r *http.Request, sessionId string) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -3275,11 +3364,51 @@ func (siw *ServerInterfaceWrapper) ListItemStates(w http.ResponseWriter, r *http
 	handler.ServeHTTP(w, r)
 }
 
+// CreateMijiaPlacement operation middleware
+func (siw *ServerInterfaceWrapper) CreateMijiaPlacement(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.CreateMijiaPlacement(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // CreateMijiaQRSession operation middleware
 func (siw *ServerInterfaceWrapper) CreateMijiaQRSession(w http.ResponseWriter, r *http.Request) {
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.CreateMijiaQRSession(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// CancelMijiaQRSession operation middleware
+func (siw *ServerInterfaceWrapper) CancelMijiaQRSession(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "sessionId" -------------
+	var sessionId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "sessionId", chi.URLParam(r, "sessionId"), &sessionId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: r.URL.RawPath == ""})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "sessionId", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.CancelMijiaQRSession(w, r, sessionId)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -4120,7 +4249,13 @@ func HandlerWithOptions(si ServerInterface, options ChiServerOptions) http.Handl
 		r.Post(options.BaseURL+"/api/items/{id}/homekit/pair", wrapper.PairItem)
 	})
 	r.Group(func(r chi.Router) {
+		r.Post(options.BaseURL+"/api/mijia/placements", wrapper.CreateMijiaPlacement)
+	})
+	r.Group(func(r chi.Router) {
 		r.Post(options.BaseURL+"/api/mijia/qr-sessions", wrapper.CreateMijiaQRSession)
+	})
+	r.Group(func(r chi.Router) {
+		r.Delete(options.BaseURL+"/api/mijia/qr-sessions/{sessionId}", wrapper.CancelMijiaQRSession)
 	})
 	r.Group(func(r chi.Router) {
 		r.Get(options.BaseURL+"/api/mijia/qr-sessions/{sessionId}", wrapper.GetMijiaQRSession)
