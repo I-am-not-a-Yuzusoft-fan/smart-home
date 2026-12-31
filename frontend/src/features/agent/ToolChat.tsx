@@ -16,8 +16,13 @@ import {
   type AgentItem,
   type Dashboard,
 } from './client.ts'
+import type { ChatRoute } from '../mascot/ChatModels.tsx'
+import MoveReview from './MoveReview.tsx'
+import { moveCommand, moveDraft, isMovement, draftChanges } from './movement.ts'
+import type { MovePreview, MoveRequest, FurnitureMove, PlanPreview } from './client.ts'
 import InferenceReview from './InferenceReview.tsx'
-import { thumbnail, type Inquiry, type InferenceInput } from './inference.ts'
+import { inferInput, thumbnail, type Inquiry, type InferenceInput } from './inference.ts'
+import { drawingRequest, exampleRoom, roomCommand } from './roomCommand.ts'
 import { readBundle } from './importDraft.ts'
 import { interpret, type ToolIntent } from './intent.ts'
 import { prepareFiles, type ReviewData } from './ImportReview.tsx'
@@ -27,20 +32,24 @@ import AgentReminders from './AgentReminders.tsx'
 
 const Trace = lazy(() => import('./AgentTrace.tsx'))
 
+type DrawingCard = { kind: 'plan'; generatedBy?: number } & ReviewData
 type Card =
-  | ({ kind: 'plan' } & ReviewData)
+  | DrawingCard
+  | { kind: 'move'; result: MovePreview; version: number; request: MoveRequest }
+  | { kind: 'adjust'; before: DrawingCard; after: DrawingCard; result: PlanPreview; moves: FurnitureMove[] }
   | { kind: 'switch'; result: SwitchPreview }
   | { kind: 'edit'; change: JournalChange; summary: string }
   | { kind: 'note'; item: AgentItem; note: string }
 
 type View = 'chat' | 'trace' | 'memory' | 'reminders' | 'entries'
 type Line = { user?: boolean; text: string }
-type Props = { mode: 'agent' | 'dot'; actions: Actions; workspace: Workspace }
+type Props = { route?: ChatRoute; mode: 'agent' | 'dot'; actions: Actions; workspace: Workspace }
 
-export default function ToolChat({ mode, actions, workspace }: Props) {
+export default function ToolChat({ mode, actions, workspace, route }: Props) {
   const { client, data, busy, run, accept } = actions
   const { tools, revision: rev } = data
   const dot = mode === 'dot'
+  const context = useRef<{ session: number; lines: string[] }>({ session: 0, lines: [] })
   const [question, setQuestion] = useState<Inquiry>()
   const [response, setResponse] = useState('')
   const [draw, setDraw] = useState(false)
@@ -57,7 +66,7 @@ export default function ToolChat({ mode, actions, workspace }: Props) {
   const enabled = tools.enabled && (!dot || tools.dot)
   const due = dueCount(data)
   const card = pending?.rev === rev ? pending.card : undefined
-  const ticket = card && 'result' in card ? card.result : undefined
+  const ticket = card && 'result' in card && card.result.token ? card.result : undefined
   useEffect(
     () => () => {
       request.current?.abort()
@@ -87,15 +96,48 @@ export default function ToolChat({ mode, actions, workspace }: Props) {
     setResponse('')
     setPending({ rev, card: next })
   }
+  function reviewDrawing(next: DrawingCard) {
+    if (card?.kind === 'plan') {
+      const moves = draftChanges(card.result, next.result)
+      if (moves.length) {
+        review({ kind: 'adjust', moves, before: card, after: next, result: next.result })
+        return
+      }
+    }
+    review(next)
+  }
+  async function previewMove(request: MoveRequest, controller: AbortController) {
+    const version = workspace.version
+    const result = await client.previewMove(rev, version, request)
+    if (controller.signal.aborted) {
+      await client.cancel(rev, result.token)
+      return
+    }
+    review({ kind: 'move', result, version, request })
+  }
   function sync(next: Dashboard, notice: string) {
     accept(next)
     line(notice)
   }
   function confirm() {
-    if (!card || busy || expired) return
+    if (!card || busy || expired || (card.kind === 'plan' && card.draft.previewOnly)) return
+    if (card.kind === 'adjust') {
+      review(card.after)
+      return
+    }
     run(async () => {
       submitted.current = ticket?.token
-      if (card.kind === 'plan') {
+      if (card.kind === 'move') {
+        try {
+          await client.applyMove(rev, card.version, card.request, card.result.token)
+        } catch (e) {
+          await workspace.onApplied(true, true)
+          throw e
+        }
+        setPending(undefined)
+        await workspace.onApplied(false, true)
+        sync(await client.dashboard(), '已按预览移动 ' + card.result.moves.map((m) => m.name).join('、') + '。')
+      } else if (card.kind === 'plan') {
         try {
           await client.applyPlan(rev, card.draft, card.result.token)
         } catch (e) {
@@ -182,10 +224,37 @@ export default function ToolChat({ mode, actions, workspace }: Props) {
     if (!enabled || busy || question) return
     const image = !dot ? files.find((f) => f.type === 'image/png' || f.type === 'image/jpeg') : undefined
     const prior = card?.kind === 'plan' ? card.draft : undefined
+    if (!route?.direct && card?.kind === 'plan' && isMovement(prompt)) {
+      run(async () => {
+        try {
+          const draft = moveDraft(prompt, card.draft, card.result)
+          const result = await client.previewPlan(rev, draft)
+          if (!draftChanges(card.result, result).length) {
+            review({ ...card, result })
+            setResponse('目标位置没有变化，请调整距离。')
+            return
+          }
+          reviewDrawing({ ...card, draft, result, summary: '已按描述调整草稿，请核对位置。' })
+        } catch (e) {
+          setResponse(errorText(e))
+        }
+      })
+      return
+    }
+    if (
+      route?.direct &&
+      route.target?.configured &&
+      card?.kind === 'plan' &&
+      card.generatedBy === route.session &&
+      !files.length
+    ) {
+      submitTask(inferInput({ mode, prompt, draft: card.draft, history: [], target: route.target }, {}), route.session)
+      return
+    }
     if (!prompt && !image && !prior) return
     if (!prior && files.length && !image) return line('请先检查 JSON 并生成本地预览，再从成图预览请模型调整。')
-    const shouldDraw = !dot && !prior && (draw || !!image)
-    if (shouldDraw && (!tools.trace || !workspace.canDraw || workspace.user.role !== 'admin'))
+    const shouldDraw = !dot && !prior && (draw || !!image || drawingRequest(prompt))
+    if (shouldDraw && (!tools.trace || workspace.user.role !== 'admin' || (!!image && !workspace.canDraw)))
       return line('请由有识图权限的管理员在空家庭中绘制。')
     run(async () => {
       let draft = prior
@@ -197,6 +266,7 @@ export default function ToolChat({ mode, actions, workspace }: Props) {
         draft = {
           version: workspace.version,
           automatic: true,
+          previewOnly: !workspace.canDraw,
           walls: source?.walls ?? [],
           items: source?.items,
           rooms: source?.rooms,
@@ -216,8 +286,23 @@ export default function ToolChat({ mode, actions, workspace }: Props) {
       setQuestion(inquiry)
     })
   }
-  function submitTask(input: InferenceInput) {
-    if (!question || busy) return
+  function directMessage(prompt: string) {
+    if (!enabled || busy || card || !prompt || !route?.direct || !route.target?.configured) return
+    const history = context.current.session === route.session ? context.current.lines : []
+    const canCreate = !dot && tools.trace && workspace.user.role === 'admin'
+    const draft = canCreate
+      ? { automatic: true, version: workspace.version, walls: [], previewOnly: !workspace.canDraw }
+      : undefined
+    submitTask(
+      inferInput(
+        { mode, prompt, history, target: route.target, draft },
+        { inventory: route.devices && tools.inventory, history: true },
+      ),
+      route.session,
+    )
+  }
+  function submitTask(input: InferenceInput, session?: number) {
+    if ((!question && !session) || busy) return
     const controller = new AbortController()
     request.current?.abort()
     request.current = controller
@@ -230,6 +315,12 @@ export default function ToolChat({ mode, actions, workspace }: Props) {
         setDraw(false)
         line(input.prompt, true)
         const source = input.model + ' · ' + proposal.steps + ' 轮'
+        if (session) {
+          const prior = context.current.session === session ? context.current.lines : []
+          const pair = ['用户 ' + input.prompt.slice(0, 495)]
+          if (proposal.tool === 'reply') pair.push('助手 ' + proposal.text.slice(0, 495))
+          context.current = { session, lines: [...prior, ...pair].slice(-4) }
+        }
         if (proposal.tool === 'reply') {
           if (card?.kind === 'plan') setResponse(source + ' · ' + proposal.text)
           else line(source + '\n' + proposal.text)
@@ -239,12 +330,12 @@ export default function ToolChat({ mode, actions, workspace }: Props) {
           const draft = proposal.draft
           const result = await client.previewPlan(rev, draft)
           if (controller.signal.aborted) {
-            await client.cancel(rev, result.token)
+            if (result.token) await client.cancel(rev, result.token)
             return
           }
-          const previous = card?.kind === 'plan' ? card : undefined
-          review({
+          reviewDrawing({
             kind: 'plan',
+            generatedBy: session,
             draft,
             result,
             scale: '模型方案，尺寸请核对',
@@ -253,7 +344,10 @@ export default function ToolChat({ mode, actions, workspace }: Props) {
             resultWidth: undefined,
             summary: source + ' · ' + (proposal.text || '已通过布局校验，请查看成图。'),
           })
-          if (previous) line('已更新成图，仍需确认导入。')
+          return
+        }
+        if (proposal.tool === 'move') {
+          await previewMove(proposal.move, controller)
           return
         }
         line(source + ' · 以下内容仍需你核对。')
@@ -296,13 +390,13 @@ export default function ToolChat({ mode, actions, workspace }: Props) {
         if (attachments.length && !dot) {
           if (!tools.trace || workspace.user.role !== 'admin') return line('仅授权识图的管理员可以导入。')
           if (attachments.some((f) => /\.json$/i.test(f.name)) && !tools.import)
-            return line('请先在主界面右上角 Bot 授权「导入房间与物品」。')
+            return line('请先在聊天的「工具权限」中授权「导入房间与物品」。')
           const task = await prepareFiles(attachments, prompt, workspace.version, controller.signal)
           const { draft } = task
           if (controller.signal.aborted) return
           if (!draft.append && !workspace.canDraw)
             return line('已识别 ' + draft.walls.length + ' 条墙线。已有户型不会被替换。可单独选择物品 JSON 进行追加。')
-          if (draft.items?.length && !tools.import) return line('请先在 Bot 授权「导入房间与物品」。')
+          if (draft.items?.length && !tools.import) return line('请先在聊天的「工具权限」中授权「导入房间与物品」。')
           let result = await client.previewPlan(rev, draft)
           if (
             !controller.signal.aborted &&
@@ -331,6 +425,41 @@ export default function ToolChat({ mode, actions, workspace }: Props) {
           review({ kind: 'plan', ...task, result })
           return
         }
+        if (!dot && !drawingRequest(prompt) && isMovement(prompt)) {
+          if (!tools.trace || !tools.import || !tools.inventory || workspace.user.role !== 'admin')
+            return line('请由管理员在「工具权限」开启读取物品、识图建户和导入房间与物品。')
+          await previewMove(moveCommand(prompt, data.items), controller)
+          return
+        }
+        if (!dot && drawingRequest(prompt)) {
+          if (!tools.trace || !tools.import || workspace.user.role !== 'admin')
+            return line('请由管理员在「工具权限」开启识图建户和导入房间与物品。')
+          const room = roomCommand(prompt)
+          if (!room) return line('单房间请给出长宽或面积，例如“' + exampleRoom + '”。更复杂的要求可开启全程 AI。')
+          const result = await client.previewPlan(rev, {
+            automatic: true,
+            version: workspace.version,
+            walls: [],
+            room,
+            previewOnly: !workspace.canDraw,
+          })
+          if (controller.signal.aborted) {
+            if (result.token) await client.cancel(rev, result.token)
+            return
+          }
+          if (!result.draft) return line('未收到房间草稿，请刷新后重试。')
+          review({
+            kind: 'plan',
+            draft: result.draft,
+            result,
+            scale: room.areaM2 ? '按面积估算长宽' : '按指定长宽绘制',
+            editable: false,
+            overlay: false,
+            resultWidth: undefined,
+            summary: '本地绘制 · ' + room.name + '。请核对尺寸和物品位置。',
+          })
+          return
+        }
         const current = dot && prompt.includes('提醒') ? await client.dashboard() : data
         if (controller.signal.aborted) return
         if (current !== data) accept(current)
@@ -347,6 +476,8 @@ export default function ToolChat({ mode, actions, workspace }: Props) {
   }
   const outbound = question && (
     <InferenceReview
+      key={route?.target?.provider + '/' + route?.target?.model}
+      target={route?.target}
       question={question}
       data={data}
       busy={busy}
@@ -354,11 +485,36 @@ export default function ToolChat({ mode, actions, workspace }: Props) {
       onSubmit={submitTask}
     />
   )
+  if (card?.kind === 'adjust' || card?.kind === 'move')
+    return (
+      <MoveReview
+        workspace={workspace}
+        moves={card.kind === 'move' ? card.result.moves : card.moves}
+        draft={card.kind === 'adjust' ? card.before : undefined}
+        busy={busy}
+        expired={expired}
+        onConfirm={confirm}
+        onCancel={() => {
+          if (card.kind === 'move') {
+            setPending(undefined)
+            line('已取消移动，原位置保持不变。')
+            return
+          }
+          run(async () => {
+            const result = await client.previewPlan(rev, card.before.draft)
+            review({ ...card.before, result })
+            setResponse('已取消本次移动，保留上一个草稿。')
+          })
+        }}
+      />
+    )
   if (card?.kind === 'plan')
     return (
       <ImportReview
         {...card}
         key={card.result.token}
+        localAdjust={!route?.direct}
+        directAdjust={route?.direct && card.generatedBy === route.session && !files.length}
         onAsk={ask}
         response={response}
         outbound={outbound}
@@ -397,7 +553,7 @@ export default function ToolChat({ mode, actions, workspace }: Props) {
       <div className="m-3 rounded-xl border border-border-default bg-bg-app p-4 text-sm leading-relaxed">
         <p className="font-semibold">{dot ? 'Dot 尚未启用' : 'Agent 尚未启用'}</p>
         <p className="mt-2 text-text-secondary">
-          请点击主界面右上角的 Bot 图标，开启
+          请点击聊天上方的「工具权限」，开启
           {dot ? '个人工具和 Dot，按需授权记忆、提醒或控制' : '个人工具，按需授权识图与物品读取'}
           。保存后回到这里发送指令。
         </p>
@@ -494,19 +650,22 @@ export default function ToolChat({ mode, actions, workspace }: Props) {
           <div className="space-y-2 rounded-xl border border-border-default bg-bg-app p-3">
             <h3 className="flex items-center gap-2 font-semibold">
               {dot ? <NotebookPen size={16} /> : <ScanLine size={16} />}
-              {dot ? '今天需要我记住什么？' : '把图纸和物品放进同一份户型'}
+              {dot ? '今天需要我记住什么？' : '描述新房间，或导入图纸和家具'}
             </h3>
             <p className="text-xs leading-relaxed text-text-secondary">
               {dot
                 ? '按住宅时区 ' + data.zone + ' 提醒，页面在前台时通知。内容仅自己可见。提醒不会自动控制设备。'
-                : '同时选择图纸和 JSON，或单独选择一份。选好后自动识别比例、修复错位并预览。默认本机识图，可在预览后请模型调整。'}
+                : '说出房间尺寸和家具摆法，或选择图纸和 JSON。已有家具可按名称移动，先在画布查看位置，再确认。'}
             </p>
             {!dot && tools.trace && (
               <Button size="sm" variant="default" disabled={busy} onClick={() => fileInput.current?.click()}>
                 一键导入户型与家具
               </Button>
             )}
-            {(dot ? ['每天 21:30 提醒我关灯', '记住 备用钥匙在玄关', '查看习惯建议'] : ['沙发在哪里']).map((s) => (
+            {(dot
+              ? ['每天 21:30 提醒我关灯', '记住 备用钥匙在玄关', '查看习惯建议']
+              : [exampleRoom, '把茶几向右移动 30 厘米', '沙发在哪里']
+            ).map((s) => (
               <button
                 key={s}
                 type="button"
@@ -578,19 +737,20 @@ export default function ToolChat({ mode, actions, workspace }: Props) {
         className="shrink-0 space-y-2 border-t border-border-default p-2"
         onSubmit={(e) => {
           e.preventDefault()
-          if (draw && !files.length) ask(text.trim())
+          if (route?.direct && !files.length) directMessage(text.trim())
+          else if (draw && !files.length) ask(text.trim())
           else send(text)
         }}
       >
         {!card && (
           <div className="flex items-center justify-between gap-1 text-xs text-text-secondary">
-            {!dot && tools.trace && workspace.canDraw && !files.length ? (
+            {!dot && !route?.direct && tools.trace && !files.length ? (
               <label className="flex items-center gap-1">
                 <input type="checkbox" disabled={busy} checked={draw} onChange={(e) => setDraw(e.target.checked)} />
                 按描述绘图
               </label>
             ) : (
-              <span>默认本地处理</span>
+              <span>{route?.direct ? '全程 AI · 不降级' : '默认本地处理'}</span>
             )}
             <Button
               type="button"
@@ -598,7 +758,7 @@ export default function ToolChat({ mode, actions, workspace }: Props) {
               disabled={busy || (!text.trim() && !files.length)}
               onClick={() => ask(text.trim())}
             >
-              模型外发预览
+              {route?.direct ? '附加内容预览' : '模型外发预览'}
             </Button>
           </div>
         )}
@@ -653,7 +813,13 @@ export default function ToolChat({ mode, actions, workspace }: Props) {
             aria-label={dot ? 'Dot 指令' : 'Agent 指令'}
             maxLength={500}
             disabled={busy || !!card}
-            placeholder={dot ? '提醒、记住或控制设备' : '描述任务或直接选文件'}
+            placeholder={
+              route?.direct
+                ? '向 ' + route.target?.model + ' 提问或分配任务'
+                : dot
+                  ? '提醒、记住或控制设备'
+                  : '描述任务或直接选文件'
+            }
             className={field + ' flex-1'}
           />
           <Button

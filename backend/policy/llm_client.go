@@ -353,3 +353,26 @@ func (c *LLMClient) Probe(ctx context.Context) ProbeResult {
 		Detail:       fmt.Sprintf("已连通 %s（%dms）", c.cfg.Model, elapsed),
 	}
 }
+
+// ChatTurn pairs previously displayed messages. No client-supplied system roles.
+type ChatTurn struct {
+	User      string `json:"user"`
+	Assistant string `json:"assistant"`
+}
+
+func (c *LLMClient) Chat(ctx context.Context, system string, history []ChatTurn, prompt string, structured bool) (string, error) {
+	req := chatRequest{Model: c.cfg.Model, MaxTokens: 2400, Temperature: 0.4, Thinking: c.thinkingMode()}
+	if structured {
+		req.ResponseFormat = &typeOption{Type: "json_object"}
+	}
+	req.Messages = append(req.Messages, chatMessage{Role: "system", Content: system})
+	for _, turn := range history {
+		req.Messages = append(req.Messages, chatMessage{Role: "user", Content: turn.User}, chatMessage{Role: "assistant", Content: turn.Assistant})
+	}
+	req.Messages = append(req.Messages, chatMessage{Role: "user", Content: prompt})
+	body, err := json.Marshal(req)
+	if err != nil {
+		return "", err
+	}
+	return c.complete(ctx, body)
+}

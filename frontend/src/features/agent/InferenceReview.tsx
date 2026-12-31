@@ -1,39 +1,26 @@
-import { useEffect, useState } from 'react'
-import { getButlerModel, providerLabels, type ButlerModelStatus } from '../../api/client.ts'
+import { useState } from 'react'
+import { providerLabels, type ButlerModelStatus } from '../../api/client.ts'
 import { Button } from '../../components/ui/button.tsx'
 import type { Dashboard } from './client.ts'
 import { inferInput, type InferenceInput, type Inquiry, type Share } from './inference.ts'
 
 export default function InferenceReview({
   question,
+  target,
   data,
   busy,
   onCancel,
   onSubmit,
 }: {
+  target?: ButlerModelStatus
   question: Inquiry
   data: Dashboard
   busy: boolean
   onCancel: () => void
   onSubmit: (v: InferenceInput) => void
 }) {
-  const [target, setTarget] = useState<ButlerModelStatus>()
-  const [failed, setFailed] = useState(false)
   const [share, setShare] = useState<Share>({})
   const { draft, history, image, mode } = question
-  useEffect(() => {
-    let live = true
-    getButlerModel()
-      .then((value) => {
-        if (live) setTarget(value)
-      })
-      .catch(() => {
-        if (live) setFailed(true)
-      })
-    return () => {
-      live = false
-    }
-  }, [])
   function choice(key: keyof Share, label: string) {
     return (
       <label className="flex items-start gap-2 py-1.5 text-text-primary">
@@ -57,11 +44,9 @@ export default function InferenceReview({
         <p>
           {target?.configured
             ? providerLabels[target.provider] + ' · ' + target.model
-            : failed
-              ? '暂时无法读取模型配置。'
-              : target
-                ? '请先在右上角 Bot 的模型设置中配置供应商和密钥。'
-                : '正在读取配置…'}
+            : target
+              ? '请在右上角 Bot 保存该服务商的密钥。'
+              : '正在读取配置，请确认聊天中的模型选择。'}
         </p>
         <blockquote className="whitespace-pre-wrap rounded-lg border border-border-default bg-bg-app p-2 text-text-primary">
           {question.prompt}

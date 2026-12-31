@@ -18,8 +18,9 @@ import { clearSakuraPack, importSakuraFolder, loadSakuraPack, revokeSakuraPack, 
  * 2. 只读订阅 useLiveStore 的连接状态与场景运行 note，驱动情绪与气泡（绝不反向写状态）。
  * 3. 外层容器 pointer-events-none，绝不阻挡户型画布拖拽与点选。
  */
-export default function MascotLayer({ userId, restricted, reserveRight, onInspect }: {
+export default function MascotLayer({ userId, storageScope, restricted, reserveRight, onInspect }: {
   userId?: string
+  storageScope?: string
   restricted?: boolean
   reserveRight?: boolean
   onInspect?: (id: string) => void
@@ -271,12 +272,13 @@ export default function MascotLayer({ userId, restricted, reserveRight, onInspec
         </PopoverTrigger>
       </div>}
       <ButlerPanel
-        key={JSON.stringify([userId, !!restricted])}
+        key={JSON.stringify([userId, storageScope, !!restricted])}
         layout={restricted ? { ...layout.panel, side: 'bottom', sideOffset: 6 } : layout.panel}
         live2d={live2d}
         modelName={cubism?.name}
         open={panelOpen}
         userId={userId}
+        storageScope={storageScope}
         restricted={restricted}
         onInspect={onInspect}
         onClose={() => setPanelOpen(false)}

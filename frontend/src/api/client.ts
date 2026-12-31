@@ -1063,17 +1063,17 @@ export type ButlerHabitReport = {
 
 export type ModelProvider = 'deepseek' | 'openai' | 'gemini' | 'custom'
 export const providerLabels = { deepseek:'DeepSeek', openai:'OpenAI', gemini:'Gemini', custom:'部署者配置的接口' }
-export type ButlerModelStatus = { model: string; provider:ModelProvider; vision:boolean; configured: boolean; personal: boolean }
+export type ButlerModelStatus = { providers?: ButlerModelStatus[]; model: string; provider:ModelProvider; vision:boolean; configured: boolean; personal: boolean }
 const modelPath = '/api/butler/model'
 const modelHeaders = (account?:string) => account ? { 'X-Model-User':account } : undefined
 export const getButlerModel = (account?:string) => request<ButlerModelStatus>(modelPath,{headers:modelHeaders(account)})
 export const saveButlerModel = (model: string, apiKey?: string, account?:string) =>
   request<ButlerModelStatus>(modelPath, { method: 'PUT', headers:modelHeaders(account), body: JSON.stringify({ model, apiKey }) })
-export const clearButlerModel = (account?:string) => request<ButlerModelStatus>(modelPath, { method: 'DELETE',headers:modelHeaders(account) })
+export const clearButlerModel = (account:string|undefined, provider:ModelProvider) => request<ButlerModelStatus>(modelPath+'?provider='+encodeURIComponent(provider), { method: 'DELETE',headers:modelHeaders(account) })
 
 /** 非破坏性测试外部 LLM（DeepSeek / OpenAI 兼容）连通性。 */
-export const probeButler = (account?:string) =>
-  request<ButlerProbeResult>('/api/butler/probe', {
+export const probeButler = (account:string|undefined, target:ButlerModelStatus) =>
+  request<ButlerProbeResult>('/api/butler/probe?'+new URLSearchParams({provider:target.provider, model:target.model, personal:String(target.personal)}), {
     headers:modelHeaders(account),
     method: 'POST',
     body: JSON.stringify({}),
@@ -1086,6 +1086,10 @@ export const parseButler = (input: {
   allowExternalLLM?: boolean
   expectedModel?: string
   expectedProvider?: string
+  expectedPersonal?: boolean
+  direct?: boolean
+  shareDevices?: boolean
+  history?: Array<{user:string; assistant:string}>
   forceFallback?: boolean
   clarifyItemId?: string
 },account?:string) =>

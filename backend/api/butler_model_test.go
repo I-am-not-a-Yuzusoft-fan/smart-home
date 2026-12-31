@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -64,17 +65,55 @@ func TestPersonalButlerModel(t *testing.T) {
 	}
 	for i, model := range []string{"gpt-4.1-mini", "gemini-3.1-flash-lite", "deepseek-flash"} {
 		provider := []string{"openai", "gemini", "deepseek"}[i]
-		request("PUT", `{"model":"`+model+`"}`, 400)
-		got := request("PUT", `{"model":"`+model+`","apiKey":"test-secret-key"}`, 200)
+		if i < 2 {
+			request("PUT", `{"model":"`+model+`"}`, 400)
+		} else {
+			request("PUT", `{"model":"`+model+`"}`, 200)
+		}
+		got := request("PUT", `{"model":"`+model+`","apiKey":"test-secret-key-`+provider+`"}`, 200)
 		if model != "deepseek-flash" {
-			if prev, err := reopened.read(path); err != nil || prev != nil {
+			if prev, err := reopened.read(path); err != nil || prev == nil || prev.APIKey != "test-secret-key" {
 				t.Fatal("a legacy revision could pick up another provider's credential")
 			}
 		}
-		if !strings.Contains(got, `"model":"`+model+`"`) || !strings.Contains(got, `"provider":"`+provider+`"`) || strings.Contains(got, `"vision":true`) != (i < 2) {
+		if !strings.Contains(got, `"model":"`+model+`"`) || !strings.Contains(got, `"provider":"`+provider+`"`) {
 			t.Fatalf("missing shared provider or model for %s", model)
 		}
 	}
+	var status struct {
+		Providers []struct {
+			Personal bool
+			Provider string
+		}
+	}
+	if json.Unmarshal([]byte(request("GET", "", 200)), &status) != nil || len(status.Providers) != 3 {
+		t.Fatal("missing provider catalog")
+	}
+	for _, option := range status.Providers {
+		if !option.Personal {
+			t.Fatal("missing saved provider", option.Provider)
+		}
+	}
+	for _, p := range []string{"bogus", "openai"} {
+		r := httptest.NewRequest("DELETE", "/api/butler/model?provider="+p, nil)
+		r.Header.Set("X-Requested-With", "fetch")
+		r.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, r)
+		if p == "bogus" && rec.Code != 400 || p == "openai" && rec.Code != 200 {
+			t.Fatal("unexpected delete", rec.Code, rec.Body.String())
+		}
+	}
+	if json.Unmarshal([]byte(request("GET", "", 200)), &status) != nil {
+		t.Fatal("catalog invalid")
+	}
+	for _, option := range status.Providers {
+		if option.Personal == (option.Provider == "openai") {
+			t.Fatal("cross-provider delete")
+		}
+	}
+	request("PUT", `{"model":"gpt-4.1"}`, 400)
+	request("PUT", `{"model":"gemini-3.5-flash-lite"}`, 200)
 	if !strings.Contains(request("DELETE", "", 200), `"personal":false`) {
 		t.Fatal("failed to clear")
 	}

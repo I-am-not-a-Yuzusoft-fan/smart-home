@@ -12,7 +12,7 @@ export type ToolIntent =
 
 const say = (text: string): ToolIntent => ({ kind: 'say', text })
 const view = (tab: Extract<ToolIntent, { kind: 'view' }>['view']): ToolIntent => ({ kind: 'view', view: tab })
-const denied = (name: string) => say('请在主界面右上角 Bot 的权限设置中开启「' + name + '」。')
+const denied = (name: string) => say('请在聊天窗口的「工具权限」中开启「' + name + '」。')
 function numberWord(s: string) {
   const digits = '零一二三四五六七八九'
   s = s.replaceAll('两', '二')

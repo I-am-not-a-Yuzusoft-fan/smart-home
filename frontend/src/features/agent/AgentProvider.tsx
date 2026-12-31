@@ -6,6 +6,7 @@ import { agentClient, type AgentUser, type Tick } from './client.ts'
 import { newestTick } from './polling.ts'
 import type { EditorPreview } from './ImportReview.tsx'
 
+import { KeyDialog } from '../mascot/ModelSettings.tsx'
 const AgentPanel = lazy(() => import('./AgentPanel.tsx'))
 export type AssistantScope = Workspace & { open: () => void; openModel: () => void; client: ReturnType<typeof agentClient>; tick?:Tick; publish:(t:Tick)=>void }
 const AgentContext = createContext<AssistantScope | null>(null)
@@ -15,20 +16,20 @@ export const useAssistantScope = () => useContext(AgentContext)
 export function AgentTrigger() {
   const agent = useContext(AgentContext)
   if (!agent) return null
-  const name = 'Agent 助手与 Dot 权限'
+  const name = '模型密钥'
   return <Button
     aria-label={name}
     title={name}
     className="relative"
     size="icon"
     variant="ghost"
-    onClick={agent.open}
+    onClick={agent.openModel}
   >
     <Bot className="size-4" />
   </Button>
 }
 
-export type Workspace = { user: AgentUser; version: number; plan: Plan; types: ItemType[]; canDraw: boolean; onApplied: (uncertain?: boolean) => Promise<void>
+export type Workspace = { user: AgentUser; version: number; plan: Plan; types: ItemType[]; canDraw: boolean; onApplied: (uncertain?: boolean, moved?:boolean) => Promise<void>
   reviewing: boolean; onPreview: (scene: EditorPreview | null) => void }
 type Props = Workspace & { children: ReactNode; enabled: boolean }
 
@@ -83,7 +84,8 @@ function AgentScope({ children, ...workspace }: Workspace & { children: ReactNod
   return <AgentContext.Provider value={available ? { ...workspace, client, open: () => show("tools"), openModel: () => show("model"), tick, publish:publishTick } : null}>
     {children}
     {shown && <Suspense fallback={<div role="status" className="fixed inset-x-0 top-3 z-50 text-center">正在打开 Agent…</div>}>
-      <AgentPanel startModel={shown==="model"} {...workspace} client={client} tick={tick} onTick={publishTick} onClose={() => show(false)} />
+      {shown==="model" ? <KeyDialog account={workspace.user.id} onClose={()=>show(false)}/> :
+        <AgentPanel {...workspace} client={client} tick={tick} onTick={publishTick} onClose={() => show(false)} />}
     </Suspense>}
   </AgentContext.Provider>
 }

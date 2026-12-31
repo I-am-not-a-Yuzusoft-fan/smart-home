@@ -42,3 +42,14 @@ func (c *LLMClient) Provider() string {
 func (c *LLMClient) Vision() bool {
 	return c.Provider() == "openai" || c.Provider() == "gemini"
 }
+
+// SelectVersion keeps the original transport and key within their provider.
+// Custom endpoints are pinned to the exact model chosen by the operator.
+func (c *LLMClient) SelectVersion(provider, model string) *LLMClient {
+	if !c.Configured() || provider != c.Provider() || (model != c.Model() && ModelProvider(model) != provider) {
+		return nil
+	}
+	clone := *c
+	clone.cfg.Model = model
+	return &clone
+}

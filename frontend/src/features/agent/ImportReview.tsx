@@ -85,6 +85,8 @@ type Props = ReviewData & {
   onAddItems?: (file: File) => void
   onAsk: (prompt: string) => void
   outbound?: React.ReactNode
+  directAdjust?: boolean
+  localAdjust?: boolean
   response?: string
 }
 
@@ -94,6 +96,7 @@ export type EditorPreview = {
   opacity: number
   token: string
   append: boolean
+  moves?: import('./client.ts').FurnitureMove[]
 }
 
 // Build view data without registering anything in the live inventory, edit
@@ -174,9 +177,33 @@ export function drawingFor(draft: Draft, result: PlanPreview, types: ItemType[],
     roomName: i.roomName,
     kind: types.find((t) => t.key === i.typeKey)?.kind ?? 'furniture',
   }))
-  return { plan, items, token: result.token, append: !!draft.append }
+  return { plan, items, token: result.token || crypto.randomUUID(), append: !!draft.append }
 }
 
+function downloadDraft(draft: Draft, result: PlanPreview) {
+  const data = {
+    format: 'smart-home-layout-1',
+    version: 1,
+    unit: 'cm',
+    walls: draft.walls,
+    rooms: result.layout.names ?? [],
+    items: (result.layout.objects ?? []).map(({ typeKey, name, x, y, rotation, roomName, roomHash }) => ({
+      typeKey,
+      name,
+      x,
+      y,
+      rotation,
+      roomName,
+      roomHash,
+    })),
+  }
+  const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }))
+  const a = document.createElement('a')
+  a.href = url
+  a.download = '房间草稿.json'
+  a.click()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
 export default function ImportReview({
   draft,
   result,
@@ -191,6 +218,8 @@ export default function ImportReview({
   onRetry,
   onAddItems,
   onAsk,
+  directAdjust,
+  localAdjust,
   outbound,
   response,
 }: Props) {
@@ -211,6 +240,11 @@ export default function ImportReview({
   const [opacity, setOpacity] = useState(82)
   const changed = editable && Number(span) !== b.width
   const items = result.layout.objects ?? []
+  const stacked = items.flatMap((i) => {
+    if (!['lamp', 'desk_lamp'].includes(i.typeKey)) return []
+    const table = items.find((j) => ['desk', 'table'].includes(j.typeKey) && i.x === j.x && i.y === j.y)
+    return table ? [i.name + '放在' + table.name + '上'] : []
+  })
   useLayoutEffect(() => {
     onPreview({ ...drawing, opacity: opacity / 100 })
   }, [drawing, onPreview, opacity])
@@ -220,7 +254,14 @@ export default function ImportReview({
     <div data-agent-review="true" className="flex min-h-0 flex-1 flex-col gap-2 px-3 pb-3 pt-2 text-xs">
       <div className="min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain leading-relaxed">
         <div className="space-y-1 rounded-xl border border-border-default bg-bg-app p-2.5">
-          <p className="font-semibold text-sm">编辑画布上的布局合适吗？</p>
+          <p className="font-semibold text-sm">
+            {draft.previewOnly ? '独立草稿 · 仅预览' : '编辑画布上的布局合适吗？'}
+          </p>
+          {draft.previewOnly && <p>当前户型保持原样。可下载 JSON 到空白家庭导入。</p>}
+          {result.layout.names?.length === 1 && <p>房间名称 · {result.layout.names[0].name}</p>}
+          {stacked.map((text) => (
+            <p key={text}>{text}</p>
+          ))}
           <p>
             {draft.append ? '仅追加物品' : '已绘制 ' + result.rooms + ' 个房间'} · {result.area} ㎡ · 新增{' '}
             {items.length} 件物品
@@ -228,7 +269,7 @@ export default function ImportReview({
           <p>
             {scale} · 宽 {+(b.width / 100).toFixed(2)} 米 × 深 {+(b.height / 100).toFixed(2)} 米
           </p>
-          {scale.includes('估算') && <p className="text-text-secondary">比例为估算，可在下方修改总宽。</p>}
+          {editable && scale.includes('估算') && <p className="text-text-secondary">比例为估算，可在下方修改总宽。</p>}
           <p>{summary}</p>
         </div>
         {!!result.conflicts?.length && (
@@ -291,7 +332,9 @@ export default function ImportReview({
             ))}
           </details>
         )}
-        <p className="text-text-secondary">尚未写入。确认后可在当前页面整体撤销，不绑定或操作真机。</p>
+        {!draft.previewOnly && (
+          <p className="text-text-secondary">尚未写入。确认后可在当前页面整体撤销，不绑定或操作真机。</p>
+        )}
       </div>
       {response && (
         <p className="max-h-16 overflow-y-auto text-text-primary" role="status">
@@ -315,7 +358,7 @@ export default function ImportReview({
           placeholder="例如，把沙发左移 20 厘米"
         />
         <Button type="submit" size="sm" disabled={busy}>
-          模型外发预览
+          {directAdjust ? '让 AI 调整' : localAdjust && /移|挪|搬|放到/.test(adjust) ? '预览移动' : '模型外发预览'}
         </Button>
       </form>
       {expired && <p>预览已过期，请重新生成。</p>}
@@ -323,7 +366,11 @@ export default function ImportReview({
         <Button size="sm" disabled={busy} onClick={onCancel}>
           取消
         </Button>
-        {changed || expired ? (
+        {draft.previewOnly ? (
+          <Button size="sm" variant="default" disabled={busy} onClick={() => downloadDraft(draft, result)}>
+            下载草稿 JSON
+          </Button>
+        ) : changed || expired ? (
           <Button
             variant="default"
             size="sm"

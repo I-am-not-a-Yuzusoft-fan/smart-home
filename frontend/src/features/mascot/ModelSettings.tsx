@@ -1,201 +1,176 @@
 import { useEffect, useState } from 'react'
-import { ArrowLeft, KeyRound, PlugZap } from 'lucide-react'
+import { KeyRound, Trash2 } from 'lucide-react'
+import { Dialog, DialogContent, DialogTitle, DialogDescription } from '../../components/ui/dialog.tsx'
 import {
   clearButlerModel,
   getButlerModel,
   probeButler,
   saveButlerModel,
-  type ButlerModelStatus,
   providerLabels,
+  type ButlerModelStatus,
 } from '../../api/client.ts'
+import { catalog, keyProviders, modelChangeEvent, type KeyProvider } from './ChatModels.tsx'
 
-const flash = 'deepseek-flash'
-const catalog = {
-  deepseek: [flash, 'deepseek-v4-pro'],
-  openai: ['gpt-4.1-mini', 'gpt-4.1'],
-  gemini: ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite'],
-}
-type Provider = keyof typeof catalog
-const providers = Object.keys(catalog) as Provider[]
-const owner = (model: string) => providers.find((p) => catalog[p].includes(model)) ?? 'deepseek'
-const field =
-  'mt-1 w-full rounded-md border border-border-default bg-bg-app px-2.5 py-2 text-text-primary focus:outline-accent'
-
-export default function ModelSettings({ onBack, account }: { account?: string; onBack?: () => void }) {
+const button =
+  'rounded-lg border border-border-default bg-bg-surface px-2.5 py-1.5 text-text-primary hover:bg-bg-subtle disabled:opacity-50'
+export default function ModelSettings({ account, onBack }: { account?: string; onBack?: () => void }) {
   const [status, setStatus] = useState<ButlerModelStatus>()
-  const [model, setModel] = useState(flash)
-  const provider = owner(model)
-  const canReuse = status?.personal && status.provider === provider
-  const [key, setKey] = useState('')
-  const [busy, setBusy] = useState(true)
-  const [notice, setNotice] = useState('正在读取设置…')
-
+  const [keys, setKeys] = useState<Partial<Record<KeyProvider, string>>>({})
+  const [notice, setNotice] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [confirm, setConfirm] = useState<KeyProvider>()
   useEffect(() => {
-    let active = true
+    let live = true
     getButlerModel(account)
-      .then((result) => {
-        if (!active) return
-        setStatus(result)
-        if (result.provider !== 'custom') setModel(result.model)
-        setNotice('')
+      .then((s) => {
+        if (live) setStatus(s)
       })
       .catch(() => {
-        if (active) setNotice('读取失败，请重试或重新保存。')
-      })
-      .finally(() => {
-        if (active) setBusy(false)
+        if (live) setNotice('读取密钥状态失败，请重新打开。')
       })
     return () => {
-      active = false
+      live = false
     }
   }, [account])
-
-  async function update(clear: boolean) {
-    if (clear && !window.confirm('清除当前账号的模型和密钥，恢复服务端默认设置？')) return
+  async function update(provider: KeyProvider, action: 'test' | 'delete' | 'save', current?: ButlerModelStatus) {
+    if (busy || !status) return
+    setConfirm(undefined)
     setBusy(true)
+    setNotice('')
     try {
-      const result = clear
-        ? await clearButlerModel(account)
-        : await saveButlerModel(model, key.trim() || undefined, account)
+      if (action === 'test') {
+        if (!current?.configured) return
+        const result = await probeButler(account, current)
+        setNotice(providerLabels[provider] + ' · ' + (result.ok ? result.milliseconds + ' ms · ' : '') + result.detail)
+        return
+      }
+      const key = keys[provider]?.trim()
+      if (action === 'save' && !key) return
+      const result =
+        action === 'delete'
+          ? await clearButlerModel(account, provider)
+          : await saveButlerModel(current?.model ?? catalog[provider][0], key, account)
+      setKeys((previous) => ({ ...previous, [provider]: '' }))
       setStatus(result)
-      setModel(result.provider !== 'custom' ? result.model : flash)
-      setKey('')
-      setNotice(clear ? '已恢复默认设置。' : '已保存。仍需在对话中逐次确认外发。')
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : '操作失败，请重试。')
+      setNotice(providerLabels[provider] + (action === 'save' ? ' 密钥已保存' : ' 个人密钥已删除'))
+      window.dispatchEvent(new Event(modelChangeEvent))
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : '操作失败，请重试。')
     } finally {
       setBusy(false)
     }
   }
-
-  async function testConnection() {
-    if (busy || !status?.configured) return
-    setBusy(true)
-    setNotice('正在测试已保存的模型连接…')
-    try {
-      const result = await probeButler(account)
-      setNotice(result.ok ? `${result.model} · ${result.milliseconds} ms · ${result.detail}` : result.detail)
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : '连接测试失败。')
-    } finally {
-      setBusy(false)
-    }
-  }
-
   return (
-    <form
-      className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4 text-xs text-text-secondary"
-      onSubmit={(e) => {
-        e.preventDefault()
-        void update(false)
+    <div className="min-h-0 space-y-3 overflow-y-auto p-1 text-xs leading-relaxed text-text-secondary">
+      {onBack && (
+        <button className={button} type="button" onClick={onBack}>
+          返回对话
+        </button>
+      )}
+      {keyProviders.map((provider) => {
+        const option =
+          status?.providers?.find((o) => o.provider === provider) ??
+          (status?.provider === provider ? status : undefined)
+        const name = providerLabels[provider]
+        return (
+          <form
+            key={provider}
+            onSubmit={(e) => {
+              e.preventDefault()
+              void update(provider, 'save', option)
+            }}
+            className="space-y-2 rounded-xl border border-border-default bg-bg-app/50 p-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-1">
+              <label htmlFor={'secret-' + provider} className="text-sm font-semibold text-text-primary">
+                {name}
+              </label>
+              <span className={option?.configured ? 'text-accent' : 'text-text-muted'}>
+                {!status
+                  ? '正在读取…'
+                  : option?.personal
+                    ? '个人密钥已保存'
+                    : option?.configured
+                      ? '使用服务端配置'
+                      : '未配置'}
+              </span>
+            </div>
+            <div className="flex gap-2">
+              <input
+                className="min-w-0 flex-1 rounded-lg border border-border-default bg-bg-surface px-2 py-2 text-text-primary focus:outline-accent"
+                aria-label={name + ' API Key'}
+                id={'secret-' + provider}
+                type="password"
+                autoComplete="new-password"
+                spellCheck={false}
+                maxLength={512}
+                disabled={!status || busy}
+                placeholder={option?.personal ? '输入新密钥替换' : '输入 ' + name + ' API Key'}
+                value={keys[provider] ?? ''}
+                onChange={(e) => setKeys({ ...keys, [provider]: e.target.value })}
+              />
+              <button
+                disabled={busy || !keys[provider]?.trim()}
+                aria-label={'保存 ' + name + ' 密钥'}
+                className="shrink-0 rounded-lg bg-accent px-3 font-medium text-accent-foreground disabled:opacity-50"
+              >
+                保存
+              </button>
+            </div>
+            {option?.configured && (
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  className={button}
+                  disabled={busy || !!keys[provider]}
+                  onClick={() => void update(provider, 'test', option)}
+                >
+                  测试已保存密钥
+                </button>
+                {option.personal && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className="flex items-center gap-1 text-status-danger"
+                    onClick={() => (confirm === provider ? void update(provider, 'delete') : setConfirm(provider))}
+                  >
+                    <Trash2 size={13} />
+                    {confirm === provider ? '确认删除 ' + name : '删除密钥'}
+                  </button>
+                )}
+                {confirm === provider && (
+                  <button type="button" className={button} onClick={() => setConfirm(undefined)}>
+                    取消
+                  </button>
+                )}
+              </div>
+            )}
+          </form>
+        )
+      })}
+      <div role="status" className="font-medium text-text-primary empty:hidden">
+        {busy ? '正在处理…' : notice}
+      </div>
+      <p>三个密钥仅供当前账号使用。测试会发出简短请求，可能产生费用，不附带聊天或家庭数据。请勿把密钥发到聊天中。</p>
+    </div>
+  )
+}
+export function KeyDialog({ account, onClose }: { account: string; onClose: () => void }) {
+  return (
+    <Dialog
+      open
+      onOpenChange={(next) => {
+        if (!next) onClose()
       }}
     >
-      <div className="flex items-center justify-between">
-        {onBack ? (
-          <button type="button" onClick={onBack} className="flex items-center gap-1 font-medium text-text-primary">
-            <ArrowLeft size={14} /> 返回对话
-          </button>
-        ) : (
-          <strong className="text-sm text-text-primary">共享模型配置</strong>
-        )}
-        <span className="text-[11px] text-text-muted">
-          {status?.personal ? '个人密钥已保存' : status?.configured ? '使用服务端配置' : '未配置个人密钥'}
-        </span>
-      </div>
-      <div className="rounded-lg bg-bg-subtle p-3">
-        <strong className="text-text-primary">
-          {status?.configured ? '正在使用 ' + providerLabels[status.provider] + ' · ' + status.model : '当前仅本地处理'}
-        </strong>
-        <p className="mt-1 leading-relaxed">
-          AI 控制、Agent、Dot 共用此设置。每次外发都需要单独确认。
-          {provider === 'deepseek' ? '该选项使用文字和户型坐标。' : '该选项还支持经授权的缩略图。'}
-        </p>
-      </div>
-      <label>
-        供应商
-        <select
-          className={field}
-          value={provider}
-          disabled={busy}
-          onChange={(e) => {
-            setKey('')
-            setNotice('')
-            setModel(catalog[e.target.value as Provider][0])
-          }}
-        >
-          {providers.map((p) => (
-            <option key={p} value={p}>
-              {providerLabels[p]}
-            </option>
-          ))}
-        </select>
-      </label>
-      <label>
-        模型
-        <select className={field} value={model} disabled={busy} onChange={(e) => setModel(e.target.value)}>
-          {catalog[provider].map((m) => (
-            <option value={m} key={m}>
-              {m}
-            </option>
-          ))}
-        </select>
-      </label>
-      <label>
-        <span className="flex items-center gap-1">
-          <KeyRound size={13} /> API Key
-        </span>
-        <input
-          type="password"
-          autoComplete="new-password"
-          maxLength={512}
-          value={key}
-          required={!canReuse}
-          disabled={busy}
-          className={field}
-          placeholder={canReuse ? '已保存，留空沿用原密钥' : '输入 ' + providerLabels[provider] + ' API Key'}
-          onChange={(e) => setKey(e.target.value)}
-        />
-      </label>
-      <p className="text-[11px] leading-relaxed text-text-muted">
-        仅当前账号使用，保存后替换原配置。跨供应商必须重新填写密钥。清除后恢复部署者配置。请勿在聊天中粘贴密钥。
-      </p>
-      <div role="status" className="text-[11px] text-text-primary">
-        {notice}
-      </div>
-      <div className="mt-auto flex items-center gap-3">
-        <button
-          disabled={busy || (!key.trim() && !canReuse)}
-          className="flex-1 rounded-lg bg-accent py-2 font-medium text-accent-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
-        >
-          保存设置
-        </button>
-        {(status?.personal || !status) && (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void update(true)}
-            className="rounded-lg border border-border-default px-3 py-2 text-text-primary hover:bg-bg-subtle"
-          >
-            清除配置
-          </button>
-        )}
-      </div>
-      {status?.configured && (
-        <div className="flex items-center gap-2 border-t border-border-default pt-2">
-          <p className="text-[11px] leading-relaxed">
-            测速会向已保存的外部模型发送固定测试语句，可能产生费用。不会附加提问或设备信息。
-          </p>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void testConnection()}
-            className="flex min-h-9 shrink-0 items-center gap-1 rounded-lg border border-border-default px-2 hover:bg-bg-subtle disabled:opacity-45"
-          >
-            <PlugZap size={13} />
-            测速
-          </button>
-        </div>
-      )}
-    </form>
+      <DialogContent className="flex max-h-[92dvh] w-[95vw] max-w-md flex-col gap-3 p-4">
+        <DialogTitle className="flex items-center gap-2">
+          <KeyRound size={18} className="text-accent" />
+          模型密钥
+        </DialogTitle>
+        <DialogDescription>各服务商单独保存。请在智能管家对话框选择服务商和模型版本。</DialogDescription>
+        <ModelSettings account={account} />
+      </DialogContent>
+    </Dialog>
   )
 }

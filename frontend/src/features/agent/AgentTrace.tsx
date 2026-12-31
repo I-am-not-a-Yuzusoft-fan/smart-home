@@ -344,7 +344,7 @@ export default function AgentTrace({ client, data, version, canDraw, onApplied, 
           </div>}
 
           {/* 智能家具识别、布局与挂墙关联 */}
-          {!data.tools.import ? <p className="text-xs">需要命名或布置时，请先在 Bot 授权「导入房间与物品」。</p> : <div className="space-y-1.5 rounded-md border border-border-default bg-bg-surface p-2 text-xs">
+          {!data.tools.import ? <p className="text-xs">需要命名或布置时，请先在聊天的「工具权限」中授权「导入房间与物品」。</p> : <div className="space-y-1.5 rounded-md border border-border-default bg-bg-surface p-2 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-1">
               <label className="flex items-center gap-2 font-medium">
                 <input type="checkbox" checked={includeItems}

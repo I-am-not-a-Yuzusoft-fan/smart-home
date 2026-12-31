@@ -53,7 +53,16 @@ export type SuggestedItem = AgentItemDraft & {
   wallMounted: boolean
   matchedOpening: boolean
 }
+export type MoveRequest={itemId:string;dx:number;dy:number;ontoId?:string}
+export type FurnitureMove={id:string;name:string;typeKey:string;fromX:number;fromY:number;x:number;y:number;rotation:number;roomName?:string;roomHash?:string}
+export type MovePreview=Ticket & {moves:FurnitureMove[]}
+export type RoomSpec = {
+  widthCm?:number; depthCm?:number; areaM2?:number; name:string; kind:string
+  furniture:Array<{name:string;typeKey:string;x?:number;y?:number;on?:string}>
+}
 export type PlanPreview = Ticket & {
+  draft?:Draft
+  previewOnly?:boolean
   rooms: number
   segments: number
   doors: number
@@ -73,7 +82,7 @@ export type SwitchPreview = LightPreview & { physical: boolean; on: boolean }
 export type ImportItem = {name:string; typeKey:string; x:number; y:number; rotation:number; roomName?:string; roomHash?:string}
 export type RoomHint = {hash:string; name:string; kind:string}
 export type PlacedItem = ImportItem & {wall?: number; fixed:boolean; reason?:string}
-export type Draft = { version: number; walls: DraftWall[]; automatic?:boolean; append?:boolean; items?:ImportItem[]; rooms?:RoomHint[] }
+export type Draft = { previewOnly?:boolean; version: number; walls: DraftWall[]; automatic?:boolean; append?:boolean; items?:ImportItem[]; rooms?:RoomHint[] }
 export const dueCount = (d:Dashboard) => d.items.filter(i=>i.due).length + (d.entries?.filter(e=>e.due).length ?? 0)
 
 
@@ -106,7 +115,9 @@ export function agentClient({ id: userID, householdId, accessRevision }: AgentUs
     cancel: (rev: number, token: string) => call<{ cancelled: true }>('/preview', 'DELETE', rev, { token }),
     confirm: (rev: number, itemId: string, token: string) =>
       call<{ status: string }>('/confirm', 'POST', rev, { itemId, token }),
-    previewPlan: (rev: number, draft: Draft) => call<PlanPreview>('/plan/preview', 'POST', rev, draft),
+    previewMove:(rev:number,version:number,move:MoveRequest)=>call<MovePreview>('/plan/preview','POST',rev,{version,move}),
+    applyMove:(rev:number,version:number,move:MoveRequest,token:string)=>call<{moved:number}>('/plan','POST',rev,{version,move,token}),
+    previewPlan: (rev: number, draft: Draft & {room?: RoomSpec}) => call<PlanPreview>('/plan/preview', 'POST', rev, draft),
     applyPlan: (rev: number, draft: Draft, token: string) =>
       call<{ version: number }>('/plan', 'POST', rev, { ...draft, token }),
   }

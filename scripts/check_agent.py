@@ -29,7 +29,7 @@ def run(browser, fixture, task):
         assert initial.value.status == 200
         panel = page.get_by_role("dialog", name=re.compile("Agent 助手"))
         with page.expect_response("**/api/agent") as dashboard:
-            page.get_by_role("button", name="Agent 助手").click()
+            permissions(page)
         assert dashboard.value.status == 200
         panel.get_by_role("checkbox", name="启用 Agent 模式").check()
         print("initial tick requests", len(ticks))
@@ -46,9 +46,19 @@ def run(browser, fixture, task):
         context.close()
 
 
-def open_chat(page, mode):
-    page.get_by_role("button", name="打开智能管家").click()
+def chat_window(page):
     win = page.get_by_role("dialog", name="智能管家对话")
+    if not win.is_visible():
+        page.get_by_role("button", name="打开智能管家").click()
+    return win
+
+
+def permissions(page):
+    chat_window(page).get_by_role("button", name="工具权限", exact=True).click()
+
+
+def open_chat(page, mode):
+    win = chat_window(page)
     win.get_by_role("button", name=mode, exact=True).click()
     expect(win.get_by_label(mode + " 指令")).to_be_visible()
     expect(win.get_by_role("button", name="保存授权")).to_have_count(0)
@@ -96,9 +106,13 @@ def trace(page, panel, writes):
         k = next(p["cm_per_px"] for p in plans if p["file"] == name + ".png")
         strokes = panel.locator('svg[aria-label="自动描图预览"] g > line:first-child')
         expect(strokes).to_have_count(walls)
-        lines = strokes.evaluate_all(
-            "(els) => els.map(e => ['x1','y1','x2','y2'].map(k => Number(e.getAttribute(k))))"
+        # Read a single mounted SVG. Switching samples can replace the entire
+        # drawing between the visibility assertion and a non-waiting evaluate_all.
+        lines = strokes.first.evaluate(
+            """line => Array.from(line.ownerSVGElement.querySelectorAll('g > line:first-child'),
+               el => ['x1','y1','x2','y2'].map(k => Number(el.getAttribute(k))))"""
         )
+        assert len(lines) == walls, (name, len(lines), walls)
         w, h = (round((max(line[i+2] for line in lines) - min(line[i] for line in lines)) * k) for i in [0, 1])
         assert abs(w-width) <= 1 and abs(h-height) <= 1, (name, w, h)
         if name == "l-shape-88":
@@ -438,7 +452,7 @@ def memory(page, panel, writes):
     click("今天完成")
     expect(panel.get_by_text("今天已完成", exact=True)).to_be_visible()
     page.keyboard.press("Escape")
-    page.get_by_role("button", name="Agent 助手").click()
+    permissions(page)
     panel = page.get_by_role("dialog", name=re.compile("Agent 助手"))
     page.set_viewport_size({"width": 390, "height": 844})
     page.screenshot(path=".cache/agent-permissions-mobile.png")

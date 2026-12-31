@@ -1,32 +1,19 @@
-import { getButlerModel, providerLabels, type ButlerModelStatus } from '../../api/client.ts'
-import { useState, useEffect } from 'react'
+import { providerLabels, type ButlerModelStatus } from '../../api/client.ts'
+import { useState } from 'react'
 import { Info, ShieldCheck, Sparkles } from 'lucide-react'
 
 /** 只在本次预览存活期间授权。返回、关闭或提交都会卸载并丢弃勾选。 */
 export default function ExternalReview({
   question,
+  target,
   onCancel,
   onConfirm,
 }: {
+  target?: ButlerModelStatus
   question: string
   onCancel: () => void
   onConfirm: (question: string, target: ButlerModelStatus) => void
 }) {
-  const [target, setTarget] = useState<ButlerModelStatus>()
-  const [failed, setFailed] = useState(false)
-  useEffect(() => {
-    let live = true
-    getButlerModel()
-      .then((m) => {
-        if (live) setTarget(m)
-      })
-      .catch(() => {
-        if (live) setFailed(true)
-      })
-    return () => {
-      live = false
-    }
-  }, [])
   const [agreed, setAgreed] = useState(false)
   return (
     <section
@@ -47,13 +34,11 @@ export default function ExternalReview({
           }}
         >
           <Sparkles className="h-2.5 w-2.5" />
-          {failed
-            ? '无法读取配置'
-            : target?.configured
-              ? providerLabels[target.provider] + ' · ' + target.model
-              : target
-                ? '请先配置模型'
-                : '读取模型…'}
+          {target?.configured
+            ? providerLabels[target.provider] + ' · ' + target.model
+            : target
+              ? '请在 Bot 保存该服务商的密钥'
+              : '读取模型…'}
         </span>
       </div>
 

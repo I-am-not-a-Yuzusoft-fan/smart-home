@@ -22,6 +22,7 @@ import (
 // or layout repair. The model never receives a session, DB ID or write token.
 type inferenceInput struct {
 	Mode         string     `json:"mode"`
+	Personal     *bool      `json:"personal,omitempty"`
 	Provider     string     `json:"provider"`
 	Model        string     `json:"model"`
 	Prompt       string     `json:"prompt"`
@@ -79,7 +80,7 @@ func (s *Server) infer(w http.ResponseWriter, r *http.Request) {
 			if (p.Append || len(p.Items) > 0 || len(p.Rooms) > 0) && !t.Import {
 				return nil, agentDenied()
 			}
-			version, err := a.checkPlan(p.Version, p.Append)
+			version, err := a.checkDraft(*p)
 			if err != nil {
 				return nil, err
 			}
@@ -121,7 +122,7 @@ func (j *inferenceJob) verify(ctx context.Context, r *http.Request, accounts *PG
 		return err
 	}
 	if j.in.Draft != nil {
-		current, err := a.checkPlan(j.in.Draft.Version, j.in.Draft.Append)
+		current, err := a.checkDraft(*j.in.Draft)
 		if err != nil {
 			return err
 		}
@@ -180,12 +181,8 @@ func (s *Server) runInference(w http.ResponseWriter, r *http.Request, accounts *
 	}
 	var feedback any
 	for step := 1; step <= 2; step++ {
-		llm, _, e := s.modelFor(r)
-		if e != nil || !llm.Configured() {
-			writeError(w, 400, gen.VALIDATIONFAILED, "请先在 Bot 配置可用的模型。")
-			return
-		}
-		if llm.Provider() != j.in.Provider || llm.Model() != j.in.Model || !agentEnabled() {
+		llm, e := s.selectedModel(r, j.in.Provider, j.in.Model, j.in.Personal)
+		if e != nil || !llm.Configured() || llm.Provider() != j.in.Provider || llm.Model() != j.in.Model || !agentEnabled() {
 			writeError(w, 409, gen.CONFLICT, "模型或渠道已更新，请重新预览。")
 			return
 		}

@@ -991,11 +991,12 @@ func (e TransformSelectionJSONBodyAction) Valid() bool {
 
 // ButlerModelStatus defines model for ButlerModelStatus.
 type ButlerModelStatus struct {
-	Configured bool   `json:"configured"`
-	Model      string `json:"model"`
-	Personal   bool   `json:"personal"`
-	Provider   string `json:"provider"`
-	Vision     bool   `json:"vision"`
+	Configured bool                 `json:"configured"`
+	Model      string               `json:"model"`
+	Personal   bool                 `json:"personal"`
+	Provider   string               `json:"provider"`
+	Providers  *[]ButlerModelStatus `json:"providers,omitempty"`
+	Vision     bool                 `json:"vision"`
 }
 
 // Capability 能力项是类型级定义，不是实例值。值域校验读这里，不写数据库 CHECK。
@@ -1706,6 +1707,11 @@ type ExecuteButlerJSONBody struct {
 	DeleteToken       *string `json:"deleteToken,omitempty"`
 }
 
+// ClearButlerModelParams defines parameters for ClearButlerModel.
+type ClearButlerModelParams struct {
+	Provider *string `form:"provider,omitempty" json:"provider,omitempty"`
+}
+
 // SaveButlerModelJSONBody defines parameters for SaveButlerModel.
 type SaveButlerModelJSONBody struct {
 	ApiKey *string                      `json:"apiKey,omitempty"`
@@ -1720,14 +1726,28 @@ type ParseButlerJSONBody struct {
 	AllowExternalLLM *bool   `json:"allowExternalLLM,omitempty"`
 	ClarifyItemId    *string `json:"clarifyItemId,omitempty"`
 	ConversationId   string  `json:"conversationId"`
+	Direct           *bool   `json:"direct,omitempty"`
 
 	// ExpectedModel 确认预览时显示的模型
-	ExpectedModel *string `json:"expectedModel,omitempty"`
+	ExpectedModel    *string `json:"expectedModel,omitempty"`
+	ExpectedPersonal *bool   `json:"expectedPersonal,omitempty"`
 
 	// ExpectedProvider 确认预览时显示的供应商
 	ExpectedProvider *string `json:"expectedProvider,omitempty"`
 	ForceFallback    *bool   `json:"forceFallback,omitempty"`
-	Utterance        string  `json:"utterance"`
+	History          *[]struct {
+		Assistant string `json:"assistant"`
+		User      string `json:"user"`
+	} `json:"history,omitempty"`
+	ShareDevices *bool  `json:"shareDevices,omitempty"`
+	Utterance    string `json:"utterance"`
+}
+
+// ProbeButlerParams defines parameters for ProbeButler.
+type ProbeButlerParams struct {
+	Provider *string `form:"provider,omitempty" json:"provider,omitempty"`
+	Model    *string `form:"model,omitempty" json:"model,omitempty"`
+	Personal *bool   `form:"personal,omitempty" json:"personal,omitempty"`
 }
 
 // ListCommandLogsParams defines parameters for ListCommandLogs.
@@ -1887,9 +1907,9 @@ type ServerInterface interface {
 	// ExecuteButler 下发用户确认后的智能管家指令（经统一控制层 CommandHandler 执行）
 	// (POST /api/butler/execute)
 	ExecuteButler(w http.ResponseWriter, r *http.Request)
-	// ClearButlerModel 清除个人密钥及设置并恢复服务端默认配置
+	// ClearButlerModel 清除指定供应商个人密钥，未指定时清除全部个人密钥
 	// (DELETE /api/butler/model)
-	ClearButlerModel(w http.ResponseWriter, r *http.Request)
+	ClearButlerModel(w http.ResponseWriter, r *http.Request, params ClearButlerModelParams)
 	// GetButlerModel 查看本人模型设置，密钥不回传
 	// (GET /api/butler/model)
 	GetButlerModel(w http.ResponseWriter, r *http.Request)
@@ -1901,7 +1921,7 @@ type ServerInterface interface {
 	ParseButler(w http.ResponseWriter, r *http.Request)
 	// ProbeButler 非破坏性检测外部 LLM（DeepSeek / OpenAI 兼容）连通性
 	// (POST /api/butler/probe)
-	ProbeButler(w http.ResponseWriter, r *http.Request)
+	ProbeButler(w http.ResponseWriter, r *http.Request, params ProbeButlerParams)
 	// ListButlerSuggestions 获取基于真实操作日志挖掘的可解释习惯建议（E4）
 	// (GET /api/butler/suggestions)
 	ListButlerSuggestions(w http.ResponseWriter, r *http.Request)
@@ -2088,9 +2108,9 @@ func (_ Unimplemented) ExecuteButler(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
-// ClearButlerModel 清除个人密钥及设置并恢复服务端默认配置
+// ClearButlerModel 清除指定供应商个人密钥，未指定时清除全部个人密钥
 // (DELETE /api/butler/model)
-func (_ Unimplemented) ClearButlerModel(w http.ResponseWriter, r *http.Request) {
+func (_ Unimplemented) ClearButlerModel(w http.ResponseWriter, r *http.Request, params ClearButlerModelParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -2114,7 +2134,7 @@ func (_ Unimplemented) ParseButler(w http.ResponseWriter, r *http.Request) {
 
 // ProbeButler 非破坏性检测外部 LLM（DeepSeek / OpenAI 兼容）连通性
 // (POST /api/butler/probe)
-func (_ Unimplemented) ProbeButler(w http.ResponseWriter, r *http.Request) {
+func (_ Unimplemented) ProbeButler(w http.ResponseWriter, r *http.Request, params ProbeButlerParams) {
 	w.WriteHeader(http.StatusNotImplemented)
 }
 
@@ -2498,8 +2518,27 @@ func (siw *ServerInterfaceWrapper) ExecuteButler(w http.ResponseWriter, r *http.
 // ClearButlerModel operation middleware
 func (siw *ServerInterfaceWrapper) ClearButlerModel(w http.ResponseWriter, r *http.Request) {
 
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ClearButlerModelParams
+
+	// ------------- Optional query parameter "provider" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "provider", r.URL.Query(), &params.Provider, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "provider"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "provider", Err: err})
+		}
+		return
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.ClearButlerModel(w, r)
+		siw.Handler.ClearButlerModel(w, r, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -2554,8 +2593,53 @@ func (siw *ServerInterfaceWrapper) ParseButler(w http.ResponseWriter, r *http.Re
 // ProbeButler operation middleware
 func (siw *ServerInterfaceWrapper) ProbeButler(w http.ResponseWriter, r *http.Request) {
 
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ProbeButlerParams
+
+	// ------------- Optional query parameter "provider" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "provider", r.URL.Query(), &params.Provider, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "provider"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "provider", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "model" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "model", r.URL.Query(), &params.Model, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "model"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "model", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "personal" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "personal", r.URL.Query(), &params.Personal, runtime.BindQueryParameterOptions{Type: "boolean", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "personal"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "personal", Err: err})
+		}
+		return
+	}
+
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		siw.Handler.ProbeButler(w, r)
+		siw.Handler.ProbeButler(w, r, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {

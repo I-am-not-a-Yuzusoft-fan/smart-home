@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/policy"
 	"io"
 	"log/slog"
 	"net/http"
@@ -136,15 +137,15 @@ func TestProviderKeyNotReadableByBlueRevision(t *testing.T) {
 	r := httptest.NewRequest("GET", "/api/butler/model", nil)
 	r = r.WithContext(context.WithValue(r.Context(), accountKey{}, acct))
 	for _, model := range []string{"deepseek-flash", "gpt-4.1-mini", "gemini-3.1-flash-lite", "deepseek-v4-pro"} {
-		if err := server.savePersonalModel(r, personalModel{Model: model, APIKey: "fixture"}); err != nil {
+		if err := server.savePersonalModel(r, personalModel{Model: model, APIKey: "fixture-" + model}); err != nil {
 			t.Fatal(err)
 		}
 		legacy, err := server.readModelSlot(r, "")
-		if err != nil || (legacy != nil) != strings.HasPrefix(model, "deepseek-") {
+		if err != nil || legacy == nil || !strings.HasPrefix(legacy.APIKey, "fixture-deepseek-") {
 			t.Fatal("legacy secret mismatch", model)
 		}
-		current, err := server.readPersonalModel(r)
-		if err != nil || current == nil || current.Model != model {
+		current, err := server.readProvider(r, policy.ModelProvider(model))
+		if err != nil || current == nil || current.Model != model || current.APIKey != "fixture-"+model {
 			t.Fatal("provider lost", model)
 		}
 	}

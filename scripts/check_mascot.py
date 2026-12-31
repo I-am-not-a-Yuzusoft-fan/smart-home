@@ -74,7 +74,9 @@ def check(browser, url, renderer, width, height):
     avatar.click()
     check_dialog(moved_again)
     expect(field).to_have_value("未发送的草稿")
-    dialog.get_by_title("模型设置").click()
+    dialog.get_by_role("button", name=re.compile("模型密钥|工具权限")).click()
+    if page.get_by_role("dialog", name=re.compile("Agent 助手")).is_visible():
+        page.keyboard.press("Escape")
     page.keyboard.press("Escape")
     expect(dialog).to_have_count(0)
     avatar.click()

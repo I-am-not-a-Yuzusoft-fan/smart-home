@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -72,6 +73,24 @@ func TestInferenceBrowser(t *testing.T) {
 	a := agentSetup(t, "latest")
 	a.withModel(t, func(input string) string {
 		switch {
+		case strings.Contains(input, "你是用户的 AI 助手"):
+			if strings.Contains(input, "模拟不可用") {
+				return ""
+			}
+			if strings.Contains(input, "上一条") && strings.Contains(input, "读书时听轻音乐") {
+				return "读书时可以搭配雨声。"
+			}
+			return "读书时听轻音乐。"
+		case strings.Contains(input, "已有茶几向右挪20厘米"):
+			idx := 2
+			if strings.Contains(input, `index\":1,\"name\":\"茶几`) {
+				idx = 1
+			}
+			return fmt.Sprintf(`{"tool":"move","index":%d,"dx":20,"dy":0}`, idx)
+		case strings.Contains(input, "茶几右移30厘米"):
+			return `{"tool":"layout","moves":[{"index":2,"x":240,"y":180}],"text":"茶几位置已调整"}`
+		case strings.Contains(input, "画个有茶几的客厅"):
+			return `{"tool":"layout","room":` + testRoom + `,"text":"已生成客厅草稿"}`
 		case strings.Contains(input, "data:image/jpeg;base64,"):
 			return `{"tool":"layout","text":"已经核对缩略图"}`
 		case strings.Contains(input, "出门"):

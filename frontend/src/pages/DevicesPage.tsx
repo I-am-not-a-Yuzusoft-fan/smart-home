@@ -77,7 +77,7 @@ function GrantedDevices({ user, onSignedOut }: Props) {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
-          <Suspense fallback={null}><MascotLayer userId={scopeOf(user)} restricted /></Suspense>
+          <Suspense fallback={null}><MascotLayer userId={user?.id} storageScope={scopeOf(user)} restricted /></Suspense>
           <FamilyCenter user={user} items={data?.items ?? []} types={data?.types ?? []} />
           <Button onClick={() => setMembers(true)}><ShieldCheck className="h-4 w-4" />我的权限</Button>
           <Button variant="outline" disabled={locking} onClick={() => void lock()}><LockKeyhole className="h-4 w-4" />锁定并退出</Button>

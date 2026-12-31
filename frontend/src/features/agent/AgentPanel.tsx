@@ -5,14 +5,15 @@ import { Button } from '../../components/ui/button.tsx'
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '../../components/ui/dialog.tsx'
 import type { Workspace } from './AgentProvider.tsx'
 import { errorText, timeText, type AgentClient, type Dashboard, type Tick } from './client.ts'
-import ModelSettings from '../mascot/ModelSettings.tsx'
+import type { ChatRoute } from '../mascot/ChatModels.tsx'
 import AgentPermissions from './AgentPermissions.tsx'
 import ToolChat from './ToolChat.tsx'
 import { dashboardSync } from './polling.ts'
 import { dueCount } from './client.ts'
 
 type Props = Workspace & {
-  startModel?: boolean
+  route?: ChatRoute
+  onLock?: (busy: boolean) => void
   mode?: 'agent' | 'dot'
   client: AgentClient
   tick?: Tick
@@ -28,10 +29,13 @@ export type Actions = {
   run: (operation: () => Promise<void>, effect?: boolean) => void
 }
 
-export default function AgentPanel({ startModel, mode, client, tick, onTick, onClose, user, ...workspace }: Props) {
-  const [model, showModel] = useState(!!startModel)
+export default function AgentPanel({ route, onLock, mode, client, tick, onTick, onClose, user, ...workspace }: Props) {
   const [data, setData] = useState<Dashboard>()
   const [busy, setBusy] = useState(false)
+  useEffect(() => {
+    onLock?.(busy)
+    return () => onLock?.(false)
+  }, [busy, onLock])
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
   const pending = useRef(false)
@@ -99,7 +103,7 @@ export default function AgentPanel({ startModel, mode, client, tick, onTick, onC
   if (mode)
     return (
       <div className="flex min-h-0 flex-1 flex-col">
-        {actions && <ToolChat actions={actions} workspace={{ ...workspace, user }} mode={mode} />}
+        {actions && <ToolChat route={route} actions={actions} workspace={{ ...workspace, user }} mode={mode} />}
         <div role="status" className="shrink-0 bg-bg-subtle px-3 py-2 text-xs text-text-secondary empty:hidden">
           {busy ? '正在处理…' : message}
         </div>
@@ -128,7 +132,7 @@ export default function AgentPanel({ startModel, mode, client, tick, onTick, onC
           <div className="min-w-0 flex-1">
             <DialogTitle>
               Agent 助手与 Dot{' '}
-              <span className="ml-1 rounded bg-accent-soft px-2 py-0.5 text-xs text-accent">权限与模型</span>
+              <span className="ml-1 rounded bg-accent-soft px-2 py-0.5 text-xs text-accent">工具权限</span>
             </DialogTitle>
             <DialogDescription className="mt-1 break-words">
               {user.householdName || '当前家庭'} · {user.displayName || user.username}
@@ -141,7 +145,7 @@ export default function AgentPanel({ startModel, mode, client, tick, onTick, onC
           </Button>
         </div>
         <p className="text-xs leading-relaxed text-text-secondary">
-          此处管理个人权限和模型设置。请在智能管家聊天中发指令、接收提醒和确认操作。
+          此处管理个人工具权限。请在智能管家聊天中发指令、接收提醒和确认操作。
         </p>
         {error && (
           <div role="alert" className="text-sm text-status-danger">
@@ -151,28 +155,9 @@ export default function AgentPanel({ startModel, mode, client, tick, onTick, onC
         <div aria-live="polite" className="text-xs text-accent empty:hidden">
           {busy ? '正在处理…' : message}
         </div>
-        <div className="grid grid-cols-2 gap-1 rounded-lg bg-bg-subtle p-1">
-          {['工具权限', '模型设置'].map((label, i) => (
-            <Button
-              key={label}
-              aria-pressed={model === !!i}
-              disabled={busy}
-              onClick={() => showModel(!!i)}
-              className="aria-pressed:bg-bg-surface aria-pressed:text-accent"
-            >
-              {label}
-            </Button>
-          ))}
+        <div className="min-h-0 overflow-y-auto overscroll-contain text-sm pr-1">
+          {actions && <AgentPermissions {...actions} key={actions.data.revision} admin={admin} />}
         </div>
-        {model ? (
-          <div className="min-h-0 overflow-y-auto">
-            <ModelSettings account={user.id} />
-          </div>
-        ) : (
-          <div className="min-h-0 overflow-y-auto overscroll-contain text-sm pr-1">
-            {actions && <AgentPermissions {...actions} key={actions.data.revision} admin={admin} />}
-          </div>
-        )}
       </DialogContent>
     </Dialog>
   )

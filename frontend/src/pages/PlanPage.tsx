@@ -1,6 +1,6 @@
 import { Loader2, SlidersHorizontal, Sparkles } from 'lucide-react'
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { Circle, Group, Image as KonvaImage, Layer, Line, Path, Rect, Stage, Text } from 'react-konva'
+import { Arrow, Circle, Group, Image as KonvaImage, Layer, Line, Path, Rect, Stage, Text } from 'react-konva'
 import type Konva from 'konva'
 import { toast } from 'sonner'
 import {
@@ -397,7 +397,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   const [scene, setScene] = useState<EditorPreview | null>(null)
   const drawing = scene?.plan ?? plan
   const viewMode = scene ? '2d' : preferredView
-  const visibleItems = useMemo(() => scene ? [...items, ...scene.items] : items, [items, scene?.items])
+  const visibleItems = useMemo(() => scene ? (scene.append ? [...items, ...scene.items] : scene.items) : items, [items, scene?.items, scene?.append])
   const [showTextures, setShowTextures] = useState(true)
   const { loaded: floorTextures, failed: textureError } = useFloorTextureImages(showTextures || viewMode === '3d', imageRetry, viewMode === '3d')
   const [leftOpen, setLeftOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1280 : true))
@@ -2049,7 +2049,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
     </label>
   )
 
-  const deviceCount = useMemo(() => visibleItems.filter((it) => it.kind === 'device').length, [visibleItems])
+  const deviceCount = useMemo(() => visibleItems.filter((it) => it.kind === 'device' && !it.id.startsWith('ghost-move-')).length, [visibleItems])
   const wallpaperUrl = useThemeStore((s) => s.wallpaperUrl)
   const wallpaperOpacity = useThemeStore((s) => s.overrides.wallpaperOpacity ?? 0.25)
 
@@ -2063,11 +2063,11 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
       types={types}
       version={plan.version}
       canDraw={!saving && !loading && !underlayBusy && !readIssue && !plan.walls.length && !plan.staleRooms.length && !items.length}
-      onApplied={async (uncertain = false) => {
+      onApplied={async (uncertain = false, moved=false) => {
         setWorkspaceMode('edit')
         setViewMode('2d')
         fittedRef.current = false
-        if (await load() && !uncertain) toast.success('已绘制户型，可在编辑工具栏撤销整次导入。')
+        if (await load() && !uncertain) toast.success(moved?'已移动家具，可在编辑工具栏撤销。':'已绘制户型，可在编辑工具栏撤销整次导入。')
       }}
     >
     <div className="relative flex h-dvh flex-col overflow-hidden bg-bg-app text-text-primary">
@@ -2224,6 +2224,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
           ref={hostRef}
           data-agent-canvas={scene ? 'preview' : undefined}
           data-preview-count={scene?.items.length}
+          data-move-count={scene?.moves?.length}
           data-preview-opacity={scene?.opacity}
           className={`relative min-w-0 flex-1 overflow-hidden ${scene ? 'mb-[min(370px,calc(44dvh+20px))] md:mb-0 md:mr-[372px]' : ''} ${wallpaperUrl ? 'bg-transparent' : 'bg-bg-canvas'}`}
         >
@@ -2709,7 +2710,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
                   summary={item.kind !== 'device' ? '' : !deviceReady(item, typ) ? '未接入' :
                     (liveConnected ? '' : '缓存 · ') + summary.label}
                   updated={item.kind === 'device' ? summary.time : ''}
-                  opacity={scene && item.id.startsWith('draft-item-') ? scene.opacity : opacity}
+                  opacity={item.id.startsWith('ghost-move-') ? 0.52 : scene && item.id.startsWith('draft-item-') ? scene.opacity : opacity}
                   onSelect={(shift) => {
                     if (shift && effectiveMode === 'edit') { cad.toggle(item.id, true); return }
                     cad.clear()
@@ -2728,6 +2729,18 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
           </Layer>
 
           <Layer listening={false}>
+            {scene?.moves?.map((m, n) => {
+              const typ = typeByKey.get(m.typeKey)
+              const unit=1/viewport.scale
+              const w=typ?.defaultWidth??50,h=typ?.defaultDepth??50
+              return <Group key={'path-'+n}>
+                <Rect x={m.x} y={m.y} offsetX={w/2} offsetY={h/2} width={w} height={h} rotation={m.rotation} stroke="#087c70" strokeWidth={2*unit} dash={[5*unit,3*unit]} fill="rgba(13,148,136,.12)"/>
+                {!scene.moves!.slice(0,n).some(o=>o.fromX===m.fromX&&o.fromY===m.fromY&&o.x===m.x&&o.y===m.y)&&<>
+                  <Arrow points={[m.fromX,m.fromY,m.x,m.y]} stroke="#087c70" fill="#087c70" strokeWidth={2*unit} pointerLength={8*unit} pointerWidth={8*unit} />
+                  <Circle x={m.fromX} y={m.fromY} radius={3*unit} fill="#fff" stroke="#087c70" strokeWidth={1.5*unit}/>
+                </>}
+              </Group>
+            })}
             {/* 端点小圆点只在「正在画墙」或「悬停/选中某面墙」时出现：
                 墙现在是实心的，常显的圆点会变成一个个关节疙瘩，糊住转角。 */}
             {liveCorners
@@ -2797,7 +2810,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
           </div>
         )}
 
-        {scene ? <ReviewRuler viewport={viewport} bounds={planBounds} zoom={zoomReview} fit={fitToContent} /> : <CanvasFloatingBar
+        {scene ? <ReviewRuler moving={!!scene.moves} viewport={viewport} bounds={planBounds} zoom={zoomReview} fit={fitToContent} /> : <CanvasFloatingBar
           mode={effectiveMode}
           viewMode={viewMode}
           showTextures={showTextures}
@@ -2900,7 +2913,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
         {showImportExport && user.role === 'admin' && <ImportExportDialog open onOpenChange={setShowImportExport}
           onImported={async () => { setItems(await listItems()) }} />}
       </Suspense>
-      <MascotLayer userId={scopeOf(user)} reserveRight={rightOpen} onInspect={(id) => {
+      <MascotLayer userId={user?.id} storageScope={scopeOf(user)} reserveRight={rightOpen} onInspect={(id) => {
         if (!items.some((item) => item.id === id)) {
           toast.error('设备已变更，请重新读取设备列表。')
           return
@@ -2974,7 +2987,8 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
   )
 }
 
-function ReviewRuler({viewport, bounds, zoom, fit}: {
+function ReviewRuler({viewport, bounds, zoom, fit, moving}: {
+  moving:boolean
   viewport: Viewport
   bounds: {minX:number;maxX:number;minY:number;maxY:number}
   zoom: (factor:number)=>void
@@ -3001,7 +3015,7 @@ function ReviewRuler({viewport, bounds, zoom, fit}: {
     </div>
     <div className="absolute inset-x-0 top-2 flex justify-center text-xs">
       <div className="surface-glass flex items-center gap-1 rounded-xl border px-2 py-1 shadow-sm">
-        <strong className="px-2 text-accent">导入预览 · 未保存</strong>
+        <strong className="px-2 text-accent">{moving?'移动预览':'导入预览'} · 未保存</strong>
         <Button size="sm" variant="ghost" onClick={()=>zoom(1/1.2)} aria-label="缩小预览">－</Button>
         <Button size="sm" variant="ghost" onClick={fit}>全览</Button>
         <Button size="sm" variant="ghost" onClick={()=>zoom(1.2)} aria-label="放大预览">＋</Button>

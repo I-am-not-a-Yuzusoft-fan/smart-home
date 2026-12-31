@@ -22,6 +22,7 @@ export function inferInput(
     consent: true,
     model: target.model,
     provider: target.provider,
+    personal: target.personal,
     imageConsent: !!share.image,
     image: share.image ? image : undefined,
     history: share.history ? history.slice(-4) : undefined,
@@ -37,6 +38,7 @@ export type Proposal = { steps: number } & (
   | { tool: 'remind'; text: string; minute: number; date?: string }
   | { tool: 'switch'; itemId: string; on: boolean }
   | { tool: 'inspect'; itemId: string }
+  | { tool: 'move'; move: import('./client.ts').MoveRequest }
   | { tool: 'note'; itemId: string; text: string }
 )
 

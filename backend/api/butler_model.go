@@ -92,12 +92,51 @@ func (m *modelSettings) save(path string, cfg personalModel) error {
 // Isolate new credentials even when both revisions share a database and epoch.
 const providerSlot = ".providers"
 
-func (s *Server) readPersonalModel(r *http.Request) (*personalModel, error) {
-	cfg, err := s.readModelSlot(r, providerSlot)
-	if err != nil || cfg != nil {
-		return cfg, err
+var providerDefaults = []string{policy.DefaultLLMModel, "gpt-4.1-mini", "gemini-3.1-flash-lite"}
+
+func credentialSlot(provider string) (string, bool) {
+	switch provider {
+	case "deepseek":
+		return "", true
+	case "openai", "gemini":
+		return ".key-" + provider, true
+	default:
+		return "", false
 	}
-	return s.readModelSlot(r, "")
+}
+
+func (s *Server) readProvider(r *http.Request, provider string) (*personalModel, error) {
+	slot, ok := credentialSlot(provider)
+	if !ok {
+		return nil, nil
+	}
+	cfg, err := s.readModelSlot(r, slot)
+	if err != nil {
+		return nil, err
+	}
+	if cfg != nil {
+		if policy.ModelProvider(cfg.Model) != provider {
+			return nil, errors.New("credential scope mismatch")
+		}
+		return cfg, nil
+	}
+	if slot != "" {
+		// Old green used a shared slot for OpenAI or Gemini.
+		prev, err := s.readModelSlot(r, providerSlot)
+		if err != nil || (prev != nil && policy.ModelProvider(prev.Model) == provider) {
+			return prev, err
+		}
+	}
+	return nil, nil
+}
+
+func (s *Server) readPersonalModel(r *http.Request) (*personalModel, error) {
+	for _, model := range providerDefaults {
+		if cfg, err := s.readProvider(r, policy.ModelProvider(model)); err != nil || cfg != nil {
+			return cfg, err
+		}
+	}
+	return nil, nil
 }
 
 func (s *Server) readModelSlot(r *http.Request, slot string) (*personalModel, error) {
@@ -123,14 +162,26 @@ func (s *Server) readModelSlot(r *http.Request, slot string) (*personalModel, er
 }
 
 func (s *Server) savePersonalModel(r *http.Request, cfg personalModel) error {
-	slot, previous := "", providerSlot
-	if policy.ModelProvider(cfg.Model) != "deepseek" {
-		slot, previous = previous, slot
+	provider := policy.ModelProvider(cfg.Model)
+	slot, ok := credentialSlot(provider)
+	if !ok {
+		return errors.New("unknown model")
 	}
 	if err := s.writeModelSlot(r, cfg, slot); err != nil {
 		return err
 	}
-	return s.clearModelSlot(r, previous)
+	return s.clearLegacyProvider(r, provider)
+}
+
+func (s *Server) clearLegacyProvider(r *http.Request, provider string) error {
+	if provider == "deepseek" {
+		return nil
+	}
+	prev, err := s.readModelSlot(r, providerSlot)
+	if err != nil || prev == nil || policy.ModelProvider(prev.Model) != provider {
+		return err
+	}
+	return s.clearModelSlot(r, providerSlot)
 }
 
 func (s *Server) writeModelSlot(r *http.Request, cfg personalModel, slot string) error {
@@ -150,7 +201,12 @@ func (s *Server) writeModelSlot(r *http.Request, cfg personalModel, slot string)
 }
 
 func (s *Server) clearPersonalModel(r *http.Request) error {
-	return errors.Join(s.clearModelSlot(r, ""), s.clearModelSlot(r, providerSlot))
+	var err error
+	for _, model := range providerDefaults {
+		slot, _ := credentialSlot(policy.ModelProvider(model))
+		err = errors.Join(err, s.clearModelSlot(r, slot))
+	}
+	return errors.Join(err, s.clearModelSlot(r, providerSlot))
 }
 func (s *Server) clearModelSlot(r *http.Request, slot string) error {
 	if s.runtimeSecrets != nil {
@@ -178,18 +234,70 @@ func (s *Server) modelFor(r *http.Request) (*policy.LLMClient, bool, error) {
 	return policy.NewLLMClient(policy.OfficialModel(cfg.Model, cfg.APIKey)), true, nil
 }
 
-func (s *Server) GetButlerModel(w http.ResponseWriter, r *http.Request) {
-	client, personal, err := s.modelFor(r)
+// Resolve every call against the user's current credential. Never substitute
+// a different provider or billing source when a selection goes stale.
+func (s *Server) selectedModel(r *http.Request, provider, model string, personal *bool) (*policy.LLMClient, error) {
+	if provider == "" && model == "" && personal == nil {
+		client, _, err := s.modelFor(r)
+		return client, err
+	}
+	stale := errors.New("model selection no longer available")
+	if provider == "" || model == "" || (provider != "custom" && policy.ModelProvider(model) != provider) {
+		return nil, stale
+	}
+	cfg, err := s.readProvider(r, provider)
 	if err != nil {
-		writeError(w, 500, gen.INTERNAL, "无法读取模型配置，请重新保存或清除")
-		return
+		return nil, err
 	}
-	model := client.Model()
-	if model == "" {
-		model = policy.DefaultLLMModel
+	if personal != nil && *personal != (cfg != nil) {
+		return nil, stale
 	}
+	if cfg != nil {
+		return policy.NewLLMClient(policy.OfficialModel(model, cfg.APIKey)), nil
+	}
+	if c := s.llm.SelectVersion(provider, model); c != nil {
+		return c, nil
+	}
+	return nil, stale
+}
+
+func modelStatus(c *policy.LLMClient, personal bool) gen.ButlerModelStatus {
+	return gen.ButlerModelStatus{Model: c.Model(), Provider: c.Provider(), Configured: c.Configured(), Personal: personal, Vision: c.Vision()}
+}
+
+func (s *Server) GetButlerModel(w http.ResponseWriter, r *http.Request) {
+	var options []gen.ButlerModelStatus
+	var active gen.ButlerModelStatus
+	for _, model := range providerDefaults {
+		p := policy.ModelProvider(model)
+		cfg, err := s.readProvider(r, p)
+		if err != nil {
+			writeError(w, 500, gen.INTERNAL, "无法读取模型配置，请重新保存或清除")
+			return
+		}
+		opt := gen.ButlerModelStatus{Provider: p, Model: model, Vision: p != "deepseek"}
+		if cfg != nil {
+			opt.Model, opt.Personal, opt.Configured = cfg.Model, true, true
+			if !active.Personal {
+				active = opt
+			}
+		} else if s.llm.Configured() && s.llm.Provider() == p {
+			opt = modelStatus(s.llm, false)
+		}
+		options = append(options, opt)
+	}
+	if s.llm.Configured() && s.llm.Provider() == "custom" {
+		options = append(options, modelStatus(s.llm, false))
+	}
+	if !active.Personal {
+		active = options[0]
+		if s.llm.Configured() {
+			active = modelStatus(s.llm, false)
+		}
+	}
+	active.Providers = &options
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, 200, gen.ButlerModelStatus{Model: model, Personal: personal, Configured: client.Configured(), Provider: client.Provider(), Vision: client.Vision()})
+	writeJSON(w, 200, active)
 }
 
 func (s *Server) SaveButlerModel(w http.ResponseWriter, r *http.Request) {
@@ -207,11 +315,11 @@ func (s *Server) SaveButlerModel(w http.ResponseWriter, r *http.Request) {
 	key := ""
 	if body.ApiKey != nil {
 		key = strings.TrimSpace(*body.ApiKey)
-	} else if old, err := s.readPersonalModel(r); err == nil && old != nil && policy.ModelProvider(old.Model) == policy.ModelProvider(model) {
+	} else if old, err := s.readProvider(r, policy.ModelProvider(model)); err == nil && old != nil {
 		key = old.APIKey
 	}
 	if len(key) == 0 || len(key) > 512 || strings.IndexFunc(key, func(r rune) bool { return r < 33 || r > 126 }) >= 0 {
-		writeError(w, 400, gen.VALIDATIONFAILED, "请输入当前供应商的 API Key，切换供应商后需重新填写")
+		writeError(w, 400, gen.VALIDATIONFAILED, "请输入该供应商有效的 API Key")
 		return
 	}
 	if err := s.savePersonalModel(r, personalModel{Model: model, APIKey: key}); err != nil {
@@ -221,10 +329,27 @@ func (s *Server) SaveButlerModel(w http.ResponseWriter, r *http.Request) {
 	s.GetButlerModel(w, r)
 }
 
-func (s *Server) ClearButlerModel(w http.ResponseWriter, r *http.Request) {
+func (s *Server) ClearButlerModel(w http.ResponseWriter, r *http.Request, params gen.ClearButlerModelParams) {
 	s.models.mu.Lock()
 	defer s.models.mu.Unlock()
-	if err := s.clearPersonalModel(r); err != nil {
+	var err error
+	if params.Provider == nil {
+		if r.URL.RawQuery != "" {
+			writeError(w, 400, gen.VALIDATIONFAILED, "清除密钥的参数无效")
+			return
+		}
+		err = s.clearPersonalModel(r)
+	} else {
+		slot, ok := credentialSlot(*params.Provider)
+		if !ok || len(r.URL.Query()["provider"]) != 1 {
+			writeError(w, 400, gen.VALIDATIONFAILED, "请选择有效的供应商")
+			return
+		}
+		if err = s.clearLegacyProvider(r, *params.Provider); err == nil {
+			err = s.clearModelSlot(r, slot)
+		}
+	}
+	if err != nil {
 		writeError(w, 500, gen.INTERNAL, "模型配置清除失败")
 		return
 	}

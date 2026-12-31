@@ -26,7 +26,7 @@ const grants = [
   [
     'import',
     '导入房间与物品',
-    '仅管理员。允许 Agent 读取所选 JSON、校正位置并在确认后新增物品。不替换原有设备或导入凭据。',
+    '仅管理员。允许 Agent 读取所选 JSON、校正位置并在确认后新增物品。另授权读取物品后可预览和确认移动现有家具。不替换原有设备或导入凭据。',
     'trace',
   ],
 ] as const
@@ -68,7 +68,7 @@ export default function AgentPermissions({ data, busy, client, change, admin }: 
           启用 Agent 模式和个人工具
         </label>
         <p className="mt-1.5 text-xs leading-relaxed text-text-secondary">
-          仅对本家庭中的本人账号生效。默认本地处理，调用外部模型需逐次确认。暂停或切回稳定版会保留备注和计划，重新启用后学习从头开始。退出家庭、角色变化或转为受限账号会清除个人记忆。
+          仅对本家庭中的本人账号生效。默认本地处理。可以在聊天中开启全程 AI 或单次预览外发。暂停或切回稳定版会保留备注和计划，重新启用后学习从头开始。退出家庭、角色变化或转为受限账号会清除个人记忆。
           {data.learningSince && ' 当前授权起点为 ' + timeText(data.learningSince, data.zone) + '。'}
         </p>
       </div>

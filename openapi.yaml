@@ -1260,7 +1260,9 @@ paths:
           $ref: "#/components/responses/Unauthenticated"
     delete:
       operationId: clearButlerModel
-      summary: 清除个人密钥及设置并恢复服务端默认配置
+      summary: 清除指定供应商个人密钥，未指定时清除全部个人密钥
+      parameters:
+        - { in: query, name: provider, schema: { type: string } }
       responses:
         "200":
           description: 默认配置状态
@@ -1276,6 +1278,10 @@ paths:
       operationId: probeButler
       summary: 非破坏性检测外部 LLM（DeepSeek / OpenAI 兼容）连通性
       description: 仅发送极小探针请求，不修改配置、不外发户型或设备数据。
+      parameters:
+        - { in: query, name: provider, schema: { type: string } }
+        - { in: query, name: model, schema: { type: string } }
+        - { in: query, name: personal, schema: { type: boolean } }
       responses:
         "200":
           description: 探针结果（含 ok/configured/milliseconds/model/detail）
@@ -1286,7 +1292,7 @@ paths:
     post:
       operationId: parseButler
       summary: 解析当前自然语言指令（E3）
-      description: 外发须逐次同意。发送本次输入及允许访问的设备名称、类型、房间和临时代号，排除门锁和智能插座。不附加历史对话、实时状态或永久设备编号。
+      description: 本地指令支持单次外发预览。直聊需明确授权和指定模型，仅随附同一模型本次直聊的最近四轮，可另行授权设备名称、类型、房间和临时代号。直聊不降级，设备操作须再次确认。
       requestBody:
         required: true
         content:
@@ -1299,7 +1305,19 @@ paths:
               properties:
                 utterance:
                   type: string
-                  maxLength: 200
+                  maxLength: 4000
+                direct: { type: boolean, default: false }
+                shareDevices: { type: boolean, default: false }
+                expectedPersonal: { type: boolean }
+                history:
+                  type: array
+                  maxItems: 4
+                  items:
+                    type: object
+                    required: [user, assistant]
+                    properties:
+                      user: { type: string, maxLength: 4000 }
+                      assistant: { type: string, maxLength: 4000 }
                 conversationId:
                   type: string
                   maxLength: 80
@@ -1457,6 +1475,10 @@ components:
         model: { type: string }
         configured: { type: boolean }
         personal: { type: boolean }
+        providers:
+          type: array
+          items:
+            $ref: "#/components/schemas/ButlerModelStatus"
     StateHistory:
       type: object
       required: [id, itemId, capabilityKey, value, source, recordedAt]

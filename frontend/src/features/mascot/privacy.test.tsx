@@ -44,14 +44,14 @@ describe('管家外发边界', () => {
     for (const html of [renderPanel(true, 'member'), renderPanel(false)]) {
       expect(html).toContain('仅本地解析')
       expect(html).toContain('发送指令')
-      expect(html).not.toMatch(/模型设置|测速|外发预览|确认外发/)
+      expect(html).not.toMatch(/模型密钥|全程 AI|模型版本|测速|外发预览|确认外发/)
     }
   })
   it('正常账号默认本地，主页没有测速或已勾选的外发授权', () => {
     const html = renderPanel(false, 'member')
     expect(html).toContain('默认本地解析')
     expect(html).toContain('外发预览')
-    expect(html).toContain('模型设置')
+    expect(html).toContain('模型密钥')
     expect(html).not.toMatch(/测速|确认外发|checked=/)
   })
 })

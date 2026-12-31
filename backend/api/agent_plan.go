@@ -33,12 +33,13 @@ type agentWall struct {
 }
 
 type agentPlan struct {
-	Automatic bool          `json:"automatic,omitempty"`
-	Version   int64         `json:"version"`
-	Walls     []agentWall   `json:"walls"`
-	Items     []draftObject `json:"items,omitempty"`
-	Rooms     []roomHint    `json:"rooms,omitempty"`
-	Append    bool          `json:"append,omitempty"`
+	PreviewOnly bool          `json:"previewOnly,omitempty"`
+	Automatic   bool          `json:"automatic,omitempty"`
+	Version     int64         `json:"version"`
+	Walls       []agentWall   `json:"walls"`
+	Items       []draftObject `json:"items,omitempty"`
+	Rooms       []roomHint    `json:"rooms,omitempty"`
+	Append      bool          `json:"append,omitempty"`
 }
 
 func (w agentWall) contains(x, y int) bool {
@@ -211,14 +212,42 @@ func (a *agentRequest) checkPlan(version int64, appendItems bool) (int64, error)
 	return revision, nil
 }
 
+// A standalone drawing over a populated home is never eligible for apply.
+func (a *agentRequest) checkDraft(plan agentPlan) (int64, error) {
+	if plan.PreviewOnly && (!plan.Automatic || plan.Append) {
+		return 0, agentInvalid("独立草稿不能追加物品。")
+	}
+	return a.checkPlan(plan.Version, plan.Append || plan.PreviewOnly)
+}
+
 func (a *agentRequest) previewPlan() (any, error) {
-	var plan agentPlan
-	if err := a.decode(&plan); err != nil {
+	var input struct {
+		agentPlan
+		Room *roomInstruction `json:"room,omitempty"`
+		Move *moveRequest     `json:"move,omitempty"`
+	}
+	if err := a.decode(&input); err != nil {
 		return nil, err
 	}
-	revision, err := a.checkPlan(plan.Version, plan.Append)
+	plan := input.agentPlan
+	if input.Move != nil {
+		if input.Room != nil {
+			return nil, agentInvalid("移动与绘图请分别预览。")
+		}
+		return a.move(plan, *input.Move, uuid.Nil, false)
+	}
+	revision, err := a.checkDraft(plan)
 	if err != nil {
 		return nil, err
+	}
+	if input.Room != nil {
+		if !a.tools.Import {
+			return nil, agentDenied()
+		}
+		plan, err = input.Room.compose(plan)
+		if err != nil {
+			return nil, err
+		}
 	}
 	layout, err := a.prepareLayout(plan)
 	if err != nil {
@@ -236,9 +265,12 @@ func (a *agentRequest) previewPlan() (any, error) {
 		suggested = buildSmartLayoutSuggestions(inferred, layout.preview.Names, result.Rings, walls, openings, catalog)
 	}
 	mounted, assigned := layout.counts()
-	ticket, err := a.approve("plan", []any{plan, revision, layout.preview}, uuid.Nil)
-	if err != nil {
-		return nil, err
+	var ticket agentTicket
+	if !plan.PreviewOnly {
+		ticket, err = a.approve("plan", []any{plan, revision, layout.preview}, uuid.Nil)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var area float64
 	outlines := make(map[string][][2]float64, len(result.Rings))
@@ -260,19 +292,34 @@ func (a *agentRequest) previewPlan() (any, error) {
 			}
 		}
 	}
-	return map[string]any{"token": ticket.Token, "expires": ticket.Expires, "rooms": len(result.Rings),
+	response := map[string]any{"token": ticket.Token, "expires": ticket.Expires, "rooms": len(result.Rings),
 		"inferredRooms": inferred, "suggestedItems": suggested, "roomNameCount": len(layout.preview.Names), "itemCount": len(layout.preview.Objects),
 		"wallMountedCount": mounted, "roomAssignedCount": assigned, "conflicts": layout.conflicts,
-		"segments": len(pieces), "doors": doors, "windows": windows, "area": math.Round(area*100) / 100, "layout": layout.preview, "outlines": outlines}, nil
+		"segments": len(pieces), "doors": doors, "windows": windows, "area": math.Round(area*100) / 100, "layout": layout.preview, "outlines": outlines}
+	if input.Room != nil {
+		response["draft"] = plan
+	}
+	if plan.PreviewOnly {
+		response["token"] = ""
+		response["previewOnly"] = true
+	}
+	return response, nil
 }
 
 func (a *agentRequest) applyPlan() (any, error) {
 	var body struct {
 		agentPlan
-		Token uuid.UUID `json:"token"`
+		Token uuid.UUID    `json:"token"`
+		Move  *moveRequest `json:"move,omitempty"`
 	}
 	if err := a.decode(&body); err != nil {
 		return nil, err
+	}
+	if body.Move != nil {
+		return a.move(body.agentPlan, *body.Move, body.Token, true)
+	}
+	if body.PreviewOnly {
+		return nil, agentDenied()
 	}
 	if body.Token == uuid.Nil || pageKey(a.req) == "" {
 		return nil, agentStale()

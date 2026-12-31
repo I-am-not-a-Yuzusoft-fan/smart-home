@@ -235,10 +235,10 @@ func (b *butlerSessionStore) updateContext(userID uuid.UUID, conversationID stri
 }
 
 // ProbeButler 非破坏性检测外部 LLM（DeepSeek / OpenAI 兼容）连通性。
-func (s *Server) ProbeButler(w http.ResponseWriter, r *http.Request) {
-	llm, _, err := s.modelFor(r)
+func (s *Server) ProbeButler(w http.ResponseWriter, r *http.Request, params gen.ProbeButlerParams) {
+	llm, err := s.selectedModel(r, r.URL.Query().Get("provider"), r.URL.Query().Get("model"), params.Personal)
 	if err != nil {
-		writeError(w, 500, gen.INTERNAL, "无法读取模型配置，请重新保存或清除")
+		writeError(w, 409, gen.CONFLICT, "模型配置已变化，请重新选择")
 		return
 	}
 	if llm == nil {
@@ -258,17 +258,21 @@ func (s *Server) ProbeButler(w http.ResponseWriter, r *http.Request) {
 }
 
 type butlerParseRequest struct {
-	Utterance        string `json:"utterance"`
-	ConversationID   string `json:"conversationId"`
-	ExpectedProvider string `json:"expectedProvider,omitempty"`
-	ExpectedModel    string `json:"expectedModel,omitempty"`
-	AllowExternalLLM bool   `json:"allowExternalLLM,omitempty"`
-	ForceFallback    bool   `json:"forceFallback,omitempty"`
-	ClarifyItemID    string `json:"clarifyItemId,omitempty"`
+	Direct           bool              `json:"direct,omitempty"`
+	ShareDevices     bool              `json:"shareDevices,omitempty"`
+	ExpectedPersonal *bool             `json:"expectedPersonal,omitempty"`
+	History          []policy.ChatTurn `json:"history,omitempty"`
+	Utterance        string            `json:"utterance"`
+	ConversationID   string            `json:"conversationId"`
+	ExpectedProvider string            `json:"expectedProvider,omitempty"`
+	ExpectedModel    string            `json:"expectedModel,omitempty"`
+	AllowExternalLLM bool              `json:"allowExternalLLM,omitempty"`
+	ForceFallback    bool              `json:"forceFallback,omitempty"`
+	ClarifyItemID    string            `json:"clarifyItemId,omitempty"`
 }
 
 // ParseButler 解析当前自然语言输入并完成本地白名单校验、指代消解、歧义反问与高危判定。
-// 逐句同意后仅发送本句和可见设备的临时代号、名称、类型名与房间名。澄清与受限账号仅在本服务解析。
+// 直聊单独分流。普通指令逐句授权，澄清与受限账号仅在本服务解析。
 func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 	var req butlerParseRequest
 	if !decodeJSONBody(w, r, &req) {
@@ -279,7 +283,7 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "请输入自然语言指令")
 		return
 	}
-	if len([]rune(utterance)) > 200 {
+	if !req.Direct && len([]rune(utterance)) > 200 {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "单句指令不能超过 200 个字符")
 		return
 	}
@@ -296,6 +300,11 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(conversationID) > 80 {
 		writeError(w, http.StatusBadRequest, gen.VALIDATIONFAILED, "conversationId 无效")
+		return
+	}
+	if req.Direct {
+		req.Utterance = utterance
+		s.directChat(w, r, acct, scopedConversation(r.Context(), acct, conversationID), req)
 		return
 	}
 	devices, err := s.getButlerWhitelist(r.Context())
@@ -335,8 +344,8 @@ func (s *Server) ParseButler(w http.ResponseWriter, r *http.Request) {
 	parsedOK := exactSwitch
 
 	if externalConsent {
-		llm, _, _ := s.modelFor(r)
-		if (req.ExpectedProvider != "" || req.ExpectedModel != "") && (req.ExpectedProvider != llm.Provider() || req.ExpectedModel != llm.Model()) {
+		llm, err := s.selectedModel(r, req.ExpectedProvider, req.ExpectedModel, req.ExpectedPersonal)
+		if err != nil {
 			writeError(w, 409, gen.CONFLICT, "模型设置已更改，请重新确认外发。")
 			return
 		}
