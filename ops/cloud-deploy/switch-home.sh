@@ -25,13 +25,13 @@ readonly EXPECTED_DB="postgres"
 readonly EXPECTED_GROUP="smart-home-306394988883"
 readonly EXPECTED_EPOCH="smart-home-00008-glj"
 
-readonly BLUE_SHA="7f7d0ccbb33b766ea3b131bedba6e37740e6b37e"
+readonly BLUE_SHA="c4bbacc690360667c5c9c75bd4665125fcb1793d"
 readonly BLUE_DIR="$OPS_DIR/releases/release-blue-96"
-readonly BLUE_SERVER_SHA256="9620aa3911fc79a1b89a2dfbe158b83ae1e57651d094672eab7b69d9f05a78e4"
+readonly BLUE_SERVER_SHA256="f6a178f9a27da32bfa56e46fb4db398488296b6ba92a9fa58ec72d9db22f00d9"
 
-readonly GREEN_SHA="5e1869b8075910485d21441fa8dc75189d9834e6"
+readonly GREEN_SHA="7c02cf6ecf211effa8a21c47b4cbfbeb51c15e36"
 readonly GREEN_DIR="$OPS_DIR/releases/release-green-97"
-readonly GREEN_SERVER_SHA256="cc71e11c6ae39de3557b3e97220b0aa80bcbaeced867cee5066ce16b8782362a"
+readonly GREEN_SERVER_SHA256="9dc6932b1363c236311f0dce9ce43730cda6c3fe4000ebc2a27ed4b525983155"
 
 readonly SWITCH_SQL="$OPS_DIR/scripts/switch_channel.sql"
 
