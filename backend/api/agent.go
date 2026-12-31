@@ -69,6 +69,8 @@ func (s *Server) registerAgent(r chi.Router) {
 	r.Post("/api/agent/confirm", s.agent((*agentRequest).confirmLight))
 	r.Post("/api/agent/plan/preview", s.agent((*agentRequest).previewPlan))
 	r.Post("/api/agent/plan", s.agent((*agentRequest).applyPlan))
+	r.Post("/api/agent/dot", s.agent((*agentRequest).dotEdit))
+	r.Post("/api/agent/dot/switch", s.agent((*agentRequest).dotSwitch))
 	r.Put("/api/agent/tools", s.agent((*agentRequest).setTools))
 	r.Put("/api/agent/memory/{id}", s.agent((*agentRequest).saveMemo))
 	r.Delete("/api/agent", s.agent((*agentRequest).forget))
@@ -82,6 +84,10 @@ type agentTools struct {
 	Reminders bool `json:"reminders"`
 	Lights    bool `json:"lights"`
 	Trace     bool `json:"trace"`
+	Import    bool `json:"import"`
+	Dot       bool `json:"dot"`
+	Control   bool `json:"control"`
+	Physical  bool `json:"physical"`
 }
 
 type agentRequest struct {
@@ -95,6 +101,9 @@ type agentRequest struct {
 	now        time.Time
 	revision   int64
 	tools      agentTools
+	entries    []dotEntry
+	dotAction  *dotIntent
+	cloud      bool
 	learnFrom  *time.Time
 	// This is set only by the confirmation endpoint and dispatched AFTER a
 	// successful commit has consumed its one-shot ticket.
@@ -159,6 +168,7 @@ func (s *Server) agent(fn func(*agentRequest) (any, error)) http.HandlerFunc {
 		defer func() { _ = tx.Rollback(ctx) }()
 		a := &agentRequest{ctx: ctx, tx: tx, req: r, w: w, account: actor, user: uuid.UUID(actor.ID), home: *actor.HouseholdID, group: s.options.Group}
 		var result any
+		a.cloud = s.options.AllowCloudDevices
 		if err = a.load(); err == nil {
 			result, err = fn(a)
 		}
@@ -190,6 +200,9 @@ func (s *Server) agent(fn func(*agentRequest) (any, error)) http.HandlerFunc {
 				// A profile change or withdrawal made while waiting for a device
 				// lease must also cancel the previously confirmed action.
 				var valid bool
+				if a.dotAction != nil {
+					return a.checkDotDispatch(ctx, accounts.pool)
+				}
 				err := accounts.pool.QueryRow(ctx, `SELECT EXISTS (
 				    SELECT 1 FROM agent_profile p JOIN agent_memo m USING(owner_id, household_id)
 				    WHERE p.owner_id=$1 AND p.household_id=$2 AND p.revision=$3
@@ -240,10 +253,10 @@ func (a *agentRequest) load() error {
 		// GET already uses one repeatable-read snapshot. Fetch the same scope
 		// and only this user's profile in a single round trip. An absent profile
 		// means revision zero with every tool off.
-		const read = `SELECT h.time_zone,COALESCE(p.revision,0),COALESCE(p.tools,'{}'::jsonb),p.learn_from` +
+		const read = `SELECT h.time_zone,COALESCE(p.revision,0),COALESCE(p.tools,'{}'::jsonb),p.learn_from,COALESCE(p.tools->'dotEntries','[]'::jsonb)` +
 			actor + ` LEFT JOIN agent_profile p ON p.owner_id=u.id AND p.household_id=u.household_id ` + scope
 		err = a.tx.QueryRow(a.ctx, read, a.user, a.home, a.account.Role, a.account.AccessRevision).
-			Scan(&homeZone, &a.revision, &a.tools, &a.learnFrom)
+			Scan(&homeZone, &a.revision, &a.tools, &a.learnFrom, &a.entries)
 	}
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -259,8 +272,8 @@ func (a *agentRequest) load() error {
 	if !write {
 		return nil
 	}
-	err = a.tx.QueryRow(a.ctx, `SELECT revision,tools,learn_from FROM agent_profile WHERE owner_id=$1 AND household_id=$2`, a.user, a.home).
-		Scan(&a.revision, &a.tools, &a.learnFrom)
+	err = a.tx.QueryRow(a.ctx, `SELECT revision,tools,learn_from,COALESCE(tools->'dotEntries','[]'::jsonb) FROM agent_profile WHERE owner_id=$1 AND household_id=$2`, a.user, a.home).
+		Scan(&a.revision, &a.tools, &a.learnFrom, &a.entries)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
@@ -279,8 +292,11 @@ func (a *agentRequest) setTools() (any, error) {
 	if tools == nil {
 		return nil, agentInvalid("请选择工具授权。")
 	}
-	if tools.Trace && a.account.Role != "admin" {
+	if (tools.Trace || tools.Import) && a.account.Role != "admin" {
 		return nil, agentDenied()
+	}
+	if tools.Import && !tools.Trace || tools.Control && (!tools.Dot || !tools.Inventory) || tools.Physical && !tools.Control {
+		return nil, agentInvalid("请先启用对应的识图、Dot 或物品读取权限。")
 	}
 	if tools.Memory && !tools.Inventory || tools.Learn && !tools.Inventory ||
 		tools.Reminders && !tools.Memory || tools.Lights && !tools.Reminders {
@@ -310,6 +326,18 @@ func (a *agentRequest) setTools() (any, error) {
 			return nil, err
 		}
 	}
+	// Pause is reversible. Revoking a data grant really removes the corresponding data.
+	if !tools.Memory {
+		a.entries = nil
+	} else if !tools.Reminders {
+		kept := a.entries[:0]
+		for _, entry := range a.entries {
+			if entry.Minute == nil {
+				kept = append(kept, entry)
+			}
+		}
+		a.entries = kept
+	}
 	a.tools = *tools
 	return a.save()
 }
@@ -319,16 +347,22 @@ func (a *agentRequest) forget() (any, error) {
 		return nil, err
 	}
 	a.tools = agentTools{}
+	a.entries = nil
 	a.learnFrom = nil
 	return a.save()
 }
 
 func (a *agentRequest) save() (any, error) {
 	a.revision++
+	// Internal JSON stays out of the grant API. A client can never replace its journal via PUT /tools.
+	type privateProfile struct {
+		agentTools
+		Entries []dotEntry `json:"dotEntries,omitempty"`
+	}
 	_, err := a.tx.Exec(a.ctx, `INSERT INTO agent_profile(owner_id,household_id,revision,tools,learn_from)
         VALUES($1,$2,$3,$4,$5) ON CONFLICT(owner_id,household_id) DO UPDATE
         SET revision=EXCLUDED.revision,tools=EXCLUDED.tools,learn_from=EXCLUDED.learn_from,
-            pending_id=NULL,pending_until=NULL,pending_digest=NULL`, a.user, a.home, a.revision, a.tools, a.learnFrom)
+            pending_id=NULL,pending_until=NULL,pending_digest=NULL`, a.user, a.home, a.revision, privateProfile{a.tools, a.entries}, a.learnFrom)
 	if err != nil {
 		return nil, err
 	}

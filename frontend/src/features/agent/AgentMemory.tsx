@@ -18,7 +18,7 @@ export default function AgentMemory(actions: Actions) {
       matchesInventory(i, search))
   }, [data, search, filter])
   const item = matches.find(i => i.id === selected) || matches[0]
-  return <div className="grid gap-4 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
+  return <div className="grid min-w-0 grid-cols-1 gap-4">
     <div className="space-y-2">
       <div className="flex gap-2">
         <input type="search" value={search} maxLength={120} onChange={e => setSearch(e.target.value)}
@@ -32,7 +32,7 @@ export default function AgentMemory(actions: Actions) {
         </select>
       </div>
       <p className="text-xs text-text-muted">试问「沙发在哪里」或「阅读灯过去半小时开了几次」。搜索只读，不会下发指令。</p>
-      <div className="max-h-[19dvh] space-y-1 overflow-y-auto md:max-h-[48dvh]">
+      <div className="max-h-[19dvh] space-y-1 overflow-y-auto">
         {!item && <p className="p-3 text-xs text-text-muted">{data.items.length ? '没有符合条件的物品。' : '本户暂无可见物品。'}</p>}
         {matches.map(i => <button type="button" key={i.id} onClick={() => select(i.id)}
           aria-pressed={i.id === item?.id} disabled={actions.busy}

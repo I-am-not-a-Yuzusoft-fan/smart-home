@@ -7,6 +7,7 @@ import { clearCubism, loadCubism, type CubismPack } from './cubismPack.ts'
 import { Popover, PopoverTrigger } from '../../components/ui/popover.tsx'
 import ButlerPanel from './ButlerPanel.tsx'
 import { mascotLayout } from './layout.ts'
+import { useAssistantScope } from '../agent/AgentProvider.tsx'
 import { createInitialMascotState, homeNotice, reduceMascot, type MascotEvent } from './director.ts'
 import { MascotRenderer } from './MascotRenderers.tsx'
 import { clearSakuraPack, importSakuraFolder, loadSakuraPack, revokeSakuraPack, type LoadedSakuraPack } from './sakuraImport.ts'
@@ -24,6 +25,7 @@ export default function MascotLayer({ userId, restricted, reserveRight, onInspec
   onInspect?: (id: string) => void
 }) {
   const mascotVisible = useThemeStore((s) => s.mascotVisible)
+  const due = useAssistantScope()?.tick?.due ?? 0
   const mascotRenderer = useThemeStore((s) => s.mascotRenderer)
   const [cubism, setCubism] = useState<CubismPack | null>()
   const live2d = mascotRenderer === 'live2d'
@@ -263,6 +265,7 @@ export default function MascotLayer({ userId, restricted, reserveRight, onInspec
             <span className="absolute -left-1.5 -top-1.5 flex items-center gap-0.5 rounded-full bg-accent px-1.5 py-0.5 text-[10px] font-medium text-white shadow">
               <Sparkles className="h-2.5 w-2.5" />
               <span>管家</span>
+              {due > 0 && <span role="status" className="rounded-full bg-bg-surface px-1 text-accent">Dot · {due}</span>}
             </span>
           </button>
         </PopoverTrigger>

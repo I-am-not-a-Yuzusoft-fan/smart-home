@@ -46,14 +46,36 @@ def run(browser, fixture, task):
         context.close()
 
 
+def open_chat(page, mode):
+    page.get_by_role("button", name="打开智能管家").click()
+    win = page.get_by_role("dialog", name="智能管家对话")
+    win.get_by_role("button", name=mode, exact=True).click()
+    expect(win.get_by_label(mode + " 指令")).to_be_visible()
+    expect(win.get_by_role("button", name="保存授权")).to_have_count(0)
+    return win
+
+
+def enter_chat(page, panel, mode):
+    expect(panel.get_by_text("授权已更新。")).to_be_visible()
+    expect(panel.locator('input[type="file"]')).to_have_count(0)
+    expect(panel.get_by_role("button", name="今日提醒")).to_have_count(0)
+    page.screenshot(path=".cache/dot-permissions.png")
+    page.keyboard.press("Escape")
+    expect(panel).to_have_count(0)
+    return open_chat(page, mode)
+
+
 def trace(page, panel, writes):
     def button(name):
         return panel.get_by_role("button", name=name, exact=True)
 
-    panel.get_by_role("checkbox", name=re.compile("读取物品与状态")).check()
+    panel.get_by_role("checkbox", name=re.compile("^读取物品与状态")).check()
     panel.get_by_role("checkbox", name=re.compile("识图建户")).check()
+    panel.get_by_role("checkbox", name=re.compile("导入房间与物品")).check()
     button("保存授权").click()
-    button("识图建户").click()
+    panel = enter_chat(page, panel, "Agent")
+    page.screenshot(path=".cache/dot-agent-chat.png")
+    button("精细描图").click()
     selector = panel.get_by_label("体验示例")
     root = Path("frontend/public/underlays/samples/synthetic")
     plans = json.loads((root / "index.json").read_text(encoding="utf-8"))["plans"]
@@ -72,7 +94,9 @@ def trace(page, panel, writes):
         expect(panel.get_by_text(f"{walls} 面墙 · {doors} 扇门 · {windows} 扇窗")).to_be_visible()
         elapsed = int((monotonic() - start) * 1000)
         k = next(p["cm_per_px"] for p in plans if p["file"] == name + ".png")
-        lines = panel.locator('svg[aria-label="自动描图预览"] g > line:first-child').evaluate_all(
+        strokes = panel.locator('svg[aria-label="自动描图预览"] g > line:first-child')
+        expect(strokes).to_have_count(walls)
+        lines = strokes.evaluate_all(
             "(els) => els.map(e => ['x1','y1','x2','y2'].map(k => Number(e.getAttribute(k))))"
         )
         w, h = (round((max(line[i+2] for line in lines) - min(line[i] for line in lines)) * k) for i in [0, 1])
@@ -186,21 +210,158 @@ def trace(page, panel, writes):
                for w in writes[-1].post_data_json["walls"])
     assert not page.request.get("/api/plan").json()["walls"]
     button("确认绘制到空户型").click()
+    expect(panel.get_by_text(re.compile("户型已绘制"))).to_be_visible()
+    page.keyboard.press("Escape")
     expect(panel).to_have_count(0)
     assert page.request.get("/api/plan").json()["walls"]
     with page.expect_response("**/api/plan/history") as response:
         page.keyboard.press("Control+z")
     assert response.value.status == 204
     assert not page.request.get("/api/plan").json()["walls"]
+    page.reload()
+    panel = open_chat(page, "Agent")
+    package = os.environ.get("AGENT_FIXTURE_DIR")
+    if package:
+        directory = Path(package)
+        fixtures = [
+            ([directory / "绿版描图测试-白底线稿.png", directory / "网页导入-25件物品.json"], ""),
+            ([directory / "绿版描图测试-白底线稿.png", directory / "绿版线稿专用-平移40厘米-25件.json"], ""),
+            ([directory / "绿版描图测试-白底线稿.png", directory / "home.json"], "按图纸核对物品"),
+            ([directory / "home.json"], "导入户型和家具"),
+        ]
+    else:
+        fixtures = [([root / "one-bed-45.png"], "")]
+    # No calibration or furniture clicks. Cancelling must leave the server empty.
+    preview = page.get_by_role("dialog", name=re.compile("户型与家具预览"))
+    page.set_viewport_size({"width": 390, "height": 844})
+    with page.expect_file_chooser() as picker:
+        button("一键导入户型与家具").click()
+    picker.value.set_files(fixtures[0][0][0])
+    expect(preview.get_by_role("button", name="确认导入")).to_be_visible()
+    if package:
+        with page.expect_response("**/api/agent/plan/preview") as resp:
+            preview.get_by_label("补充家具 JSON").set_input_files(fixtures[0][0][1])
+        assert len(resp.value.json()["layout"]["objects"]) == 25
+        expect(preview.get_by_text(re.compile("新增 25 件物品"))).to_be_visible()
+    box = preview.get_by_role("button", name="确认导入").bounding_box()
+    assert box["x"] > 0 and box["x"] + box["width"] <= 390 and box["y"] + box["height"] <= 844
+    page.screenshot(path=".cache/dot-mobile.png")
+    with page.expect_response("**/api/agent/preview") as cancelled:
+        preview.get_by_role("button", name="取消").click()
+    assert cancelled.value.status == 200
+    assert not page.request.get("/api/plan").json()["walls"] and not page.request.get("/api/items").json()
+    page.set_viewport_size({"width": 1366, "height": 840})
+    page.reload()
+    panel = open_chat(page, "Agent")
+    for case, (paths, prompt) in enumerate(fixtures):
+        start = monotonic()
+        panel.get_by_label("Agent 指令").fill(prompt)
+        with page.expect_response("**/api/agent/plan/preview") as response:
+            panel.get_by_label("添加图纸或 JSON").set_input_files(paths)
+        assert response.value.status == 200, response.value.json()
+        summary = response.value.json()
+        print("automatic", summary["area"], summary["rooms"], summary["doors"], summary["windows"])
+        if package:
+            objects = summary["layout"]["objects"]
+            assert len(objects) == 25 and sum("wall" in x for x in objects) == 5
+            assert summary["rooms"] == 6 and summary["doors"] + summary["windows"] == 12
+            assert abs(summary["area"] - 49.32) < .05
+            assert all(x["roomName"] and "attrs" not in x for x in objects)
+            assert {r["name"] for r in summary["layout"]["names"]} == {"客厅", "书房", "主卧", "卫生间", "厨房", "阳台"}
+        confirm = preview.get_by_role("button", name="确认导入", exact=True)
+        expect(confirm).to_be_visible()
+        print("select to preview", round((monotonic()-start)*1000), "ms")
+        if not case:
+            page.screenshot(path=".cache/dot-automatic.png")
+        if not package:
+            # The only required click is confirmation. Exercise optional correction too.
+            span = preview.get_by_label("外墙总宽")
+            span.fill("670" if span.input_value() == "660" else "660")
+            preview.get_by_role("button", name="重新生成").click()
+            expect(confirm).to_be_visible()
+        expect(preview.get_by_test_id("ghost")).to_have_attribute("opacity", "0.76")
+        expect(preview.get_by_test_id("ghost").locator(":scope > g > circle")).to_have_count(25 if package else 0)
+        assert not page.request.get("/api/items").json()
+        page.screenshot(path=".cache/dot-import.png")
+        assert not page.request.get("/api/plan").json()["walls"]
+        confirm.click()
+        expect(panel.get_by_text(re.compile("已导入 .* 件物品")).last).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(panel).to_have_count(0)
+        committed = page.request.get("/api/plan").json()
+        assert committed["walls"]
+        if package:
+            actual = page.request.get("/api/items").json()
+            assert len(actual) == 25 and sum(bool(i.get("wallId")) for i in actual) == 5
+            for i in actual:
+                p = next(p for p in objects if p["name"] == i["name"])
+                assert abs(i["x"] - p["x"]) < .1 and abs(i["y"] - p["y"]) < .1
+                assert i["roomHash"] == p["roomHash"] and "binding" not in (i.get("attrs") or {})
+            def locations(walls, holes):
+                points = []
+                for h in holes:
+                    w = next(w for w in walls if w.get("id", w.get("key")) == h.get("wallId", h.get("wall")))
+                    dx, dy = w["bx"] - w["ax"], w["by"] - w["ay"]
+                    t = (h["offset"] + h["width"]/2) / (abs(dx)+abs(dy))
+                    points.append((h["kind"], w["ax"] + t*dx, w["ay"] + t*dy, h["width"]))
+                return points
+            source = json.loads((directory / "home.json").read_text(encoding="utf-8-sig"))
+            original = locations(source["walls"], source["openings"])
+            for kind, x, y, width in locations(committed["walls"], committed["openings"]):
+                assert any(kind == k and max(abs(x-a), abs(y-b), abs(width-c)) <= 3 for k,a,b,c in original)
+        with page.expect_response("**/api/plan/history") as response:
+            page.keyboard.press("Control+z")
+        assert response.value.status == 204
+        assert not page.request.get("/api/plan").json()["walls"]
+        assert not page.request.get("/api/items").json()
+        page.reload()
+        panel = open_chat(page, "Agent")
+    print("chat import and undo", len(fixtures), "passed")
+
+    # A response can be lost after COMMIT. The UI should reconcile via GET,
+    # show an unknown result and never automatically send a second mutation.
+    writes.clear()
+    panel.get_by_label("添加图纸或 JSON").set_input_files(fixtures[-1][0])
+    def lost_ack(route):
+        response = route.fetch()
+        assert response.status == 200
+        route.abort("failed")
+    page.route("**/api/agent/plan", lost_ack, times=1)
+    with page.expect_response("**/api/plan") as refreshed:
+        preview.get_by_role("button", name="确认导入").click()
+    assert refreshed.value.json()["walls"]
+    expect(panel.get_by_text(re.compile("^无法确认结果"))).to_be_visible()
+    assert len([r for r in writes if r.url.endswith("/api/agent/plan")]) == 1
+    print("lost import response reconciled, no retry")
 
 
 def memory(page, panel, writes):
     def click(name):
         panel.get_by_role("button", name=name, exact=True).click()
 
-    for tool in ["读取物品与状态", "私人记忆", "从我的操作学习", "每日提醒", "模拟灯光建议"]:
-        panel.get_by_role("checkbox", name=re.compile(tool)).check()
+    for tool in ["启用 Dot", "读取物品与状态", "私人记忆", "从我的操作学习", "每日提醒", "模拟灯光建议", "Dot 设备控制"]:
+        panel.get_by_role("checkbox", name=re.compile("^" + tool)).check()
     click("保存授权")
+    panel = enter_chat(page, panel, "Dot")
+    panel.get_by_label("Dot 指令").fill("记住 备用钥匙在玄关")
+    click("发送指令")
+    click("确认保存")
+    expect(panel.get_by_text(re.compile("已保存 记忆"))).to_be_visible()
+    panel.get_by_label("Dot 指令").fill("明天 09:20 提醒我开窗")
+    click("发送指令")
+    click("确认保存")
+    expect(panel.get_by_text(re.compile("已保存 .*09:20"))).to_be_visible()
+    panel.get_by_label("Dot 指令").fill("打开阅读灯")
+    click("发送指令")
+    expect(panel.get_by_text("关闭 → 开启")).to_be_visible()
+    page.screenshot(path=".cache/dot-switch-confirm.png")
+    click("取消")
+    click("AI 控制")
+    expect(panel.get_by_label("输入管家指令")).to_be_visible()
+    click("Dot")
+    click("私人记忆")
+    expect(panel.get_by_text("备用钥匙在玄关")).to_be_visible()
+    click("返回对话")
     click("物品记忆")
     panel.get_by_label("搜索房间、物品或备注").fill("沙发在哪里")
     panel.get_by_role("button", name=re.compile("窗边沙发")).click()
@@ -209,7 +370,8 @@ def memory(page, panel, writes):
     click("保存记忆")
     expect(panel.get_by_text("已保存，仅本人可见。")).to_be_visible()
     page.reload()
-    page.get_by_role("button", name="Agent 助手").click()
+    panel = open_chat(page, "Dot")
+    click("物品记忆")
     panel.get_by_role("button", name=re.compile("窗边沙发")).click()
     expect(panel.get_by_label("私人备注")).to_have_value("擦拭扶手")
     panel.get_by_label("搜索房间、物品或备注").fill("阅读灯过去半小时开了几次")
@@ -224,6 +386,7 @@ def memory(page, panel, writes):
     panel.get_by_label("每日提醒时间").fill(house_time)
     panel.get_by_label("模拟灯光建议").select_option("true")
     click("保存记忆")
+    click("返回对话")
     panel.get_by_role("button", name=re.compile("今日提醒 1")).click()
     start = monotonic()
     click("预览影响")
@@ -241,7 +404,9 @@ def memory(page, panel, writes):
     assert sum(w.url.endswith("/confirm") for w in writes) == 1
     click("今天完成")
     expect(panel.get_by_text("今天已完成", exact=True)).to_be_visible()
-    click("权限")
+    page.keyboard.press("Escape")
+    page.get_by_role("button", name="Agent 助手").click()
+    panel = page.get_by_role("dialog", name=re.compile("Agent 助手"))
     page.set_viewport_size({"width": 390, "height": 844})
     page.screenshot(path=".cache/agent-permissions-mobile.png")
     assert panel.evaluate("(el) => el.scrollWidth <= el.clientWidth")

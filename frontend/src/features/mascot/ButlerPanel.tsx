@@ -1,6 +1,7 @@
 import { randomId } from '../../lib/randomId.ts'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { AgentTrigger } from '../agent/AgentProvider.tsx'
+import { useAssistantScope } from '../agent/AgentProvider.tsx'
+import { lazy, Suspense } from 'react'
 import {
   AlertTriangle,
   Bot,
@@ -96,6 +97,8 @@ function loadMessages(scope: string): ChatMessage[] {
   }
 }
 
+const AgentPanel = lazy(() => import('../agent/AgentPanel.tsx'))
+type AssistantMode = 'ai' | 'agent' | 'dot'
 export default function ButlerPanel({
   layout,
   live2d = false,
@@ -111,6 +114,9 @@ export default function ButlerPanel({
   onClearPack,
 }: Props) {
   const storageScope = userId && userId.trim() ? userId.trim() : 'anon'
+  const scope = useAssistantScope()
+  const [selectedMode, setMode] = useState<AssistantMode>('ai')
+  const mode = scope && !restricted ? selectedMode : 'ai'
   const [settings, setSettings] = useState(false)
   const [tab, setTab] = useState<'chat' | 'habits'>('chat')
   const [messages, setMessages] = useState<ChatMessage[]>(() => loadMessages(storageScope))
@@ -131,13 +137,13 @@ export default function ButlerPanel({
     const discard = (outcome: string) => setMessages((prev) => prev.map((m) => m.id === pending.id
       ? { ...m, cancelled: true, outcome } : m))
     if (executingId) return
-    if (!open || !connected) {
+    if (!open || !connected || mode!=='ai') {
       discard('计划已失效，请重新输入。')
       return
     }
     const timer = window.setTimeout(() => discard('确认已过期，请重新输入。'), Math.max(0, pending.createdAt + 300_000 - Date.now()))
     return () => window.clearTimeout(timer)
-  }, [open, connected, pending, executingId])
+  }, [open, connected, pending, executingId,mode])
   const [habitReport, setHabitReport] = useState<ButlerHabitReport | null>(null)
   const [loadingHabits, setLoadingHabits] = useState(false)
 
@@ -329,8 +335,8 @@ export default function ButlerPanel({
       className="pointer-events-auto flex flex-col overflow-hidden rounded-xl border border-border-default bg-bg-surface/95 p-0 shadow-2xl"
       style={{
         backdropFilter: 'blur(var(--glass-blur, 14px))',
-        width: layout.width,
-        height: layout.height,
+        width: mode==='ai'? layout.width : 'min(480px, calc(100vw - 24px), var(--radix-popover-content-available-width))',
+        height: mode==='ai'? layout.height : 'min(680px, calc(100dvh - 24px), var(--radix-popover-content-available-height))',
       }}
     >
       {/* 头部 */}
@@ -343,12 +349,12 @@ export default function ButlerPanel({
             <div className="truncate text-xs font-semibold text-text-primary">
               {live2d ? '智能管家 · ' + (characterName ?? '夜乃樱') : pack?.name ?? '智能管家 · 小樱'}
             </div>
-            <p className="truncate text-[11px] text-text-muted">{canUseModel ? '默认本地解析' : '仅本地解析'}</p>
+            <p className="truncate text-[11px] text-text-muted">{mode==='agent'?'本机识图 · 确认后导入':mode==='dot'?'私人记忆 · 住宅时区':canUseModel ? '默认本地解析' : '仅本地解析'}</p>
           </div>
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          {canUseModel && !previewQuestion && <>
+          {canUseModel && mode==='ai' && !previewQuestion && <>
           <button
             type="button"
             onClick={() => setSettings((v) => !v)}
@@ -415,8 +421,18 @@ export default function ButlerPanel({
         </div>
       </div>
 
-      {!settings && !previewQuestion && !restricted && <AgentTrigger onSwitch={onClose} />}
-      {canUseModel && previewQuestion ? (
+      {scope && !restricted && <nav aria-label="助手模式" className="mx-3 mt-2 grid shrink-0 grid-cols-3 gap-1 rounded-xl bg-bg-subtle p-1 text-xs">
+        {([['ai','AI 控制'],['agent','Agent'],['dot','Dot']] as const).map(([key,title])=>
+          <button key={key} type="button" aria-pressed={mode===key} disabled={sending||!!executingId}
+            onClick={()=>{setMode(key);setSettings(false);setPreviewQuestion(undefined);setTab('chat')}}
+            className="flex min-h-8 items-center justify-center gap-1 rounded-lg font-medium text-text-secondary transition hover:text-text-primary aria-pressed:bg-bg-surface aria-pressed:text-accent aria-pressed:shadow-sm">
+            {title}{key==='dot' && !!scope.tick?.due && <span role="status" className="rounded-full bg-accent px-1.5 text-[11px] text-accent-foreground">{scope.tick.due}</span>}
+          </button>)}
+      </nav>}
+      {scope && mode!=='ai' ?
+        <Suspense fallback={<p className="p-4 text-sm">正在打开助手…</p>}>
+          <AgentPanel key={mode} mode={mode} {...scope} onTick={scope.publish} onClose={onClose} />
+        </Suspense> : canUseModel && previewQuestion ? (
         <ExternalReview question={previewQuestion} onCancel={() => {
           setPreviewQuestion(undefined)
           requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }))

@@ -2,7 +2,9 @@ import { request, type SessionUser } from '../../api/client.ts'
 import type { DraftWall } from './trace.ts'
 
 export type AgentUser = SessionUser
-export type Tools = Record<'enabled' | 'inventory' | 'memory' | 'learn' | 'reminders' | 'lights' | 'trace', boolean>
+export type Tools = Record<'enabled' | 'inventory' | 'memory' | 'learn' | 'reminders' | 'lights' | 'trace' | 'import' | 'dot' | 'control' | 'physical', boolean>
+export type Entry = { id: string; text: string; minute: number | null; date?: string; completed?: string; due?: boolean }
+export type JournalChange = {op:'add'; text:string; minute:number|null; date?:string} | {op:'done'|'remove'; id:string}
 export type Memo = { note: string; minute: number | null; target: boolean | null; muted: boolean }
 export type Habit = { minute: number; days: number; last: string; text: string; target: boolean | null }
 export type AgentItem = {
@@ -11,6 +13,7 @@ export type AgentItem = {
   lamp: boolean; memo: Memo; habit?: Habit; due: boolean; done: boolean
 }
 export type Dashboard = {
+  entries?: Entry[]
   revision: number; tools: Tools; zone: string; now: string; learningSince?: string; items: AgentItem[]
 }
 export type Tick = { poll: boolean; revision: number; due: number }
@@ -55,6 +58,8 @@ export type PlanPreview = Ticket & {
   doors: number
   windows: number
   area: number
+  outlines: Record<string,[number,number][]>
+  layout: { names: RoomHint[] | null; objects: PlacedItem[] | null }
   inferredRooms?: InferredRoom[]
   suggestedItems?: SuggestedItem[]
   roomNameCount?: number
@@ -63,12 +68,13 @@ export type PlanPreview = Ticket & {
   roomAssignedCount?: number
   conflicts?: string[]
 }
-export type Draft = {
-  version: number
-  walls: DraftWall[]
-  rooms?: AgentRoomDraft[]
-  items?: AgentItemDraft[]
-}
+export type SwitchPreview = LightPreview & { physical: boolean; on: boolean }
+export type ImportItem = {name:string; typeKey:string; x:number; y:number; rotation:number; roomName?:string; roomHash?:string}
+export type RoomHint = {hash:string; name:string; kind:string}
+export type PlacedItem = ImportItem & {wall?: number; fixed:boolean; reason?:string}
+export type Draft = { version: number; walls: DraftWall[]; automatic?:boolean; append?:boolean; items?:ImportItem[]; rooms?:RoomHint[] }
+export const dueCount = (d:Dashboard) => d.items.filter(i=>i.due).length + (d.entries?.filter(e=>e.due).length ?? 0)
+
 
 export function agentClient({ id: userID, householdId, accessRevision }: AgentUser) {
   function call<T>(path: string, method = 'GET', revision?: number, body?: unknown) {
@@ -85,6 +91,9 @@ export function agentClient({ id: userID, householdId, accessRevision }: AgentUs
   return {
     dashboard: () => call<Dashboard>(''),
     tick: () => call<Tick>('/tick'),
+    journal: (rev:number, change:JournalChange) => call<Dashboard>('/dot','POST',rev,change),
+    propose: (rev:number, itemId:string, on:boolean) => call<SwitchPreview>('/dot/switch','POST',rev,{itemId,on}),
+    switch: (rev:number, p:SwitchPreview) => call<{status:string}>('/dot/switch','POST',rev,{itemId:p.item.id,on:p.on,token:p.token}),
     insights: (id: string) => call<Insights>('/insights/' + encodeURIComponent(id)),
     tools: (rev: number, tools: Tools) => call<Dashboard>('/tools', 'PUT', rev, tools),
     forget: (rev: number) => call<Dashboard>('', 'DELETE', rev),

@@ -286,8 +286,9 @@ def restart_burst(pair, people, build):
         app.wait(True)
 
     started = time.perf_counter()
-    with ThreadPoolExecutor(max_workers=len(pair)) as workers:
-        list(workers.map(restart, pair))
+    replicas = list({a.id: a for a in pair}.values())
+    with ThreadPoolExecutor(max_workers=len(replicas)) as workers:
+        list(workers.map(restart, replicas))
     ready = time.perf_counter()
     # First business requests hit freshly started processes. No login or
     # preparatory Agent read on either replica between readiness and load.
@@ -309,9 +310,18 @@ def check(args, result):
     docker("image", "inspect", "--format", "{{.Id}}", PG_IMAGE)
     result["stage"] = "initialize"
     with LocalGroup() as lab:
-        pair = lab.pair("latest", image=args.image)
-        result["container"] = {"image": image_id, "dbImage": PG_IMAGE, "replicas": 2, "cpuPerApp": 1,
-                               "mibPerApp": 512, "poolPerApp": 10, "startupReadyMs": [a.ready_ms for a in pair]}
+        if args.single:
+            lab.prepare("latest", image=args.image)
+            replicas = [lab.start("latest", image=args.image)]
+            lab.activate("paused")
+            lab.activate("latest")
+            replicas[0].wait(True)
+        else:
+            replicas = lab.pair("latest", image=args.image)
+        # Keep two independent HTTP clients per account even on a single service.
+        pair = [replicas[0], replicas[-1]]
+        result["container"] = {"image": image_id, "dbImage": PG_IMAGE, "replicas": len(replicas), "cpuPerApp": 1,
+                               "mibPerApp": 512, "poolPerApp": 10, "startupReadyMs": [a.ready_ms for a in replicas]}
         builds = set()
         for app in pair:
             require(docker("inspect", "--format", "{{.Image}}", app.id) == image_id, "Image changed")
@@ -349,6 +359,7 @@ def check(args, result):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", default="smart-home-local:latest")
+    parser.add_argument("--single", action="store_true", help="One application process serving both tabs per person")
     parser.add_argument("--output", default="-", help="Local JSON path or '-' for stdout")
     parser.add_argument("--smoke", action="store_true", help="2 homes, 2 users per home, 48 reads only")
     parser.add_argument("--restart-bursts", action="store_true",

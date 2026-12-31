@@ -46,6 +46,7 @@ type agentDashboard struct {
 	Now           time.Time   `json:"now"`
 	LearningSince *time.Time  `json:"learningSince,omitempty"`
 	Items         []agentItem `json:"items"`
+	Entries       []dotEntry  `json:"entries,omitempty"`
 }
 
 func (a *agentRequest) dashboard() (any, error) {
@@ -59,6 +60,7 @@ func (a *agentRequest) dashboard() (any, error) {
 		return nil, err
 	}
 	result.Items = rows
+	result.Entries = a.dotEntries()
 	if a.tools.Learn && a.learnFrom != nil {
 		if err := a.attachHabits(rows); err != nil {
 			return nil, err

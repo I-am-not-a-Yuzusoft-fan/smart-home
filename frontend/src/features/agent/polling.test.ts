@@ -4,7 +4,7 @@ import { dashboardSync, newestTick } from './polling.ts'
 
 const data: Dashboard = {
   revision: 7, items: [], zone: 'Asia/Shanghai', now: '2026-12-30T10:00:00Z',
-  tools: { enabled: true, inventory: true, memory: true, reminders: true, learn: false, lights: false, trace: false },
+  tools: { enabled: true, inventory: true, memory: true, reminders: true, learn: false, lights: false, trace: false, import: false, dot: false, control: false, physical: false },
 }
 const tick: Tick = { poll: true, due: 1, revision: 7 }
 

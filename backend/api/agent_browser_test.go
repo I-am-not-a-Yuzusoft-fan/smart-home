@@ -12,6 +12,9 @@ import (
 )
 
 func agentTestBuild() string {
+	if os.Getenv("AGENT_ISOLATED_DIST") == "dot" {
+		return "../../.cache/dot-dist"
+	}
 	if os.Getenv("AGENT_ISOLATED_DIST") == "1" {
 		return "../../.cache/agent-dist"
 	}
@@ -40,7 +43,7 @@ func TestAgentBrowser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 160*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "python", "scripts/check_agent.py")
 	cmd.Dir = "../.."

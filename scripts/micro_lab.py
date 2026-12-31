@@ -59,9 +59,13 @@ class Instance:
     channel: str
     ready_ms: float = 0
 
-    def request(self, path, payload=None, cookie="", method=None, csrf=True, timeout=8, build=None, agent=None):
+    def request(self, path, payload=None, cookie="", method=None, csrf=True, timeout=8, build=None, agent=None, page=None):
         conn = HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         headers = {"Content-Type": "application/json"}
+        if page is not None and path in ("/api/plan", "/api/agent/plan", "/api/plan/history"):
+            headers["X-Plan-Page"] = page["id"]
+            if page.get("revision"):
+                headers["X-Plan-Revision"] = page["revision"]
         if agent:
             headers.update({"X-Agent-User": agent["id"], "X-Agent-Home": agent["householdId"],
                             "X-Agent-Access": agent["accessRevision"], "X-Agent-Revision": str(agent.get("agentRevision", -1))})
@@ -75,6 +79,8 @@ class Instance:
         try:
             conn.request(method or ("POST" if data else "GET"), path, body=data, headers=headers)
             res = conn.getresponse()
+            if page is not None and path == "/api/plan" and res.status == 200:
+                page["revision"] = res.getheader("X-Plan-Revision")
             body = res.read(1048576)
             content = json.loads(body) if body and "application/json" in res.getheader("Content-Type", "") else {}
             return res.status, content, res.getheader("Set-Cookie", "")
@@ -198,7 +204,7 @@ class Lab:
         if database != "micro":
             require(database == "recovery" and not migration and channel in self.prepared,
                     "Recovery uses the restored schema and existing runtime login")
-        tag = image or "smart-home-local:" + channel
+        tag = image or os.environ.get("SMART_HOME_LAB_" + channel.upper() + "_IMAGE") or "smart-home-local:" + channel
         require(re.fullmatch("smart-home-local:[a-z0-9.-]+", tag), "Use a locally built lab image")
         # Fail before docker run if a tag is absent. Never fetch a project image.
         docker("image", "inspect", "--format", "{{.Id}}", tag)

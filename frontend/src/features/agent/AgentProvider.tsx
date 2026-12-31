@@ -1,35 +1,33 @@
 import { createContext, lazy, Suspense, useCallback, useContext, useEffect, useEffectEvent, useState, type ReactNode } from 'react'
 import { Bot } from 'lucide-react'
-import { ApiError } from '../../api/client.ts'
+import { ApiError, type Plan, type ItemType } from '../../api/client.ts'
 import { Button } from '../../components/ui/button.tsx'
 import { agentClient, type AgentUser, type Tick } from './client.ts'
 import { newestTick } from './polling.ts'
 
 const AgentPanel = lazy(() => import('./AgentPanel.tsx'))
-const AgentContext = createContext<{ open: () => void; due: number } | null>(null)
+export type AssistantScope = Workspace & { open: () => void; client: ReturnType<typeof agentClient>; tick?:Tick; publish:(t:Tick)=>void }
+const AgentContext = createContext<AssistantScope | null>(null)
 
-export function AgentTrigger({ onSwitch }: { onSwitch?: () => void }) {
+export const useAssistantScope = () => useContext(AgentContext)
+
+export function AgentTrigger() {
   const agent = useContext(AgentContext)
   if (!agent) return null
-  const name = onSwitch ? '切换到 Agent' : 'Agent 助手'
+  const name = 'Agent 助手与 Dot 权限'
   return <Button
-    aria-label={name + (agent.due ? '，' + agent.due + ' 条提醒' : '')}
+    aria-label={name}
     title={name}
-    className={onSwitch ? 'mx-3 mb-2' : 'relative'}
-    size={onSwitch ? 'sm' : 'icon'}
-    variant={onSwitch || agent.due ? 'soft' : 'ghost'}
-    onClick={() => { onSwitch?.(); agent.open() }}
+    className="relative"
+    size="icon"
+    variant="ghost"
+    onClick={agent.open}
   >
     <Bot className="size-4" />
-    {onSwitch && name}
-    <span role="status" className={agent.due ? 'rounded-full bg-accent px-1.5 text-[11px] text-accent-foreground' +
-      (onSwitch ? '' : ' absolute -right-1 -top-1') : 'sr-only'}>
-      {agent.due > 0 && <>{agent.due}<span className="sr-only"> 条提醒</span></>}
-    </span>
   </Button>
 }
 
-export type Workspace = { user: AgentUser; version: number; canDraw: boolean; onApplied: () => Promise<void> }
+export type Workspace = { user: AgentUser; version: number; plan: Plan; types: ItemType[]; canDraw: boolean; onApplied: (uncertain?: boolean) => Promise<void> }
 type Props = Workspace & { children: ReactNode; enabled: boolean }
 
 export function AgentProvider({ user, enabled, children, ...props }: Props) {
@@ -80,7 +78,7 @@ function AgentScope({ children, ...workspace }: Workspace & { children: ReactNod
       document.removeEventListener('visibilitychange', refresh)
     }
   }, [client, publishTick])
-  return <AgentContext.Provider value={available ? { open: () => show(true), due: tick?.due ?? 0 } : null}>
+  return <AgentContext.Provider value={available ? { ...workspace, client, open: () => show(true), tick, publish:publishTick } : null}>
     {children}
     {shown && <Suspense fallback={<div role="status" className="fixed inset-x-0 top-3 z-50 text-center">正在打开 Agent…</div>}>
       <AgentPanel {...workspace} client={client} tick={tick} onTick={publishTick} onClose={() => show(false)} />

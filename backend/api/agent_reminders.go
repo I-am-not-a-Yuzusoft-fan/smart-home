@@ -16,6 +16,11 @@ import (
 func (a *agentRequest) tick() (any, error) {
 	poll := a.tools.Enabled && a.tools.Reminders
 	due := 0
+	for _, e := range a.dotEntries() {
+		if e.Due {
+			due++
+		}
+	}
 	if poll {
 		rows, err := a.tx.Query(a.ctx, `SELECT m.item_id FROM agent_memo m
             JOIN item i ON i.id=m.item_id AND i.household_id=m.household_id

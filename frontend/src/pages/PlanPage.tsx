@@ -2027,13 +2027,15 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnable
     <AgentProvider
       enabled={agentEnabled}
       user={user}
+      plan={plan}
+      types={types}
       version={plan.version}
       canDraw={!editBusy && !plan.walls.length && !plan.staleRooms.length && !items.length}
-      onApplied={async () => {
+      onApplied={async (uncertain = false) => {
         setWorkspaceMode('edit')
         setViewMode('2d')
         fittedRef.current = false
-        if (await load()) toast.success('已绘制户型，可在编辑工具栏撤销整次导入。')
+        if (await load() && !uncertain) toast.success('已绘制户型，可在编辑工具栏撤销整次导入。')
       }}
     >
     <div className="relative flex h-dvh flex-col overflow-hidden bg-bg-app text-text-primary">

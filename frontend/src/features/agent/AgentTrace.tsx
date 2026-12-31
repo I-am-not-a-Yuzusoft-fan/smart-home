@@ -247,7 +247,7 @@ export default function AgentTrace({ client, data, version, canDraw, onApplied, 
     {work && <p role="status">正在本机处理图片…</p>}
     {error && <p role="alert" className="text-status-danger">{error}</p>}
     {!canDraw && <p className="rounded-md bg-accent-soft p-2 text-xs text-accent">此工作区已有物品、墙体或正在编辑，只允许本机预览。不会覆盖已有数据。</p>}
-    {raster && <div className="grid gap-4 md:grid-cols-[minmax(0,6fr)_minmax(0,5fr)]">
+    {raster && <div className="grid min-w-0 grid-cols-1 gap-4">
       <div className="min-w-0 space-y-2">
         {!draft && <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" disabled={masks.length >= MAX_MASKS} onClick={() => {

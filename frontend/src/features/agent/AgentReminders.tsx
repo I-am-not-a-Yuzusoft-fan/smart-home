@@ -35,9 +35,15 @@ export default function AgentReminders({ data, client, busy, change, run, accept
   }
   return <div className="space-y-3">
     <p className="text-xs leading-relaxed text-text-muted">
-      每天按住宅时区提醒。保持页面在前台才能收到提示，超过一小时或跨日自动结束。标记完成不会控制设备。
+      按住宅时区提醒，页面在前台时通知。设备提醒保留一小时，Dot 单次提醒保留到完成。标记完成不会控制设备。
     </p>
-    {!reminders.length && <p className="rounded-lg bg-bg-app p-4">暂无提醒。请到「物品记忆」中选择物品并保存提醒时间。</p>}
+    {data.entries?.filter(e=>e.minute!==null).map(e=><div key={e.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-border-default p-3">
+      <strong className="text-accent">{e.date || '每天'} {minuteText(e.minute)}</strong>
+      <span className="min-w-0 flex-1 break-words">{e.text}</span>
+      {e.due ? <Button size="sm" disabled={busy} onClick={()=>change(()=>client.journal(data.revision,{op:'done',id:e.id}),'已完成')}>完成</Button> :
+        <span>{e.completed && (e.date || e.completed===data.now.slice(0,10))?'已完成':'已安排'}</span>}
+    </div>)}
+    {!reminders.length && !data.entries?.some(e=>e.minute!==null) && <p className="rounded-lg bg-bg-app p-4">暂无提醒。请到「物品记忆」中选择物品，或在 Dot 对话里添加提醒。</p>}
     {reminders.map(i => <article key={i.id} className="space-y-2 rounded-lg border border-border-default p-3">
       <div className="flex items-center gap-2">
         <strong className="text-accent">{minuteText(i.memo.minute)}</strong>

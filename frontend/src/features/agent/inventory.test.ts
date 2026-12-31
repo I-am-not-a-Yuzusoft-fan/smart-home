@@ -9,6 +9,7 @@ const lamp: AgentItem = {
   due: false, done: false, lamp: true, memo: { muted: false, note: '换灯泡', minute: null, target: null },
 }
 const grants: Tools = {
+  dot: false, control: false, physical: false, import:false,
   enabled: true, memory: true, inventory: true, lights: true, reminders: true, learn: true, trace: true,
 }
 

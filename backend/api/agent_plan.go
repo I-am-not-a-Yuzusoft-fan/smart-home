@@ -2,7 +2,6 @@ package api
 
 import (
 	"cmp"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -10,19 +9,18 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	openapi_types "github.com/oapi-codegen/runtime/types"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/control"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
 )
 
-// Limit the import vocabulary to orthogonal centimetre geometry, optional room
-// names/kinds, and optional draft furniture/device placements. No images,
-// existing identifiers, bindings or device commands.
+// Only structured geometry and non-sensitive placement hints cross the wire.
 type agentOpening struct {
 	Kind   string `json:"kind"`
 	Offset int    `json:"offset"`
 	Width  int    `json:"width"`
+	Height int    `json:"height,omitempty"`
+	Sill   *int   `json:"sill,omitempty"`
 }
 
 type agentWall struct {
@@ -35,10 +33,12 @@ type agentWall struct {
 }
 
 type agentPlan struct {
-	Version int64            `json:"version"`
-	Walls   []agentWall      `json:"walls"`
-	Rooms   []agentRoom      `json:"rooms,omitempty"`
-	Items   []agentDraftItem `json:"items,omitempty"`
+	Automatic bool          `json:"automatic,omitempty"`
+	Version   int64         `json:"version"`
+	Walls     []agentWall   `json:"walls"`
+	Items     []draftObject `json:"items,omitempty"`
+	Rooms     []roomHint    `json:"rooms,omitempty"`
+	Append    bool          `json:"append,omitempty"`
 }
 
 func (w agentWall) contains(x, y int) bool {
@@ -78,6 +78,9 @@ func validateAgentPlan(walls []agentWall) ([]agentWall, control.Result, error) {
 		occupied := 0
 		slices.SortFunc(w.Openings, func(a, b agentOpening) int { return cmp.Compare(a.Offset, b.Offset) })
 		for _, o := range w.Openings {
+			if o.Height < 0 || o.Height > 300 || o.Sill != nil && (*o.Sill < 0 || *o.Sill > 300 || *o.Sill+o.Height > 300) {
+				return nil, empty, agentInvalid("门窗高度或窗台高度超出范围。")
+			}
 			if (o.Kind != "door" && o.Kind != "window") || o.Offset < occupied || o.Width < 1 || o.Width > length || o.Offset > length-o.Width {
 				return nil, empty, agentInvalid(fmt.Sprintf("第 %d 面墙的门窗超出范围或重叠。", i+1))
 			}
@@ -180,7 +183,7 @@ func validateAgentPlan(walls []agentWall) ([]agentWall, control.Result, error) {
 
 // Bind the preview to the full layout revision from the same locked row.
 // The public wall version alone does not track furniture and image edits.
-func (a *agentRequest) checkEmptyPlan(version int64) (int64, error) {
+func (a *agentRequest) checkPlan(version int64, appendItems bool) (int64, error) {
 	if !a.tools.Enabled || !a.tools.Trace || a.account.Role != "admin" {
 		return 0, agentDenied()
 	}
@@ -191,6 +194,9 @@ func (a *agentRequest) checkEmptyPlan(version int64) (int64, error) {
 	}
 	if err != nil {
 		return 0, err
+	}
+	if appendItems {
+		return revision, nil
 	}
 	var used bool
 	err = a.tx.QueryRow(a.ctx, `SELECT EXISTS(SELECT 1 FROM wall WHERE household_id=$1)
@@ -210,39 +216,37 @@ func (a *agentRequest) previewPlan() (any, error) {
 	if err := a.decode(&plan); err != nil {
 		return nil, err
 	}
-	revision, err := a.checkEmptyPlan(plan.Version)
+	revision, err := a.checkPlan(plan.Version, plan.Append)
 	if err != nil {
 		return nil, err
 	}
-	pieces, result, err := validateAgentPlan(plan.Walls)
+	layout, err := a.prepareLayout(plan)
 	if err != nil {
 		return nil, err
 	}
-	validatedRooms, err := validateAgentRooms(plan.Rooms, result.Rings)
-	if err != nil {
-		return nil, err
+	pieces, result := layout.walls, layout.result
+	walls, openings, cuts := buildPreviewPlanGeometry(pieces)
+	inferred := control.InferRooms(result.Rings, cuts)
+	var suggested []agentSuggestedItem
+	if !plan.Append && a.tools.Import && len(plan.Items) == 0 {
+		catalog, e := a.loadItemTypesTx()
+		if e != nil {
+			return nil, e
+		}
+		suggested = buildSmartLayoutSuggestions(inferred, layout.preview.Names, result.Rings, walls, openings, catalog)
 	}
-	previewWalls, previewOpenings, openingSegments := buildPreviewPlanGeometry(pieces)
-	inferredRooms := control.InferRooms(result.Rings, openingSegments)
-
-	typeCache, err := a.loadItemTypesTx()
-	if err != nil {
-		return nil, err
-	}
-
-	resolvedItems, conflicts, err := resolveAgentItems(plan.Items, result.Rings, validatedRooms, previewWalls, previewOpenings, typeCache)
-	if err != nil {
-		return nil, err
-	}
-	suggestedItems := buildSmartLayoutSuggestions(inferredRooms, validatedRooms, result.Rings, previewWalls, previewOpenings, typeCache)
-
-	ticket, err := a.approve("plan", []any{plan, revision}, uuid.Nil)
+	mounted, assigned := layout.counts()
+	ticket, err := a.approve("plan", []any{plan, revision, layout.preview}, uuid.Nil)
 	if err != nil {
 		return nil, err
 	}
 	var area float64
+	outlines := make(map[string][][2]float64, len(result.Rings))
 	for _, r := range result.Rings {
 		area += r.AreaM2
+		for _, point := range r.Points {
+			outlines[r.Hash] = append(outlines[r.Hash], [2]float64{point.X, point.Y})
+		}
 	}
 	// Always count the normalized pieces the server would really insert.
 	// A cross can split one drawn line into two database walls.
@@ -256,31 +260,10 @@ func (a *agentRequest) previewPlan() (any, error) {
 			}
 		}
 	}
-	wallMountedCount, roomAssignedCount := 0, 0
-	for _, it := range resolvedItems {
-		if it.WallMounted {
-			wallMountedCount++
-		}
-		if it.RoomHash != nil {
-			roomAssignedCount++
-		}
-	}
-	return map[string]any{
-		"token":             ticket.Token,
-		"expires":           ticket.Expires,
-		"rooms":             len(result.Rings),
-		"segments":          len(pieces),
-		"doors":             doors,
-		"windows":           windows,
-		"area":              math.Round(area*100) / 100,
-		"inferredRooms":     inferredRooms,
-		"suggestedItems":    suggestedItems,
-		"roomNameCount":     len(validatedRooms),
-		"itemCount":         len(resolvedItems),
-		"wallMountedCount":  wallMountedCount,
-		"roomAssignedCount": roomAssignedCount,
-		"conflicts":         conflicts,
-	}, nil
+	return map[string]any{"token": ticket.Token, "expires": ticket.Expires, "rooms": len(result.Rings),
+		"inferredRooms": inferred, "suggestedItems": suggested, "roomNameCount": len(layout.preview.Names), "itemCount": len(layout.preview.Objects),
+		"wallMountedCount": mounted, "roomAssignedCount": assigned, "conflicts": layout.conflicts,
+		"segments": len(pieces), "doors": doors, "windows": windows, "area": math.Round(area*100) / 100, "layout": layout.preview, "outlines": outlines}, nil
 }
 
 func (a *agentRequest) applyPlan() (any, error) {
@@ -294,24 +277,13 @@ func (a *agentRequest) applyPlan() (any, error) {
 	if body.Token == uuid.Nil || pageKey(a.req) == "" {
 		return nil, agentStale()
 	}
-	revision, err := a.checkEmptyPlan(body.Version)
+	revision, err := a.checkPlan(body.Version, body.Append)
 	if err != nil {
 		return nil, err
 	}
-	pieces, result, err := validateAgentPlan(body.Walls)
+	layout, err := a.prepareLayout(body.agentPlan)
 	if err != nil {
 		return nil, err
-	}
-	validatedRooms, err := validateAgentRooms(body.Rooms, result.Rings)
-	if err != nil {
-		return nil, err
-	}
-	var typeCache map[string]ItemType
-	if len(body.Items) > 0 {
-		typeCache, err = a.loadItemTypesTx()
-		if err != nil {
-			return nil, err
-		}
 	}
 	if err = store.ClaimCheckedLayout(a.ctx, a.tx); err != nil {
 		if errors.Is(err, store.ErrLayoutChanged) {
@@ -319,11 +291,11 @@ func (a *agentRequest) applyPlan() (any, error) {
 		}
 		return nil, err
 	}
-	if _, err = a.approve("plan", []any{body.agentPlan, revision}, body.Token); err != nil {
+	if _, err = a.approve("plan", []any{body.agentPlan, revision, layout.preview}, body.Token); err != nil {
 		return nil, err
 	}
 
-	// The revision claim, ticket, walls, openings, room names and items share one transaction.
+	// The revision claim, ticket, walls and every opening share one transaction.
 	// The import never replaces existing geometry or furniture.
 	var batch pgx.Batch
 	corners := map[[2]int]uuid.UUID{}
@@ -337,89 +309,46 @@ func (a *agentRequest) applyPlan() (any, error) {
 		batch.Queue(`INSERT INTO corner (id,household_id,x,y) VALUES($1,$2,$3,$4)`, id, a.home, x, y)
 		return id
 	}
-	insertedWalls := make([]PlanWall, 0, len(pieces))
-	var insertedOpenings []PlanOpening
-	for _, w := range pieces {
+	for n, w := range layout.walls {
 		id := uuid.New()
+		layout.ids = append(layout.ids, id)
 		first, last := node(w.AX, w.AY), node(w.BX, w.BY)
+		line := layout.lines[n]
+		flipped := line.AX > line.BX || line.AY > line.BY
+		if flipped {
+			first, last = last, first
+		}
 		batch.Queue(`INSERT INTO wall(id,household_id,a,b,thickness) VALUES($1,$2,$3,$4,$5)`, id, a.home, first, last, w.Thickness)
-		insertedWalls = append(insertedWalls, PlanWall{
-			ID:        openapi_types.UUID(id),
-			AID:       openapi_types.UUID(first),
-			BID:       openapi_types.UUID(last),
-			AX:        float64(w.AX),
-			AY:        float64(w.AY),
-			BX:        float64(w.BX),
-			BY:        float64(w.BY),
-			Thickness: float64(w.Thickness),
-		})
 		for _, o := range w.Openings {
+			if flipped {
+				o.Offset = (w.BX - w.AX + w.BY - w.AY) - o.Offset - o.Width
+			}
 			height, sill := 210, 0
 			if o.Kind == "window" {
 				height, sill = 120, 90
 			}
+			if o.Height > 0 {
+				height = o.Height
+			}
+			if o.Sill != nil {
+				sill = *o.Sill
+			}
+			if height+sill > 300 {
+				return nil, agentInvalid("门窗超出墙高。")
+			}
 			batch.Queue(`INSERT INTO opening(wall_id,kind,"offset",width,height,sill) VALUES($1,$2,$3,$4,$5,$6)`, id, o.Kind, o.Offset, o.Width, height, sill)
-			insertedOpenings = append(insertedOpenings, PlanOpening{
-				ID:     openapi_types.UUID(uuid.New()),
-				WallID: openapi_types.UUID(id),
-				Kind:   o.Kind,
-				Offset: float64(o.Offset),
-				Width:  float64(o.Width),
-				Height: float64(height),
-				Sill:   float64(sill),
-			})
 		}
 	}
-	for _, rm := range validatedRooms {
-		batch.Queue(
-			`INSERT INTO room_name (household_id, polygon_hash, name, kind) VALUES($1,$2,$3,$4)
-			 ON CONFLICT (household_id, polygon_hash) DO UPDATE SET name = EXCLUDED.name, kind = EXCLUDED.kind`,
-			a.home, rm.Hash, rm.Name, rm.Kind,
-		)
+	if err = layout.queue(&batch, a.home); err != nil {
+		return nil, err
 	}
 	if err = a.tx.SendBatch(a.ctx, &batch).Close(); err != nil {
 		return nil, err
 	}
-
-	itemsCreated := 0
-	wallMounted := 0
-	if len(body.Items) > 0 {
-		resolvedItems, _, err := resolveAgentItems(body.Items, result.Rings, validatedRooms, insertedWalls, insertedOpenings, typeCache)
-		if err != nil {
-			return nil, err
-		}
-		for _, it := range resolvedItems {
-			var states []store.InitialState
-			if it.Type.Kind == "device" {
-				states = initialStates(it.Type.Capabilities)
-			}
-			_, err := store.InsertItemTx(a.ctx, a.tx, store.ItemCreate{
-				TypeKey:    store.StoredTypeKey(a.ctx, it.Type.Key),
-				Name:       it.Name,
-				RoomHash:   it.RoomHash,
-				X:          it.X,
-				Y:          it.Y,
-				Rotation:   it.Rotation,
-				Attrs:      json.RawMessage(`{}`),
-				States:     states,
-				WallID:     it.WallID,
-				WallOffset: it.WallOffset,
-			})
-			if err != nil {
-				return nil, err
-			}
-			itemsCreated++
-			if it.WallMounted {
-				wallMounted++
-			}
-		}
+	if body.Append {
+		return map[string]any{"version": body.Version}, nil
 	}
-
 	v, err := bumpPlanVersionTx(a.ctx, a.tx, householdPGUUID(a.ctx))
-	return map[string]any{
-		"version":     v,
-		"roomsNamed":  len(validatedRooms),
-		"itemsAdded":  itemsCreated,
-		"wallMounted": wallMounted,
-	}, err
+	mounted, _ := layout.counts()
+	return map[string]any{"version": v, "roomsNamed": len(layout.preview.Names), "itemsAdded": len(layout.preview.Objects), "wallMounted": mounted}, err
 }
