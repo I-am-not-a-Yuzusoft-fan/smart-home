@@ -26,7 +26,7 @@ import (
 )
 
 const (
-	version              = "0.2.0-stable"
+	version              = "0.3.0-latest"
 	defaultSessionSecret = "dev-only-session-secret-change-me"
 )
 

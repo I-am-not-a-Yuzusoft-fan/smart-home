@@ -114,9 +114,11 @@ import { recheckAccess } from '../api/sessionBoundary.ts'
 import { connectLiveState, useLiveStore } from '../store/liveState.ts'
 import { useNow } from '../features/control/useNow.ts'
 import { liveValuesFor, stampedSummary } from '../features/control/live.ts'
+import { AgentProvider } from '../features/agent/AgentProvider.tsx'
 
 type Props = {
   user: SessionUser
+  agentEnabled?: boolean
   onSignedOut: () => void
   onUserUpdated?: (user: SessionUser) => void
 }
@@ -201,7 +203,7 @@ type SnapResult = { x: number; y: number; guide: Guide }
  *
  * 坐标一律按厘米与后端对话；屏幕上 1 cm 画 1 px，缩放交给 Stage。
  */
-export default function PlanPage({ user, onSignedOut, onUserUpdated }: Props) {
+export default function PlanPage({ user, onSignedOut, onUserUpdated, agentEnabled = false }: Props) {
   const hostRef = useRef<HTMLDivElement>(null)
   const stageRef = useRef<Konva.Stage>(null)
   const [history, setHistory] = useState(emptyHistory)
@@ -2022,6 +2024,18 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated }: Props) {
   const wallpaperOpacity = useThemeStore((s) => s.overrides.wallpaperOpacity ?? 0.25)
 
   return (
+    <AgentProvider
+      enabled={agentEnabled}
+      user={user}
+      version={plan.version}
+      canDraw={!editBusy && !plan.walls.length && !plan.staleRooms.length && !items.length}
+      onApplied={async () => {
+        setWorkspaceMode('edit')
+        setViewMode('2d')
+        fittedRef.current = false
+        if (await load()) toast.success('已绘制户型，可在编辑工具栏撤销整次导入。')
+      }}
+    >
     <div className="relative flex h-dvh flex-col overflow-hidden bg-bg-app text-text-primary">
       {wallpaperUrl ? (
         <div
@@ -2917,6 +2931,7 @@ export default function PlanPage({ user, onSignedOut, onUserUpdated }: Props) {
         </AlertDialogContent>
       </AlertDialog>
     </div>
+    </AgentProvider>
   )
 }
 

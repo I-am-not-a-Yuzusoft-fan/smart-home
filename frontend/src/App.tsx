@@ -72,7 +72,7 @@ export default function App() {
           ) : user.policy?.restricted ? (
             <DevicesPage user={user} onSignedOut={signedOut} />
           ) : (
-            <PlanPage user={user} onSignedOut={signedOut} onUserUpdated={update} />
+            <PlanPage user={user} agentEnabled={config?.agentEnabled === true} onSignedOut={signedOut} onUserUpdated={update} />
           )}
         </Suspense>
       </WorkspaceBoundary>

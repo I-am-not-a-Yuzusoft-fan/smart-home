@@ -1,5 +1,6 @@
 import { randomId } from '../../lib/randomId.ts'
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { AgentTrigger } from '../agent/AgentProvider.tsx'
 import {
   AlertTriangle,
   Bot,
@@ -414,6 +415,7 @@ export default function ButlerPanel({
         </div>
       </div>
 
+      {!settings && !previewQuestion && !restricted && <AgentTrigger onSwitch={onClose} />}
       {canUseModel && previewQuestion ? (
         <ExternalReview question={previewQuestion} onCancel={() => {
           setPreviewQuestion(undefined)

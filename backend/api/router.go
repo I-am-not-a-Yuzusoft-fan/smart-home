@@ -39,6 +39,9 @@ func (s *Server) Router() http.Handler {
 	// 先挡跨站写请求，再谈有没有会话：否则攻击者能从 401/403 的差异里
 	// 探出"这个会话是不是还有效"。
 	r.Use(s.protect)
+	if agentEnabled() {
+		r.Use(s.limitAgentReads)
+	}
 	r.Use(s.guardDeployment)
 	r.Use(requireCsrfHeader)
 	r.Use(s.requireSession)
@@ -78,6 +81,7 @@ func (s *Server) Router() http.Handler {
 	r.Get("/api/sim/config", s.GetSimConfig)
 	r.Put("/api/sim/config", s.UpdateSimConfig)
 	r.Get("/api/wall/snapshot", s.GetWallSnapshot)
+	s.registerAgent(r)
 	r.Post("/api/auth/register", s.Register)
 	r.Post("/api/household/bind", s.BindHousehold)
 	r.Post("/api/household/invite-token/rotate", s.RotateHouseholdInviteToken)

@@ -1,0 +1,117 @@
+import { request, type SessionUser } from '../../api/client.ts'
+import type { DraftWall } from './trace.ts'
+
+export type AgentUser = SessionUser
+export type Tools = Record<'enabled' | 'inventory' | 'memory' | 'learn' | 'reminders' | 'lights' | 'trace', boolean>
+export type Memo = { note: string; minute: number | null; target: boolean | null; muted: boolean }
+export type Habit = { minute: number; days: number; last: string; text: string; target: boolean | null }
+export type AgentItem = {
+  id: string; name: string; kind: 'device' | 'furniture'; typeName: string; typeKey: string
+  room: string; roomHash: string; x: number; y: number; status: string; on: boolean | null; updated: string | null
+  lamp: boolean; memo: Memo; habit?: Habit; due: boolean; done: boolean
+}
+export type Dashboard = {
+  revision: number; tools: Tools; zone: string; now: string; learningSince?: string; items: AgentItem[]
+}
+export type Tick = { poll: boolean; revision: number; due: number }
+export type Reading = { key: string; value: boolean | number; at: string; source: string }
+export type Insights = {
+  windowStart: string; windowEnd: string; samples: number; missingBaseline: boolean
+  invalidSamples: number; historyLimited: boolean
+  readings: Reading[]; recent: Reading[]; partial: boolean; starts: number; stops: number
+  reportedStarts: number; reportedStops: number
+  commandsOn: number; commandsOff: number; commandsPartial: boolean
+}
+type Ticket = { token: string; expires: string }
+export type LightPreview = Ticket & { item: AgentItem }
+export type AgentRoomKind = 'living' | 'bedroom' | 'study' | 'kitchen' | 'bathroom' | 'balcony' | 'hallway'
+export type AgentRoomDraft = { hash: string; name: string; kind: AgentRoomKind }
+export type InferredRoom = AgentRoomDraft & {
+  areaM2: number
+  centerX: number
+  centerY: number
+  doors: number
+  windows: number
+  exteriorDoors: number
+  exteriorWindows: number
+  reason: string
+}
+export type AgentItemDraft = {
+  name: string
+  typeKey: string
+  roomHash?: string
+  x: number
+  y: number
+  rotation: number
+}
+export type SuggestedItem = AgentItemDraft & {
+  roomName: string
+  wallMounted: boolean
+  matchedOpening: boolean
+}
+export type PlanPreview = Ticket & {
+  rooms: number
+  segments: number
+  doors: number
+  windows: number
+  area: number
+  inferredRooms?: InferredRoom[]
+  suggestedItems?: SuggestedItem[]
+  roomNameCount?: number
+  itemCount?: number
+  wallMountedCount?: number
+  roomAssignedCount?: number
+  conflicts?: string[]
+}
+export type Draft = {
+  version: number
+  walls: DraftWall[]
+  rooms?: AgentRoomDraft[]
+  items?: AgentItemDraft[]
+}
+
+export function agentClient({ id: userID, householdId, accessRevision }: AgentUser) {
+  function call<T>(path: string, method = 'GET', revision?: number, body?: unknown) {
+    return request<T>('/api/agent' + path, {
+      method, cache: 'no-store',
+      headers: {
+        'X-Agent-User': userID, 'X-Agent-Home': householdId ?? '',
+        'X-Agent-Access': accessRevision ?? '',
+        ...(revision != null ? { 'X-Agent-Revision': String(revision) } : {}),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+  }
+  return {
+    dashboard: () => call<Dashboard>(''),
+    tick: () => call<Tick>('/tick'),
+    insights: (id: string) => call<Insights>('/insights/' + encodeURIComponent(id)),
+    tools: (rev: number, tools: Tools) => call<Dashboard>('/tools', 'PUT', rev, tools),
+    forget: (rev: number) => call<Dashboard>('', 'DELETE', rev),
+    save: (rev: number, id: string, memo: Memo) => call<Dashboard>('/memory/' + encodeURIComponent(id), 'PUT', rev, memo),
+    respond: (rev: number, id: string, choice: 'done' | 'snooze') =>
+      call<Dashboard>('/memory/' + encodeURIComponent(id) + '/respond', 'POST', rev, { choice }),
+    preview: (rev: number, itemId: string) => call<LightPreview>('/preview', 'POST', rev, { itemId }),
+    cancel: (rev: number, token: string) => call<{ cancelled: true }>('/preview', 'DELETE', rev, { token }),
+    confirm: (rev: number, itemId: string, token: string) =>
+      call<{ status: string }>('/confirm', 'POST', rev, { itemId, token }),
+    previewPlan: (rev: number, draft: Draft) => call<PlanPreview>('/plan/preview', 'POST', rev, draft),
+    applyPlan: (rev: number, draft: Draft, token: string) =>
+      call<{ version: number }>('/plan', 'POST', rev, { ...draft, token }),
+  }
+}
+
+export type AgentClient = ReturnType<typeof agentClient>
+export const errorText = (e: unknown) => e instanceof Error ? e.message : '请求未完成，请重试。'
+export const minuteText = (minute: number | null) => minute === null ? '' :
+  [Math.floor(minute / 60), minute % 60].map(v => String(v).padStart(2, '0')).join(':')
+export const onText = (on: boolean | null) => on === null ? '状态未知' : on ? '开启' : '关闭'
+export const itemName = (i: AgentItem) => (i.room || (i.roomHash ? '未命名房间' : '未分配房间')) + ' · ' + (i.name || i.typeName)
+export const itemPosition = (i: AgentItem) =>
+  '户型坐标（厘米） · X ' + +i.x.toFixed(2) + '，Y ' + +i.y.toFixed(2) + ' · 编号 ' + i.id.slice(0, 8)
+export function timeText(timestamp: string, timeZone: string) {
+  return new Date(timestamp).toLocaleString('zh-CN', {
+    timeZone, hourCycle: 'h23', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
+  })
+}
+export const field = 'min-w-0 rounded-md border border-border-default bg-bg-app px-2.5 py-2 text-sm text-text-primary outline-none focus:border-accent'

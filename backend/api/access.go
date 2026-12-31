@@ -38,7 +38,7 @@ func (s *Server) ConfigureDeployment(o DeploymentOptions) {
 func (s *Server) PublicConfig(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"demo": s.options.Demo, "version": s.version, "channel": s.options.Channel, "buildId": s.buildID(),
-		"agentEnabled": false, "registrationCodeRequired": s.options.RegistrationCode != "",
+		"agentEnabled": agentEnabled(), "registrationCodeRequired": s.options.RegistrationCode != "",
 	})
 }
 

@@ -116,10 +116,33 @@ export default function ImportExportDialog({ open, onOpenChange, onImported }: P
                 <Badge variant="success">新增 {report.created}</Badge>
                 <Badge variant="accent">覆盖 {report.updated}</Badge>
                 <Badge variant="secondary">跳过 {report.skipped}</Badge>
+                {(report.autoAssignedRooms ?? 0) > 0 ? (
+                  <Badge variant="accent">自动归属房间 {report.autoAssignedRooms}</Badge>
+                ) : null}
+                {(report.wallMounted ?? 0) > 0 ? (
+                  <Badge variant="success">自动挂墙 {report.wallMounted}</Badge>
+                ) : null}
+                {(report.warnings ?? []).length > 0 ? (
+                  <Badge variant="secondary">提醒 {(report.warnings ?? []).length}</Badge>
+                ) : null}
                 {(report.errors ?? []).length > 0 ? (
                   <Badge variant="danger">失败 {(report.errors ?? []).length}</Badge>
                 ) : null}
               </div>
+
+              {(report.warnings ?? []).length > 0 ? (
+                <ul className="max-h-28 space-y-1 overflow-y-auto border-t border-border-default pt-2 text-[11px] text-text-secondary">
+                  {(report.warnings ?? []).map((warn, i) => (
+                    <li key={i} className="flex items-start gap-1.5">
+                      <AlertCircle className="mt-0.5 h-3 w-3 shrink-0 text-accent" />
+                      <span>
+                        {warn.row > 0 ? `第 ${warn.row} 行：` : ''}
+                        {warn.message}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
 
               {(report.errors ?? []).length > 0 ? (
                 <ul className="max-h-32 space-y-1 overflow-y-auto border-t border-border-default pt-2 text-[11px] text-status-danger">

@@ -30,7 +30,7 @@ export function fetchApi(path: string, init: RequestInit) {
   const read = !init.method || init.method.toUpperCase() === 'GET'
   const deleteType = init.method?.toUpperCase() === 'DELETE' && path.startsWith('/api/item-types/')
   const planRead = path === '/api/plan' || path.split('?')[0] === '/api/items'
-  const tracked = page && (read ? planRead : layoutWrite.test(path) || deleteType) ? page : undefined
+  const tracked = page && (read ? planRead : layoutWrite.test(path) || path === '/api/agent/plan' || deleteType) ? page : undefined
   if (!tracked) return send(path, init, read)
 
   // Only this page's layout requests wait for each other. Device control,

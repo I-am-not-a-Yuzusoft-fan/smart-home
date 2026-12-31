@@ -20,7 +20,7 @@ COPY --from=web /build/dist/ /app/public/
 COPY sql/0*.sql /app/sql/
 ENV PORT=8080 STATIC_DIR=/app/public SQL_DIR=/app/sql \
     DEMO_MODE=false AUTO_SEED=false AUTO_MIGRATE=false COOKIE_SECURE=true \
-    MIJIA_TRANSPORT=disabled DB_MAX_CONNS=10 RELEASE_CHANNEL=stable
+    MIJIA_TRANSPORT=disabled DB_MAX_CONNS=10 RELEASE_CHANNEL=latest AGENT_ENABLED=true
 USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["/app/server"]

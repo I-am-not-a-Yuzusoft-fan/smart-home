@@ -724,6 +724,9 @@ export type ImportReport = {
   created: number
   updated: number
   skipped: number
+  autoAssignedRooms?: number
+  wallMounted?: number
+  warnings?: ImportRowError[]
   errors: ImportRowError[]
 }
 

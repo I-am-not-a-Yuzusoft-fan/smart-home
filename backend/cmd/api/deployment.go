@@ -16,7 +16,7 @@ import (
 
 // Compiled into the branch. A variable alone cannot turn a stable binary
 // into an experimental one.
-const releaseChannel = "stable"
+const releaseChannel = "latest"
 
 func deploymentOptions() api.DeploymentOptions {
 	local := os.Getenv("K_SERVICE") == "" && os.Getenv("MICRO_GROUP") == ""
