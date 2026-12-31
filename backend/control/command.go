@@ -29,6 +29,10 @@ type Command struct {
 	CapabilityKey     string
 	Value             any
 	Source            string // 默认 "manual"；策略/场景自动下发传 "automation"
+	// UserConfirmedAI 仅由服务端可信的 AI 预览确认执行流程设置（禁止客户端声明）。
+	// 保留 Source="automation" 与 CreatedBy 审计记录，仅允许覆盖同一用户本人的普通手动接管窗口，
+	// 仍严格遵守其他家庭成员接管、显式占用保护、设备安全限流、静音时段与高危校验。
+	UserConfirmedAI   bool `json:"-"`
 	CreatedBy         uuid.UUID
 	ExpectedUpdatedAt *time.Time
 	DepartureRoom     string    `json:"-"` // room shown while reviewing an optional departure action

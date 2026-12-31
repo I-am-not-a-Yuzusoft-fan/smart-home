@@ -91,9 +91,9 @@ export default function ModelSettings({ onBack }: { onBack: () => void }) {
       <div role="status" className="text-[11px] text-text-primary">{notice}</div>
       <div className="mt-auto flex items-center gap-3">
         <button disabled={busy || (!key.trim() && !status?.personal)}
-          className="flex-1 rounded-lg bg-accent py-2 font-medium text-white disabled:opacity-50">保存设置</button>
+          className="flex-1 rounded-lg bg-accent py-2 font-medium text-accent-foreground transition-opacity hover:opacity-90 disabled:opacity-50">保存设置</button>
         {(status?.personal || !status) && <button type="button" disabled={busy} onClick={() => void update(true)}
-          className="rounded-lg border border-border-default px-3 py-2 hover:bg-bg-subtle">清除配置</button>}
+          className="rounded-lg border border-border-default px-3 py-2 text-text-primary hover:bg-bg-subtle">清除配置</button>}
       </div>
       {status?.configured && <div className="flex items-center gap-2 border-t border-border-default pt-2">
         <p className="text-[11px] leading-relaxed">测速会向已保存的外部模型发送固定测试语句，可能产生费用。不会附加提问或设备信息。</p>
