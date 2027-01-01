@@ -29,9 +29,9 @@ readonly BLUE_SHA="c4bbacc690360667c5c9c75bd4665125fcb1793d"
 readonly BLUE_DIR="$OPS_DIR/releases/release-blue-96"
 readonly BLUE_SERVER_SHA256="f6a178f9a27da32bfa56e46fb4db398488296b6ba92a9fa58ec72d9db22f00d9"
 
-readonly GREEN_SHA="7c02cf6ecf211effa8a21c47b4cbfbeb51c15e36"
-readonly GREEN_DIR="$OPS_DIR/releases/release-green-97"
-readonly GREEN_SERVER_SHA256="9dc6932b1363c236311f0dce9ce43730cda6c3fe4000ebc2a27ed4b525983155"
+readonly GREEN_SHA="06a957cde9999b725714d014947b094b2a127334"
+readonly GREEN_DIR="$OPS_DIR/releases/release-green-dot"
+readonly GREEN_SERVER_SHA256="e79a5977e781661ad80e6db84dbda0f46b072aa954e71a8d644fadc73f2a4f26"
 
 readonly SWITCH_SQL="$OPS_DIR/scripts/switch_channel.sql"
 
@@ -90,16 +90,24 @@ print_status() {
   readyz=$(curl -sS --max-time 10 "$SERVICE_URL/api/readyz" || echo '{"error":"unreachable"}')
   pubcfg=$(curl -sS --max-time 10 "$SERVICE_URL/api/public/config" || echo '{"error":"unreachable"}')
 
+  local rev_json live_mijia live_agent live_wake live_git_sha
+  rev_json=$(gcloud run revisions describe "$rev" --project="$PROJECT" --region="$REGION" --format='json(metadata.labels,spec.containers[0].env)' --quiet 2>/dev/null || echo '{}')
+  live_mijia=$(printf '%s' "$rev_json" | jq -r '.spec.containers[0].env[]? | select(.name=="MIJIA_TRANSPORT") | .value' | head -n1)
+  live_agent=$(printf '%s' "$rev_json" | jq -r '.spec.containers[0].env[]? | select(.name=="AGENT_ENABLED") | .value' | head -n1)
+  live_wake=$(printf '%s' "$rev_json" | jq -r '[.spec.containers[0].env[]? | select(.name=="DOT_WAKE_SECRET")] | length > 0')
+  live_git_sha=$(printf '%s' "$rev_json" | jq -r '.metadata.labels["git-sha"] // "unknown"')
+
   cat <<EOF
 === smart-home 微型组状态（只读）===
 项目 / 区域 / 服务 : $PROJECT ($PROJECT_NUMBER) / $REGION / $SERVICE
 主网址             : $SERVICE_URL
-当前就绪修订 / 流量: $rev (traffic: $traffic)
+当前就绪修订 / 流量: $rev (traffic: $traffic, git-sha=$live_git_sha)
+当前运行开关       : MIJIA_TRANSPORT=${live_mijia:-unset} AGENT_ENABLED=${live_agent:-unset} DOT_WAKE_SECRET_SET=$live_wake
 数据库组 / 库名    : $EXPECTED_GROUP / $EXPECTED_DB
 当前活动渠道       : $active_ch (activation=$activation, modified_at=$mod_at)
 未完成动作检查     : busy_devices=$busy in_flight=$in_flight expired_unresolved=$expired running_scenes=$running
 蓝版包 (#96)       : $BLUE_SHA (server sha256=${BLUE_SERVER_SHA256:0:12}...)
-绿版包 (#97)       : $GREEN_SHA (server sha256=${GREEN_SERVER_SHA256:0:12}...)
+绿版包 (green-dot) : $GREEN_SHA (server sha256=${GREEN_SERVER_SHA256:0:12}...)
 /api/readyz        : $readyz
 /api/public/config : $pubcfg
 EOF
@@ -140,15 +148,19 @@ verify_readyz() {
 
 do_switch() {
   local target="$1"
-  local pkg_dir expected_sha256 agent_flag
+  local pkg_dir expected_sha256 agent_flag target_git_short expected_wake
   if [[ "$target" == "stable" ]]; then
     pkg_dir="$BLUE_DIR"
     expected_sha256="$BLUE_SERVER_SHA256"
     agent_flag="false"
+    target_git_short="${BLUE_SHA:0:12}"
+    expected_wake="false"
   elif [[ "$target" == "latest" ]]; then
     pkg_dir="$GREEN_DIR"
     expected_sha256="$GREEN_SERVER_SHA256"
     agent_flag="true"
+    target_git_short="${GREEN_SHA:0:12}"
+    expected_wake="true"
   else
     die "不支持的目标渠道：$target（仅允许 stable 或 latest）"
   fi
@@ -157,6 +169,9 @@ do_switch() {
   : "${APP_DATABASE_URL:?缺少 APP_DATABASE_URL}"
   : "${SESSION_SECRET:?缺少 SESSION_SECRET}"
   : "${HOUSEHOLD_REGISTRATION_CODE:?缺少 HOUSEHOLD_REGISTRATION_CODE}"
+  if [[ "$target" == "latest" ]]; then
+    [[ "${DOT_WAKE_SECRET:-}" =~ ^[0-9a-f]{64}$ ]] || die "部署绿版缺少合法的 64 位小写十六进制 DOT_WAKE_SECRET"
+  fi
   verify_db_identity
 
   # 校验本地发布包完整性（防篡改、防错包）
@@ -166,6 +181,7 @@ do_switch() {
   [[ "$actual_sha256" == "$expected_sha256" ]] || die "发布包 SHA-256 校验失败：期望 $expected_sha256，实际 $actual_sha256"
 
   local cur_ch readyz_json live_ch live_active live_ready live_build live_rev
+  local rev_json live_mijia live_agent live_wake live_git_sha
   cur_ch=$(db_query_scalar "SELECT active_channel FROM public.deployment_guard WHERE singleton;")
   live_rev=$(gcloud run services describe "$SERVICE" --project="$PROJECT" --region="$REGION" \
     --format='value(status.latestReadyRevisionName)' --quiet)
@@ -174,15 +190,29 @@ do_switch() {
   live_ch=$(printf '%s' "$readyz_json" | jq -r '.channel // ""')
   live_active=$(printf '%s' "$readyz_json" | jq -r 'if .active == null then "" else (.active | tostring) end')
   live_build=$(printf '%s' "$readyz_json" | jq -r '.buildId // ""')
+  rev_json=$(gcloud run revisions describe "$live_rev" --project="$PROJECT" --region="$REGION" --format='json(metadata.labels,spec.containers[0].env)' --quiet 2>/dev/null || echo '{}')
+  live_mijia=$(printf '%s' "$rev_json" | jq -r '.spec.containers[0].env[]? | select(.name=="MIJIA_TRANSPORT") | .value' | head -n1)
+  live_agent=$(printf '%s' "$rev_json" | jq -r '.spec.containers[0].env[]? | select(.name=="AGENT_ENABLED") | .value' | head -n1)
+  live_wake=$(printf '%s' "$rev_json" | jq -r '[.spec.containers[0].env[]? | select(.name=="DOT_WAKE_SECRET")] | length > 0')
+  live_git_sha=$(printf '%s' "$rev_json" | jq -r '.metadata.labels["git-sha"] // ""')
 
-  if [[ "${FORCE_REDEPLOY:-0}" != "1" && "$cur_ch" == "$target" && "$live_ready" == "true" && "$live_ch" == "$target" && "$live_active" == "true" && -n "$live_rev" && "$live_build" == "$live_rev" ]]; then
-    echo "目标渠道 [$target]（修订 $live_rev）已处于活动状态且主域名核对一致，无需重复切换。"
+  if [[ "${FORCE_REDEPLOY:-0}" != "1" \
+    && "$cur_ch" == "$target" \
+    && "$live_ready" == "true" \
+    && "$live_ch" == "$target" \
+    && "$live_active" == "true" \
+    && -n "$live_rev" && "$live_build" == "$live_rev" \
+    && "$live_git_sha" == "$target_git_short" \
+    && "$live_mijia" == "cloud" \
+    && "$live_agent" == "$agent_flag" \
+    && "$live_wake" == "$expected_wake" ]]; then
+    echo "目标渠道 [$target]（修订 $live_rev，git-sha=$live_git_sha，MIJIA_TRANSPORT=cloud）已处于活动状态且配置一致，无需重复切换。"
     exit 0
   fi
 
   echo "注意：切换渠道将导致本组服务短暂停用，且旧确认卡失效。切换后请刷新浏览器页面。"
   if [[ "$target" == "stable" ]]; then
-    echo "提示：切回稳定版（stable）将停止 Agent 工具与学习，再次切回 latest 时需个人重新启用。"
+    echo "提示：切回稳定版（stable）将停止 Agent 工具与学习，再次切回 latest 时需个人重新启用；米家云控保持开启。"
   fi
 
   # 1. 进入 paused（若已在 paused 则跳过此步直接检查排空）
@@ -198,7 +228,7 @@ do_switch() {
   check_drain
 
   # 3. 以干净发布包重新发布到 Starter Tier Cloud Run（不使用被组织策略拒绝的 update-traffic）
-  echo "-> 步骤 3/4：重新发布目标干净包 [$target]..."
+  echo "-> 步骤 3/4：重新发布目标干净包 [$target]（git-sha=$target_git_short，MIJIA_TRANSPORT=cloud）..."
   mkdir -p "$OPS_DIR/env"
   TMP_ENV=$(mktemp "$OPS_DIR/env/.switch-env.XXXXXX.yaml")
   cat > "$TMP_ENV" <<EOF
@@ -214,12 +244,16 @@ AUTO_SEED: "false"
 AUTO_MIGRATE: "false"
 MIGRATE_ONLY: "false"
 COOKIE_SECURE: "true"
-MIJIA_TRANSPORT: "${MIJIA_TRANSPORT:-cloud}"
+MIJIA_TRANSPORT: "cloud"
 STATIC_DIR: "public"
 SQL_DIR: "sql"
 DB_MAX_CONNS: "10"
 COMMAND_TIMEOUT: "10s"
 EOF
+  # 仅绿版注入独立的 DOT_WAKE_SECRET；蓝版绝不注入该密钥。
+  if [[ "$target" == "latest" ]]; then
+    printf 'DOT_WAKE_SECRET: "%s"\n' "$DOT_WAKE_SECRET" >> "$TMP_ENV"
+  fi
   chmod 0600 "$TMP_ENV"
 
   CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud alpha run deploy "$SERVICE" \
@@ -238,7 +272,7 @@ EOF
     --max=1 \
     --no-cpu-boost \
     --env-vars-file="$TMP_ENV" \
-    --labels="managed-by=antigravity,channel=$target" \
+    --labels="managed-by=antigravity,channel=$target,git-sha=$target_git_short" \
     --quiet
 
   # 部署命令返回后立即删除临时环境变量文件，不等到进程退出。
