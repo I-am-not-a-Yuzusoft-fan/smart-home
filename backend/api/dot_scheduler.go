@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/control"
 	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/store"
@@ -73,7 +74,15 @@ func (s *Server) authorizeRoutine(ctx context.Context, d *dotDispatch, actor, it
 // Compare and swap one occurrence. No connection or database lock is held
 // across device I/O. Abandoned claims are never automatically replayed.
 func (s *Server) storeOccurrence(ctx context.Context, j *routineJob, next dotRoutine) (bool, error) {
-	tag, err := s.db().Exec(ctx, `UPDATE agent_profile p SET tools=jsonb_set(p.tools,ARRAY['dotRoutines',$3::int::text],$4::jsonb,false)
+	return swapOccurrence(ctx, s.db(), j, next)
+}
+
+type occurrenceWriter interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
+
+func swapOccurrence(ctx context.Context, db occurrenceWriter, j *routineJob, next dotRoutine) (bool, error) {
+	tag, err := db.Exec(ctx, `UPDATE agent_profile p SET tools=jsonb_set(p.tools,ARRAY['dotRoutines',$3::int::text],$4::jsonb,false)
 		FROM app_user u,household h WHERE p.owner_id=$1 AND p.household_id=$2 AND h.id=p.household_id
 		AND `+runnableProfile+` AND u.access_revision::text=$5 AND h.time_zone=$6
 		AND p.tools->'dotRoutines'->$3::int=$7::jsonb`, j.user, j.home, j.index, next, j.access, j.zone, j.task)
@@ -92,6 +101,7 @@ func (j routineJob) due(now time.Time) (dotRoutine, []int, bool) {
 	}
 	if r.Repeat == "once" && day > r.Date {
 		if r.LastDate != r.Date {
+			r.Block, r.Recovered = nil, nil
 			r.LastDate, r.LastSlot, r.Status, r.Completed = r.Date, -1, "missed", 0
 			return r, nil, true
 		}
@@ -112,6 +122,7 @@ func (j routineJob) due(now time.Time) (dotRoutine, []int, bool) {
 		return r, nil, false
 	}
 	if day != r.LastDate {
+		r.Block, r.Recovered = nil, nil
 		r.Completed, r.LastSlot, r.Status = 0, -1, ""
 	} else if r.LastSlot >= slot || r.Status != "ok" {
 		return r, nil, false
@@ -209,6 +220,7 @@ func (s *Server) runDotSchedules(ctx context.Context) error {
 			d := &dotDispatch{job: j, step: index}
 			if err := s.runRoutineStep(ctx, d); err != nil {
 				next.Status = "blocked"
+				next.Block = rejectionCause(err, next, time.Now().In(loc))
 				break
 			}
 			next.Completed++
@@ -237,7 +249,7 @@ func (s *Server) runRoutineStep(ctx context.Context, d *dotDispatch) error {
 	}
 	physical := j.task.Targets[d.step].Type == "mijia_desk_lamp"
 	if updated != nil && !reported || physical && updated == nil {
-		return agentDenied()
+		return errRoutineReading
 	}
 	if same && !physical {
 		return nil

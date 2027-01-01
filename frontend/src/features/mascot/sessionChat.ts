@@ -22,7 +22,7 @@ export function safeLines(value: unknown): SessionLine[] {
     if (!v || typeof v !== 'object') continue
     const { id, role, text, createdAt, privateRevision, outcome } = v
     if (privateRevision !== undefined) {
-      if (lines.at(-1)?.role === 'user') lines.pop()
+      if (role === 'assistant' && lines.at(-1)?.role === 'user') lines.pop()
       continue
     }
     if (

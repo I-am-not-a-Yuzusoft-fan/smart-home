@@ -166,6 +166,16 @@ function bestMatch<T>(entries: T[], prompt: string, describe: (entry: T) => stri
   if (first.test(prompt)) return 0
   const query = new Set(tokenize(prompt.replace(meta, ' ')).slice(0, 128))
   if (!query.size || (!recall.test(prompt) && query.size < 3)) return -1
+  return rankedMatches(entries, query, describe)[0]?.index ?? -1
+}
+
+// The caller chooses the collection and must filter it *before* ranking.
+// Never merge session turns with persisted notes or treat hits as commands.
+export function searchNotes<T>(entries: T[], prompt: string, describe: (entry: T) => string) {
+  return rankedMatches(entries, new Set(tokenize(prompt).slice(0, 128)), describe)
+}
+
+function rankedMatches<T>(entries: T[], query: Set<string>, describe: (entry: T) => string) {
   const df = new Map<string, number>()
   const docs = entries.map((entry) => {
     const terms = tokenize(describe(entry))
@@ -177,21 +187,18 @@ function bestMatch<T>(entries: T[], prompt: string, describe: (entry: T) => stri
     return { length: terms.length, tf }
   })
   const average = docs.reduce((sum, doc) => sum + doc.length, 0) / docs.length || 1
-  let best = -1
-  let bestScore = 0
-  docs.forEach(({ length, tf }, i) => {
-    let score = 0
-    for (const [term, count] of tf) {
-      const frequency = df.get(term) ?? 0
-      const idf = Math.log1p((docs.length - frequency + 0.5) / (frequency + 0.5))
-      score += (idf * count * 2.2) / (count + 1.2 * (0.25 + (0.75 * length) / average))
-    }
-    if (score > 0 && score >= bestScore) {
-      best = i
-      bestScore = score
-    }
-  })
-  return best
+  return docs
+    .map(({ length, tf }, index) => {
+      let score = 0
+      for (const [term, count] of tf) {
+        const frequency = df.get(term) ?? 0
+        const idf = Math.log1p((docs.length - frequency + 0.5) / (frequency + 0.5))
+        score += (idf * count * 2.2) / (count + 1.2 * (0.25 + (0.75 * length) / average))
+      }
+      return { index, score, hits: tf.size }
+    })
+    .filter((m) => m.score > 0)
+    .sort((a, b) => b.score - a.score || b.index - a.index)
 }
 
 // Keep whole turns and their chronological order. If there is room, send

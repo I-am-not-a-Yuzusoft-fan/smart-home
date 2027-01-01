@@ -233,6 +233,12 @@ func (c *LLMClient) complete(ctx context.Context, payload []byte) (string, error
 	return c.completeUsing(ctx, payload, nil)
 }
 
+// ProviderStatus exposes only the response status. Upstream bodies can
+// contain private prompts or credentials and must never reach UI errors.
+type ProviderStatus int
+
+func (s ProviderStatus) Error() string { return fmt.Sprintf("LLM HTTP %d", int(s)) }
+
 func (c *LLMClient) completeUsing(ctx context.Context, payload []byte, functions []ModelFunction) (string, error) {
 	endpoint := c.cfg.BaseURL + "/chat/completions"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
@@ -255,7 +261,7 @@ func (c *LLMClient) completeUsing(ctx context.Context, payload []byte, functions
 		return "", errors.New("LLM_TOO_LARGE")
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("LLM HTTP %d", resp.StatusCode)
+		return "", ProviderStatus(resp.StatusCode)
 	}
 	var decoded chatResponse
 	if err := json.Unmarshal(body, &decoded); err != nil || len(decoded.Choices) == 0 {
@@ -269,7 +275,7 @@ func (c *LLMClient) completeUsing(ctx context.Context, payload []byte, functions
 	}
 	content := strings.TrimSpace(decoded.Choices[0].Message.Content)
 	if content == "" {
-		return "", errors.New("LLM_BLANK_CONTENT")
+		return "", ErrBlankContent
 	}
 	return content, nil
 }
@@ -278,6 +284,9 @@ func (c *LLMClient) completeUsing(ctx context.Context, payload []byte, functions
 // Consumers may request a bounded clarification after this error. They must
 // not retry a network, credential or rate-limit failure as a tool correction.
 var ErrModelFormat = errors.New("LLM_INVALID_JSON")
+
+// A blank response has no rejected arguments to explain or resubmit.
+var ErrBlankContent = errors.New("LLM_BLANK_CONTENT")
 
 // CompleteJSON sends a single approved task. The image is a bounded, re-encoded
 // JPEG from the application's validator. Never accept a model-supplied URL.

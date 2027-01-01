@@ -186,6 +186,7 @@ func (a *agentRequest) dotSwitch() (any, error) {
 		Item uuid.UUID `json:"itemId"`
 		deviceSetting
 		Token *uuid.UUID `json:"token"`
+		Retry *retryRef  `json:"retry"`
 	}
 	if err := a.decode(&in); err != nil {
 		return nil, err
@@ -200,6 +201,13 @@ func (a *agentRequest) dotSwitch() (any, error) {
 	}
 	if !store.CanControlItem(a.ctx, i.ID, spec.Key, value) {
 		return nil, agentDenied()
+	}
+	var retry *confirmedRetry
+	if in.Retry != nil {
+		retry, err = a.verifyRetry(in.Retry, i, spec.Key, value)
+		if err != nil {
+			return nil, err
+		}
 	}
 	intent := dotIntent{Item: i.ID, Title: i.Name, Room: i.Room, Type: i.TypeKey, Capability: spec, Target: value, Physical: i.TypeKey == "mijia_desk_lamp"}
 	var raw []byte
@@ -230,15 +238,43 @@ func (a *agentRequest) dotSwitch() (any, error) {
 			return nil, agentStale()
 		}
 	}
-	ticket, err := a.approve("dot-switch", intent, token)
+	kind := "dot-switch"
+	var approval any = intent
+	if retry != nil {
+		kind = "dot-retry"
+		approval = []any{intent, in.Retry, retry.dispatch.job.task}
+	}
+	ticket, err := a.approve(kind, approval, token)
 	if err != nil {
 		return nil, err
 	}
 	if in.Token == nil {
-		return map[string]any{"token": ticket.Token, "expires": ticket.Expires, "item": i, "physical": intent.Physical, "on": in.On, "capability": in.Capability, "value": in.Value, "before": intent.Before, "name": spec.Name, "unit": spec.Unit, "options": spec.Options}, nil
+		preview := map[string]any{"token": ticket.Token, "item": i, "physical": intent.Physical, "before": intent.Before, "name": spec.Name, "unit": spec.Unit, "options": spec.Options}
+		if in.On != nil {
+			preview["on"] = *in.On
+		} else {
+			preview["capability"], preview["value"] = spec.Key, in.Value
+		}
+		if retry != nil {
+			preview["retry"] = in.Retry
+			if retry.before.Before(ticket.Expires) {
+				ticket.Expires = retry.before
+			}
+			preview["validForMs"] = max(0, time.Until(ticket.Expires).Milliseconds())
+		}
+		preview["expires"] = ticket.Expires
+		return preview, nil
+	}
+	if retry != nil {
+		if err := a.claimRetry(retry); err != nil {
+			return nil, err
+		}
 	}
 	a.dotAction = &intent
 	a.command = &control.Command{ExpectedUpdatedAt: intent.Reading, ExpectUnreported: intent.Reading == nil, SimulatorOnly: !intent.Physical, RequestID: token, ItemID: i.ID, CapabilityKey: spec.Key, Value: intent.Target, Source: "automation", CreatedBy: a.user, UserConfirmedAI: true}
+	if retry != nil {
+		a.command.ExpectedManualAt = &retry.manualAt
+	}
 	return map[string]string{"status": "ok"}, nil
 }
 

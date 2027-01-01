@@ -32,7 +32,9 @@ type Command struct {
 	// UserConfirmedAI 仅由服务端可信的 AI 预览确认执行流程设置（禁止客户端声明）。
 	// 保留 Source="automation" 与 CreatedBy 审计记录，仅允许覆盖同一用户本人的普通手动接管窗口，
 	// 仍严格遵守其他家庭成员接管、显式占用保护、设备安全限流、静音时段与高危校验。
-	UserConfirmedAI   bool `json:"-"`
+	UserConfirmedAI bool `json:"-"`
+	// A single-step recovery is bound to one exact passive takeover.
+	ExpectedManualAt  *time.Time `json:"-"`
 	CreatedBy         uuid.UUID
 	ExpectedUpdatedAt *time.Time
 	ExpectUnreported  bool      `json:"-"` // A confirmed initial write must still be the first reading.

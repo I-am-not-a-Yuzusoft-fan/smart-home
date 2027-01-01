@@ -3,6 +3,7 @@ import { Clock3 } from 'lucide-react'
 import { minuteText, type Routine } from './client'
 import { repeatLabel } from './routines'
 import DecisionActions from './DecisionActions'
+import { blockedSummary } from './routineOutcome'
 
 export function RoutineSummary({ routine: r }: { routine: Routine }) {
   return (
@@ -40,6 +41,7 @@ type Props = {
   onDelete: (r: Routine) => void
   onEdit?: (r: Routine) => void
   onRestore?: (r: Routine) => void
+  reviewYield?: (r: Routine) => (() => void) | undefined
   onRefresh: () => void
 }
 function progress(r: Routine) {
@@ -91,7 +93,7 @@ function Reschedule({ routine, busy, review }: { routine: Routine; busy: boolean
 }
 const btn = 'min-h-8 rounded-md border border-border-default px-2 py-1 hover:bg-bg-subtle disabled:opacity-40'
 
-export function RoutineList({ routines, busy, onPause, onDelete, onEdit, onRefresh, onRestore }: Props) {
+export function RoutineList({ routines, busy, onPause, onDelete, onEdit, onRefresh, onRestore, reviewYield }: Props) {
   const [remove, setRemove] = useState<string>()
   return (
     <div className="space-y-3 text-xs">
@@ -106,6 +108,7 @@ export function RoutineList({ routines, busy, onPause, onDelete, onEdit, onRefre
       )}
       {routines.map((r) => {
         const { title, ended } = progress(r)
+        const retry = reviewYield?.(r)
         return (
           <section className="space-y-2 rounded-lg border border-border-default bg-bg-app p-3" key={r.id}>
             <div className="flex items-center justify-between">
@@ -120,7 +123,7 @@ export function RoutineList({ routines, busy, onPause, onDelete, onEdit, onRefre
                     running: '执行中或结果待核对',
                     ok: '已执行',
                     missed: '错过时间，未补发',
-                    blocked: '已中止，请核对授权、设备和占用保护',
+                    blocked: blockedSummary(r),
                   }[r.status]
                 }{' '}
                 · {r.completed}/{r.actions.length} 步
@@ -136,6 +139,11 @@ export function RoutineList({ routines, busy, onPause, onDelete, onEdit, onRefre
               />
             ) : (
               <div className="flex flex-wrap gap-2">
+                {retry && (
+                  <button type="button" className={btn} disabled={busy} onClick={retry}>
+                    核对补执行
+                  </button>
+                )}
                 {!r.paused && !ended && (
                   <button type="button" className={btn} disabled={busy} onClick={() => onPause(r)}>
                     暂停任务

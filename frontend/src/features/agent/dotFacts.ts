@@ -3,6 +3,7 @@ import { readText } from './AgentMemory'
 import { homeTime } from './intent'
 import { personalRequest } from './dotDialogue'
 import { routineTargetName } from './routines'
+import { blockedSummary } from './routineOutcome'
 
 type Tool = { tool: 'task_result' | 'follow_result'; itemId?: string }
 const fields = {
@@ -19,7 +20,7 @@ const fields = {
   功率: 'power_w',
 } as const
 type Field = keyof typeof fields
-type Request = { prompt: string; itemId?: string } & (
+type Request = { prompt: string; itemId?: string; diagnose?: boolean; direction?: boolean } & (
   | { kind: 'clock' | 'state' | 'follow' | 'result' | 'stop' | 'tracking' }
   | { kind: 'measurement'; field: Field; target?: DeviceFocus; implicit: boolean }
 )
@@ -30,7 +31,7 @@ export type FollowTarget = {
   signature: string
 }
 export type DeviceFocus = Pick<AgentItem, 'id' | 'room' | 'roomHash' | 'name' | 'typeKey'>
-type Answer = { text: string; focus?: DeviceFocus; follow?: FollowTarget; finished?: FollowTarget }
+type Answer = { text: string; focus?: DeviceFocus; follow?: FollowTarget; finished?: FollowTarget; context?: string }
 
 const compact = (text: string) => text.normalize('NFKC').replace(/[\s，,。！!?？、·]/g, '')
 const report = /提醒|通知|告诉我|跟我说|跟进|告知|说一声|报个信|回我|反馈|发个消息/
@@ -45,6 +46,21 @@ const cancel = /(?:不(?:要|用|必|需|想|再)|别|取消|停止|先不|无�
 const confirmation = /^(?:嗯|对(?:的|啊)?|是的|没错|就是|是这个|好的|确认)(?:就是|我说的是|是|查|那个|这)?/
 const greeting = /^(?:嗨|你好|您好|哈[喽啰]|在吗|早上好|晚上好|早安|晚安|谢谢|辛苦了|hi|hello)(?:啊|呀|哦|啦|dot)*$/i
 const task = /任务|流程|计划|定时|步骤|执行|结果|完成|回执|成功|失败|生效|\d{1,2}:\d{2}/
+
+// A negative observation is evidence of what the user wants investigated,
+// never a request to repeat a command. Leave hypothetical advice to chat.
+function asksWhy(s: string) {
+  if (/假如|如果|举例|假设|比如|要是|怎么办才|如何避免|怎么避免|原理|以后|如何设置|怎么设置|提醒我|记住/.test(s))
+    return false
+  const negative =
+    /(?:没(?:有|能|被)?|未(?:能|按时)?|不曾)(?:按时|如期|自动|成功|正常|被|给我|把|将|让|帮我|准时)*(?:打?开|关|亮|熄|灭|执行|完成|生效|启动|运行|动作|反应)|失败|受阻|被拒绝|被拦截|让位了/
+  return (
+    negative.test(s) &&
+    (/为什么|为何|为啥|怎么|咋|原因|出错|哪里|哪儿|什么情况|刚才|刚刚/.test(s) ||
+      task.test(s) ||
+      /没(?:有|能)?(?:打?开|关|亮|熄|灭)/.test(s))
+  )
+}
 
 // A present-tense reading and a scheduled action can disagree (e.g. someone
 // switched the lamp back on). An explicit state question needs no task step.
@@ -140,6 +156,34 @@ export function factRequest(
   if (asksAboutTracking(s)) return { kind: 'tracking', prompt }
   if (cancel.test(s) && !meta.test(s)) return { kind: 'stop', prompt }
   const last = messages.at(-1)
+  const prior = messages.at(-2)
+  const response =
+    last &&
+    !last.user &&
+    last.text === clarification &&
+    named(
+      inventory.filter((i) => i.kind === 'device'),
+      labelText(s.replace(confirmation, '')),
+    ).length > 0
+  if (response) {
+    const earlier = prior?.user ? compact(prior.text) : ''
+    return {
+      kind: 'result',
+      prompt,
+      itemId: proposal?.itemId,
+      direction: subject(earlier, inventory).power,
+      diagnose: asksWhy(earlier),
+    }
+  }
+  if (
+    asksWhy(s) ||
+    (last &&
+      !last.user &&
+      /受阻|执行失败|手动接管|未执行|没有执行|让位|没有下发/.test(last.text) &&
+      /^(?:那|所以|到底)?(?:为什么|为何|为啥|怎么回事|怎么了|什么原因|原因呢|哪里出了问题)[呢啊呀]?$/.test(s))
+  ) {
+    return { kind: 'result', prompt, itemId: proposal?.itemId, diagnose: true }
+  }
   const answer =
     confirmation.test(s) &&
     last &&
@@ -147,6 +191,10 @@ export function factRequest(
     /查|核对|确认|哪(?:个|一盏|盏|台|一步)/.test(last.text) &&
     /状态|读数|结果|执行|回执|关了|开了|设备|哪(?:个|一盏|盏|台)/.test(last.text)
   if (explicitFollow(s)) return { kind: 'follow', prompt, itemId: proposal?.itemId }
+  // A model can recognise a paraphrase we haven't seen. A proposed lookup
+  // may only lead to a fresh read. Resolve the name separately below.
+  if (proposal?.tool === 'task_result' && !personalRequest(prompt) && !/假如|如果|假设|举例|比如/.test(s))
+    return { kind: 'result', prompt, itemId: proposal.itemId, diagnose: meta.test(s) || undefined }
   if (meta.test(s) || greeting.test(s) || /改成|改到|换成|调整|重新发布/.test(s)) return
   if (personalRequest(prompt) || /(?:保持|设为|设成|调成|调到|切换到|改为).*(?:开着|关着|状态)$/.test(s)) return
   const measurement = measurementRequest(prompt, s, inventory, last?.user ? undefined : last?.text, proposal?.itemId)
@@ -162,7 +210,7 @@ export function factRequest(
       ).length > 0)
   if (asksForState(s) || responding || (answer && asksForState(compact(last.text))))
     return { kind: 'state', prompt, itemId: proposal?.itemId }
-  if (answer || status.test(s) || lookup.test(s) || /执行结果|回执/.test(s) || proposal?.tool === 'task_result')
+  if (answer || status.test(s) || lookup.test(s) || /执行结果|回执/.test(s))
     return { kind: 'result', prompt, itemId: proposal?.itemId }
 }
 
@@ -207,7 +255,7 @@ const labelText = (s: string) => compact(s).replaceAll('的', '')
 // A room or device name can itself contain an action, e.g. 玄关 or 开关.
 // Mask the longest inventory label before interpreting the surrounding words.
 function subject(s: string, items: AgentItem[]) {
-  const clause = labelText(s.replace(minutes, ''))
+  const clause = labelText(s.replace(minutes, '').replace(/^那(?=为|没|怎么|为何|它)/, ''))
   const labels = items.flatMap((i) => [i.name, i.typeName, i.room, i.room + i.name, i.room + i.typeName])
   const label = labels
     .map(labelText)
@@ -218,6 +266,10 @@ function subject(s: string, items: AgentItem[]) {
   const power = close === /开|亮/.test(surrounding) ? undefined : !close
   const hint = surrounding
     .replace(new RegExp(report.source, 'g'), '')
+    .replace(
+      /为什么|为何|为啥|怎么回事|怎么了|咋回事|什么情况|哪里出了问题|什么原因|原因|按时|如期|准时|自动|没能|未能|失败|受阻|被拒绝|被拦截|让位|出错|启动|运行|反应|动作|刚刚|咋|未|那就/g,
+      '',
+    )
     .replace(/什么|怎么样|如何|还是|这会儿|此刻|读数|昨天|此时|这盏|那盏|这台|那台|亮不亮|嘛/g, '')
     .replace(
       /请问|麻烦|帮我|帮忙|我想知道|我想查|我说的|是的|没错|就是|对的?|刚才|刚刚|现在|目前|当前|之前|刚设|今天|这条|那条|那个|这个|最后|一下|完成|定时|任务|计划|流程|步骤|执行|回执|结果|状态|查查|查询|查看|看看|核对|确认|成功|进度|有没有|是不是|到底|已经|是否|开着|关着|打开|关闭|开启|关掉|关上|熄灭|以后|之后|然后|一声|知道|怎么|还没|你|我|它|把|请|等|的|是|在|关|开|灭|亮|还|好|了|吗|没|有|么|呢|呀|啊|完|时|后|着|查|过|再|就|吧|嗯/g,
@@ -231,11 +283,38 @@ function named(items: AgentItem[], hint: string) {
   const names = (i: AgentItem) => [i.name, i.typeName].map(labelText)
   const exact = items.filter((i) => names(i).some((v) => hint === v || hint === labelText(i.room) + v))
   if (exact.length) return exact
+  // Keep all matches for shortened names. An alias must never choose
+  // between two physical lamps or override an exact display name.
+  const short = (s: string) => s.replace(/智能/g, '')
+  const aliases = items.filter((i) =>
+    names(i).some((v) => short(v) && (short(hint) === short(v) || short(hint) === labelText(i.room) + short(v))),
+  )
+  if (aliases.length) return aliases
   return items.filter((i) => {
     const room = labelText(i.room)
     const suffix = hint.startsWith(room) ? hint.slice(room.length) : hint
     return !!suffix && names(i).some((v) => v.endsWith(suffix))
   })
+}
+
+// Keep natural filler around an unambiguous label for diagnostic reads.
+// This must not participate in resolving writes or subscriptions. In
+// particular a proposed index never breaks a tie between household items.
+function mentionedDevices(devices: AgentItem[], prompt: string) {
+  const text = labelText(prompt)
+  const rooms = new Set(devices.map((i) => labelText(i.room)).filter((room) => room && text.includes(room)))
+  if (rooms.size > 1) return []
+  const labels = devices
+    .flatMap((i) => [labelText(i.name), labelText(i.name).replaceAll('智能', '')])
+    .filter((label) => label.length >= 2 && text.includes(label))
+  // Prefer the full name over its own substring. Keep distinct mentions ambiguous.
+  const hits = new Set(labels.filter((label) => !labels.some((other) => other !== label && other.includes(label))))
+  if (hits.size !== 1) return []
+  return devices.filter(
+    (i) =>
+      (!rooms.size || rooms.has(labelText(i.room))) &&
+      (hits.has(labelText(i.name)) || hits.has(labelText(i.name).replaceAll('智能', ''))),
+  )
 }
 
 function reading(data: Dashboard, item: AgentItem) {
@@ -386,8 +465,19 @@ function describe(data: Dashboard, r: Routine, target: FollowTarget, follow: boo
       : when + '「' + r.title + '」已完成 ' + completed + '/' + r.actions.length + ' 步'
   const answer = (state: string) => label + '：' + state + '。' + (item ? '\n' + reading(data, item) : '')
   const done = (state: string): Answer => ({ text: answer(state), finished: target })
-  if (completed > goal) return done('已收到成功回执' + (r.paused ? '，任务目前已暂停' : ''))
-  if (status === 'blocked') return done('第 ' + (completed + 1) + ' 步执行受阻，不能确认后续步骤成功')
+  if (completed > goal)
+    return done(
+      (r.recovered?.includes(goal) ? '你确认后已补执行，' : '') +
+        '已收到成功回执' +
+        (r.paused ? '，任务目前已暂停' : ''),
+    )
+  if (status === 'blocked') {
+    const result = done(blockedSummary(r, step === completed))
+    if (r.block?.code === 'manual_yield')
+      result.context =
+        '上次核对的任务因本人手动接管而让位，未下发该步。只解释这一机制，补执行需用户在应用内确认，当前状态须重新核对。'
+    return result
+  }
   if (status === 'missed') return done('已错过执行时间')
   if (r.paused) return done('任务已暂停')
   if (item && (item.status !== 'normal' || item.schedulable === false)) return done('设备当前不可用，无法核实执行结果')
@@ -427,7 +517,8 @@ export function readDotFact(
   { focus, following, readings }: { focus?: DeviceFocus; following?: boolean; readings?: Reading[] } = {},
 ): Answer {
   const { kind, prompt, itemId } = request
-  if (!data.tools.enabled || !data.tools.dot) return { text: 'Dot 授权已变化，请重新核对。' }
+  if (kind === 'clock') return { text: '家里现在是 ' + minuteText(homeTime(data).minute) + '。' }
+  if (!data.tools.enabled || !data.tools.dot) return { text: '需要启用 Dot 才能查询定时任务的执行回执。' }
   if (kind === 'tracking')
     return {
       text:
@@ -436,7 +527,6 @@ export function readDotFact(
           : '这个窗口没有正在跟进的任务。',
     }
   const now = homeTime(data)
-  if (kind === 'clock') return { text: '家里现在是 ' + minuteText(now.minute) + '。' }
   if (!data.tools.inventory) return { text: '目前没有读取物品与状态的权限。' }
   if (request.kind === 'measurement') {
     const item = measurementDevice(request, data, focus)
@@ -458,15 +548,20 @@ export function readDotFact(
   const s = compact(prompt)
   const follow = kind === 'follow'
   const devices = data.items.filter((i) => i.kind === 'device')
-  const { hint, power } = subject(s, devices)
-  const r = routineFor(data, receipt)
+  const parsed = subject(s, devices)
+  const { hint } = parsed
+  const power = parsed.power ?? request.direction
+  let r = routineFor(data, receipt)
   // Do not resolve a pronoun from the last published schedule. That anchor
   // can outlive a device question, a topic change and even a page reload.
   const implicit = !hint && !confirmation.test(s) && !task.test(s)
   const previous = focusedDevice(data, focus)
-  if (implicit && !previous && (focus || /它|这盏|那盏|这台|那台/.test(s))) return { text: stateClarification }
-  const matches = implicit && previous ? [previous] : named(devices, hint)
-  if (kind === 'state' || (kind === 'result' && implicit && previous)) {
+  if (implicit && !previous && (focus || /它|这盏|那盏|这台|那台/.test(s)) && !request.diagnose)
+    return { text: stateClarification }
+  let matches = implicit && previous ? [previous] : named(devices, hint)
+  if (!matches.length && hint && kind === 'result' && (request.diagnose || itemId))
+    matches = mentionedDevices(devices, prompt)
+  if (kind === 'state' || (kind === 'result' && implicit && previous && !request.diagnose)) {
     const generic = /^(灯|风扇|窗帘|窗户)$/.test(hint)
     const item =
       matches.length === 1 ? matches[0] : generic && previous && matches.includes(previous) ? previous : undefined
@@ -478,12 +573,30 @@ export function readDotFact(
   // name or room must never be overridden by a suggested ID.
   const candidates =
     r && matches.length > 1 && /^(灯|窗帘|风扇|窗户)$/.test(hint)
-      ? matches.filter((i) => r.actions.some((a) => a.itemId === i.id))
+      ? matches.filter((i) => r?.actions.some((a) => a.itemId === i.id))
       : matches
   const item = candidates.length === 1 ? candidates[0] : undefined
   if ((hint && !item) || (itemId && !devices.some((i) => i.id === itemId)) || (item && itemId && item.id !== itemId))
     return { text: clarification }
-  const stateOnly = (): Answer => (!follow && item ? readingAnswer(data, item) : { text: missing })
+  if (!r && !receipt && item && request.diagnose && task.test(s) && data.tools.schedule) {
+    const tasks = data.routines?.filter(
+      (v) =>
+        v.lastDate === now.date &&
+        v.status === 'blocked' &&
+        v.actions[v.completed]?.itemId === item.id &&
+        (power === undefined || v.actions[v.completed].on === power),
+    )
+    if (tasks?.length === 1 && currentRoutine(tasks[0], tasks[0].id, accessRevision, data.zone)) {
+      r = tasks[0]
+      receipt = r.id
+    }
+  }
+  const stateOnly = (): Answer => {
+    if (follow || !item) return { text: missing }
+    const reading = readingAnswer(data, item)
+    if (request.diagnose) reading.text = '没有核对到匹配的任务回执，暂时无法确定原因。\n' + reading.text
+    return reading
+  }
   if (!r) return stateOnly()
   if (!currentRoutine(r, receipt, accessRevision, data.zone) || !validTargets(data, r)) return { text: changed }
   const time = s.match(minutes)
@@ -497,8 +610,9 @@ export function readDotFact(
   )
   if (!steps.length) return stateOnly()
   const whole = !item && !time && power === undefined && /任务|流程|计划|执行|结果|完成|回执/.test(s)
-  if (steps.length > 1 && !whole) return { text: clarification }
-  const step = steps.length === 1 ? steps[0] : undefined
+  const failed = !follow && r.status === 'blocked' && steps.includes(r.completed) && (request.diagnose || !!item)
+  if (steps.length > 1 && !whole && !failed) return { text: clarification }
+  const step = steps.length === 1 ? steps[0] : failed ? r.completed : undefined
   if (itemId && (step === undefined || r.actions[step].itemId !== itemId)) return { text: clarification }
   // A just-finished recurring action can belong to yesterday. Only use the
   // recorded occurrence when the question actually refers to that time.
@@ -514,6 +628,7 @@ export function readDotFact(
   if (!date) return { text: changed }
   if (/今天/.test(s) && date !== now.date) return { text: '没有核对到今天的执行回执。' }
   const answer = describe(data, r, { id: r.id, date, step, signature: signature(r) }, follow)
-  if (item && !follow) answer.focus = deviceFocus(item)
+  const resolved = item ?? (step !== undefined ? devices.find((i) => i.id === r.actions[step].itemId) : undefined)
+  if (resolved && !follow) answer.focus = deviceFocus(resolved)
   return answer
 }

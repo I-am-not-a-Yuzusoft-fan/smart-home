@@ -11,7 +11,13 @@ export function isHomeCheck(text: string) {
 }
 export type RoutineAction={itemId:string; minute:number;on:boolean}
 export type RoutineDraft={title:string;repeat:'once'|'daily'|'weekdays'|'weekends';date?:string;actions:RoutineAction[]}
-export type Routine=RoutineDraft & {id:string;physical?:boolean;zone:string;start:string;paused:boolean;targets:{name:string;type:string;room:string}[];lastDate?:string;lastSlot:number;completed:number;status?:'running'|'ok'|'missed'|'blocked'}
+export type RoutineBlock = {
+  code: 'manual_yield' | 'manual_protected' | 'protected' | 'reading' | 'authorization' | 'unverified' | 'unavailable' | 'conflict' | 'unknown'
+  until?: string
+  retryBefore?: string
+}
+export type RetryRef = { id: string; date: string; step: number }
+export type Routine=RoutineDraft & {id:string;physical?:boolean;zone:string;start:string;paused:boolean;targets:{name:string;type:string;room:string}[];lastDate?:string;lastSlot:number;completed:number;status?:'running'|'ok'|'missed'|'blocked';block?:RoutineBlock;recovered?:number[]}
 export type RoutinePreview={token:string;expires:string;routine:Routine}
 export type DotNotice={itemId:string;kind:'habit'|'safety';text:string;on?:boolean}
 export type Tools = {schedule?:boolean} & Record<'enabled' | 'inventory' | 'memory' | 'learn' | 'reminders' | 'lights' | 'trace' | 'import' | 'dot' | 'control' | 'physical', boolean>
@@ -117,6 +123,8 @@ export function checkedReceipt(
 }
 export type DeviceSetting = { on: boolean; capability?: never; value?: never } | { capability: string; value: number | string; on?: null }
 export type SwitchPreview = LightPreview & DeviceSetting & {
+  retry?: RetryRef
+  validForMs?:number
   physical: boolean; name: string; before: boolean | string | number | null; unit?: string;
   options?: {label:string;value:string}[] | null
 }
@@ -149,7 +157,7 @@ export function agentClient({ id: userID, householdId, accessRevision }: AgentUs
   }
   return {
     infer: (rev:number, input:InferenceInput, signal:AbortSignal) => call<Proposal>('/infer','POST',rev,input,signal),
-    dashboard: () => call<Dashboard>(''),
+    dashboard: (signal?: AbortSignal) => call<Dashboard>('', 'GET', undefined, undefined, signal),
     skills: (signal: AbortSignal) => call<{agent: SkillEntry[]; dot: SkillEntry[]; revision:number}>('/skills','GET',undefined,undefined,signal),
     checkup: (signal: AbortSignal) => call<HomeCheck>('/checkup','GET',undefined,undefined,signal),
     tick: () => call<Tick>('/tick'),
@@ -158,8 +166,8 @@ export function agentClient({ id: userID, householdId, accessRevision }: AgentUs
     publishRoutine:(rev:number,draft:RoutineDraft,token:string,id?:string,confirmPhysical=false)=>call<Dashboard>('/dot/routines','POST',rev,{op:'publish',draft,token,id,confirmPhysical}),
     manageRoutine:(rev:number,op:'pause'|'remove',id:string)=>call<Dashboard>('/dot/routines','POST',rev,{op,id}),
     journal: (rev:number, change:JournalChange) => call<Dashboard>('/dot','POST',rev,change),
-    propose: (rev:number, itemId:string, setting:DeviceSetting) => call<SwitchPreview>('/dot/switch','POST',rev,{itemId,...settingFields(setting)}),
-    switch: (rev:number, p:SwitchPreview) => call<import('../../api/client').CommandResult>('/dot/switch','POST',rev,{itemId:p.item.id,...settingFields(p),token:p.token}),
+    propose: (rev:number, itemId:string, setting:DeviceSetting, retry?:RetryRef) => call<SwitchPreview>('/dot/switch','POST',rev,{itemId,...settingFields(setting),retry}),
+    switch: (rev:number, p:SwitchPreview) => call<import('../../api/client').CommandResult>('/dot/switch','POST',rev,{itemId:p.item.id,...settingFields(p),token:p.token,retry:p.retry}),
     insights: (id: string) => call<Insights>('/insights/' + encodeURIComponent(id)),
     tools: (rev: number, tools: Tools) => call<Dashboard>('/tools', 'PUT', rev, tools),
     forget: (rev: number) => call<Dashboard>('', 'DELETE', rev),

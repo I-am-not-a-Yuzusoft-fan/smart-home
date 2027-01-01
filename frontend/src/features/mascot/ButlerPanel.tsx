@@ -1,6 +1,8 @@
 import CanvasReview, { takeCanvasShot, wantsCanvasReview, type CanvasShot } from '../agent/CanvasReview'
 import SkillPicker from '../agent/SkillPicker.tsx'
 import { isHomeCheck } from '../agent/client.ts'
+import { dashboardTick } from '../agent/polling'
+import { sharedRequest, resolveShared, saveMemory } from '../agent/householdFacts'
 import DecisionActions from '../agent/DecisionActions.tsx'
 import EditorToolbar from '../agent/EditorToolbar.tsx'
 import { editorSession, type Attachment, type EditorReview } from '../agent/editorActions.ts'
@@ -174,6 +176,12 @@ export default function ButlerPanel({
   if (conversation.thread !== thread) setConversation({ thread, id: getConversationId(thread) })
   const conversationId = conversation.id
   const [tool, setTool] = useState<'trace' | 'memory'>()
+  const [noteReview, setNoteReview] = useState<{
+    revision: number
+    draft: Parameters<typeof saveMemory>[2]
+    text: string
+  }>()
+  const note = noteReview?.revision === scope?.tick?.revision ? noteReview : undefined
   const editorOpen = open && !!scope && mode === 'ai'
   // The popover defers outside-click handling until after the click. A rejected
   // scene review has already unmounted its button by then, so remember the
@@ -221,6 +229,7 @@ export default function ButlerPanel({
   }, [])
   useEffect(() => {
     setReviewEdit(undefined)
+    setNoteReview(undefined)
     // Switching modes or re-authorizing can retain the same layout thread.
     // The previous device is no longer the implicit target of a short command.
     endControlTopic()
@@ -427,7 +436,7 @@ export default function ButlerPanel({
       confirmingEdit.current
     )
       return
-    if (models.review || models.loading) return
+    if (models.review || models.loading || note) return
     // A withdrawal ends a proposal, not the chat or an existing routine.
     // Intercept before sending attachments, selecting tools or contacting a provider.
     const original = revising ?? text
@@ -446,8 +455,12 @@ export default function ButlerPanel({
       return
     }
     const checkHome = !image && !revising && !attachments && !clarifyItemId && !!scope && isHomeCheck(text)
-    const direct = route.direct && canUseModel && !checkHome
-    if (checkHome || image) endControlTopic()
+    const shared =
+      !checkHome && !image && !revising && !attachments && !clarifyItemId && !approvedQuestion && scope && !restricted
+        ? sharedRequest(text, messages, route.dot?.publishedRoutineId)
+        : undefined
+    const direct = route.direct && canUseModel && !checkHome && !shared
+    if (shared || checkHome || image) endControlTopic()
     if (direct && (!route.target?.configured || clarifyItemId || approvedQuestion)) {
       toast.error('请在全程 AI 中重新输入问题。')
       return
@@ -504,7 +517,13 @@ export default function ButlerPanel({
       setInput('')
       setMessages((prev) => [
         ...prev,
-        { id: `u-${Date.now()}`, role: 'user', text: revising ?? text, createdAt: Date.now() },
+        {
+          id: `u-${Date.now()}`,
+          role: 'user',
+          text: revising ?? text,
+          createdAt: Date.now(),
+          privateRevision: shared ? (scope?.tick?.revision ?? -1) : undefined,
+        },
       ])
     }
     onMascotEvent({ type: 'BUTLER_THINKING' })
@@ -513,6 +532,26 @@ export default function ButlerPanel({
       controller.current?.abort()
       const task = new AbortController()
       controller.current = task
+      if (shared && scope) {
+        const fresh = await scope.client.dashboard(task.signal)
+        if (task.signal.aborted) return
+        scope.publish(dashboardTick(fresh))
+        const result = resolveShared(shared, fresh, scope.user.accessRevision)
+        if (result.draft) setNoteReview({ revision: fresh.revision, draft: result.draft, text: result.text })
+        else
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: randomId(),
+              role: 'assistant',
+              text: result.text,
+              createdAt: Date.now(),
+              privateRevision: fresh.revision,
+            },
+          ])
+        onMascotEvent({ type: 'BUTLER_REPLY', mood: '中性', bubble: '请在聊天中核对。' })
+        return
+      }
       if (checkHome && scope) {
         const report = await scope.client.checkup(task.signal)
         if (!task.signal.aborted) {
@@ -672,7 +711,7 @@ export default function ButlerPanel({
       onMascotEvent({ type: 'BUTLER_REPLY', mood: res.emotion, bubble: res.reply })
     } catch (e) {
       if (controller.current?.signal.aborted) return
-      const msg = assistantExplanation(e)
+      const msg = shared ? '暂时没有读到家庭记录，请稍后再查。' : assistantExplanation(e)
       setMessages((prev) => [
         ...prev,
         {
@@ -690,6 +729,32 @@ export default function ButlerPanel({
       inFlight.current = false
       setSending(false)
       setSendingMode(null)
+    }
+  }
+
+  const resolveNote = async (confirm: boolean) => {
+    if (!scope || !note || inFlight.current) return
+    const task = new AbortController()
+    controller.current = task
+    inFlight.current = true
+    setSending(true)
+    let response = '已拒绝，未保存。'
+    try {
+      if (confirm) {
+        const next = await saveMemory(scope.client, note.revision, note.draft)
+        if (task.signal.aborted) return
+        scope.publish(dashboardTick(next))
+        response = '已保存。智能助手和 Dot 都可以查询这条私人记录。'
+      }
+    } catch {
+      response = '没有确认保存结果，请在 Dot 核对记录和权限。'
+    } finally {
+      if (!task.signal.aborted) {
+        setNoteReview(undefined)
+        append(response)
+      }
+      inFlight.current = false
+      setSending(false)
     }
   }
 
@@ -1468,7 +1533,23 @@ export default function ButlerPanel({
                     />
                   </section>
                 )}
-                {scope?.user.role === 'admin' && !reviewEdit && !binding && (
+                {note && (
+                  <section
+                    aria-label="私人记忆确认"
+                    className="mx-2 mb-2 max-h-[50%] shrink-0 space-y-2 overflow-auto rounded-xl border border-border-default bg-bg-app p-3 text-xs"
+                  >
+                    <strong>在本家庭保存这条私人记录？</strong>
+                    <p className="whitespace-pre-wrap break-words">{note.text}</p>
+                    <p>仅你的智能助手和 Dot 可查，不会发送给外部模型。</p>
+                    <DecisionActions
+                      busy={sending}
+                      confirm="确认保存"
+                      onReject={() => void resolveNote(false)}
+                      onConfirm={() => void resolveNote(true)}
+                    />
+                  </section>
+                )}
+                {scope?.user.role === 'admin' && !reviewEdit && !binding && !note && (
                   <div className="shrink-0 border-t border-border-default px-2 pt-1">
                     <EditorToolbar
                       key={[route.session, route.target?.provider, route.target?.model, route.target?.personal].join(
@@ -1487,7 +1568,7 @@ export default function ButlerPanel({
                 )}
                 {/* 输入框 */}
                 <form
-                  hidden={!!reviewEdit || !!binding}
+                  hidden={!!reviewEdit || !!binding || !!note}
                   onSubmit={(e) => {
                     e.preventDefault()
                     void sendUtterance(input)

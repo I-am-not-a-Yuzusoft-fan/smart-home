@@ -38,6 +38,33 @@ func TestDotClockOnceMissedAfterMidnight(t *testing.T) {
 	}
 }
 
+func TestDotYieldFollowUpSlot(t *testing.T) {
+	j, midnight := onceBeforeMidnight()
+	first, last := 12*60+30, 12*60+35
+	now := midnight.Add(-11*time.Hour - 30*time.Minute + 2*time.Second)
+	j.task.Actions[0].Minute, j.task.Actions[1].Minute = &first, &last
+	j.task.LastSlot, j.task.Completed, j.task.Status = first, 0, "blocked"
+	cutoff := now.Add(5*time.Minute - 2*time.Second)
+	until := now.Add(27 * time.Minute)
+	if end, ok := retryDeadline(j.task, now, until); !ok || !end.Equal(cutoff) {
+		t.Fatal("must end before closing action", end, ok)
+	}
+	if _, ok := retryDeadline(j.task, cutoff, until); ok {
+		t.Fatal("retry crossed close deadline")
+	}
+	if end, ok := retryDeadline(j.task, now, now.Add(time.Second)); !ok || !end.Equal(now.Add(time.Second)) {
+		t.Fatal("retry outlived manual window")
+	}
+	j.task.Completed, j.task.Status, j.task.Recovered = 1, "ok", []int{0}
+	if _, steps, changed := j.due(now); changed || len(steps) > 0 {
+		t.Fatalf("repeated opening %v", steps)
+	}
+	next, steps, changed := j.due(cutoff)
+	if !changed || len(steps) != 1 || steps[0] != 1 || next.Status != "running" || *next.Actions[steps[0]].On {
+		t.Fatalf("expected only scheduled close: %+v %v", next, steps)
+	}
+}
+
 func TestDotClockOnceClaimAcrossMidnight(t *testing.T) {
 	j, midnight := onceBeforeMidnight()
 	claim, steps, changed := j.due(midnight.Add(-time.Minute))

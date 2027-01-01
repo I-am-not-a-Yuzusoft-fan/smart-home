@@ -43,6 +43,8 @@ type dotRoutine struct {
 	LastSlot  int             `json:"lastSlot"`
 	Status    string          `json:"status,omitempty"`
 	Completed int             `json:"completed"`
+	Block     *routineBlock   `json:"block,omitempty"`
+	Recovered []int           `json:"recovered,omitempty"`
 }
 
 func routineType(key string) bool {

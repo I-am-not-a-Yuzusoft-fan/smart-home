@@ -49,6 +49,86 @@ function data(changes: Partial<Routine> = {}, time = '23:07') {
 const ask = (prompt: string, current = data(), id = saved.id) => readDotFact(factRequest(prompt)!, current, id)
 
 describe('Dot 用户在发布后的真实问题', () => {
+  it.each([
+    '为什么没有打开',
+    '刚才的定时任务没有打开米家台灯',
+    '米家台灯为什么没有打开',
+    '米家台灯打开了吗',
+    '那为什么没亮',
+    '没有开启',
+    '刚才的任务没反应',
+  ])('同一台灯先开再关，追问「%s」能定位开灯步骤', (prompt) => {
+    const lamp = { ...light, name: '米家智能台灯', typeKey: 'mijia_desk_lamp', typeName: '台灯', on: false }
+    const current = data(
+      {
+        actions: [
+          { ...off, on: true },
+          { ...off, minute: slot + 5 },
+        ],
+        targets: [target(lamp), target(lamp)],
+        ...running,
+        status: 'blocked',
+      },
+      '23:11',
+    )
+    current.items[0] = lamp
+    const request = factRequest(prompt, [], undefined, current.items)
+    expect(request).toBeDefined()
+    const answer = readDotFact(request!, current, saved.id)
+    expect(answer.text).toContain('米家智能台灯')
+    expect(answer.text).toMatch(/受阻|失败|未执行|没有执行/)
+    expect(answer.text).toContain('23:10')
+    expect(answer.text).not.toContain('让位')
+  })
+
+  it('消歧后继承开关方向，没选定或同名时不猜测是谁操作过', () => {
+    const lamp = { ...light, name: '米家智能台灯', typeName: '台灯', on: false }
+    const current = data(
+      {
+        ...running,
+        status: 'blocked',
+        block: { code: 'manual_yield' },
+        actions: [
+          { ...off, on: true },
+          { ...off, minute: slot + 5 },
+        ],
+        targets: [target(lamp), target(lamp)],
+      },
+      '23:11',
+    )
+    current.items = [lamp, { ...lamp, id: 'other', name: '书房台灯', room: '书房' }]
+    const prompt = '台灯为什么没有打开'
+    const first = ask(prompt, current)
+    expect(first.text).not.toMatch(/手动|成功/)
+    const follow = factRequest(
+      '米家智能台灯',
+      [{ user: true, text: prompt }, { text: first.text }],
+      undefined,
+      current.items,
+    )
+    expect(follow?.direction).toBe(true)
+    expect(readDotFact(follow!, current, saved.id).text).toContain('手动操作')
+    expect(ask('刚才的定时任务没打开米家台灯', current, '').text).toContain('手动操作')
+    expect(ask('书房台灯没亮', current).text).not.toMatch(/手动|米家/)
+    expect(factRequest('如果定时任务没亮怎么办')).toBeUndefined()
+    expect(factRequest('如何避免定时任务没打开')).toBeUndefined()
+  })
+
+  it('模型识别出自由表达的读操作时，应用校对名称、房间和回执，不让模型索引替人消歧', () => {
+    const current = data({ ...running, status: 'blocked', block: { code: 'manual_yield' } }, '23:11')
+    const query = (prompt: string, itemId = light.id) =>
+      readDotFact(factRequest(prompt, [], { tool: 'task_result', itemId }, current.items)!, current, saved.id)
+    expect(query('等半天了，客厅的主灯一点动静都没有，怎么回事？').text).toContain('手动操作')
+    for (const question of [
+      '等半天了，主灯一点动静都没有，怎么回事？',
+      '卧室主灯这是怎么回事',
+      '客厅和卧室主灯怎么回事',
+    ]) {
+      expect(query(question).text).not.toContain('手动操作')
+    }
+    expect(query('等半天了，客厅主灯怎么回事', other.id).text).not.toContain('手动操作')
+  })
+
   it('按家庭时间和本对话发布 ID 回答，不借用同一盏灯的回家任务', () => {
     expect(ask('现在几点了？').text).toContain('23:07')
     const { text, follow } = ask('关闭后提醒我已经关闭')

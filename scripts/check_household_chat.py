@@ -447,6 +447,7 @@ def household_chat(page):
     assert positions() == before
     click("Dot")
     ask("超时练习", 502, dot=True)
+    expect(chat.get_by_text(re.compile("返回了空回复"))).to_be_visible()
     d = ask("接上前面的话", dot=True)
     assert "超时练习" in str(d.get("history")) and "仅本地" not in str(d)
     expect(chat.get_by_text(re.compile("Dot记得"))).to_be_visible()
@@ -812,6 +813,9 @@ if __name__ == "__main__":
             if flow == "long":
                 from check_conversation_context import long_conversation
                 long_conversation(page)
+            elif flow == "yield":
+                from check_conversation_context import yield_recovery
+                yield_recovery(page)
             elif flow == "continuity":
                 from check_conversation_context import continuity
                 continuity(page)

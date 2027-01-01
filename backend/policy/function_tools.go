@@ -62,7 +62,10 @@ func normalizeProposal(response chatResponse, offered []ModelFunction) (string, 
 	calls := choice.Message.ToolCalls
 	body := strings.TrimSpace(choice.Message.Content)
 	if len(calls) == 0 {
-		if body == "" || len(body) > 48<<10 {
+		if body == "" {
+			return "", ErrBlankContent
+		}
+		if len(body) > 48<<10 {
 			return "", ErrModelFormat
 		}
 		// Preserve compatible JSON envelopes for the same strict domain parser.

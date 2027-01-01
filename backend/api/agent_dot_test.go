@@ -145,6 +145,32 @@ func TestAgentDotJournalBoundaries(t *testing.T) {
 	}
 }
 
+// The two chat roles may look at the same dashboard. No new read path may
+// expose one member's journal to a co-resident or a second household.
+func TestDotSharedMemoryScope(t *testing.T) {
+	owner := agentSetup(t, "latest")
+	member := owner
+	member.user = uuid.New()
+	member.login(t, "member")
+	second, third := agentSetup(t, "latest"), agentSetup(t, "latest")
+	people := []*agentClient{&owner, &member, &second, &third}
+	for index, p := range people {
+		p.call(t, "PUT", "/api/agent/tools", dotGrant, 200)
+		p.call(t, "POST", dotPath, fmt.Sprintf(`{"op":"add","text":"个人记录-%d"}`, index), 200)
+	}
+	for index, p := range people {
+		data := p.call(t, "GET", "/api/agent", "", 200)
+		if strings.Count(data, "个人记录-") != 1 || !strings.Contains(data, fmt.Sprintf("个人记录-%d", index)) {
+			t.Fatal("personal record crossed a user or household boundary", index)
+		}
+	}
+	owner.call(t, "PUT", "/api/agent/tools", `{"enabled":true,"inventory":true,"dot":true}`, 200)
+	owner.call(t, "PUT", "/api/agent/tools", dotGrant, 200)
+	if strings.Contains(owner.call(t, "GET", "/api/agent", "", 200), "个人记录-") || !strings.Contains(member.call(t, "GET", "/api/agent", "", 200), "个人记录-1") {
+		t.Fatal("revocation restored old records or affected another user")
+	}
+}
+
 func TestAgentDotRevokedInQueue(t *testing.T) {
 	a := agentSetup(t, "latest")
 	id := a.lamp(t)

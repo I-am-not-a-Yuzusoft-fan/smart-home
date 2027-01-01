@@ -186,7 +186,7 @@ export function useRoutineFollow({ client, data, route, user, accept, display, l
       return
     }
     accept(fresh)
-    const { text, follow, finished, focus } = readDotFact(request, fresh, receipt, user.accessRevision, {
+    const { text, follow, finished, focus, context } = readDotFact(request, fresh, receipt, user.accessRevision, {
       focus: previous,
       readings,
     })
@@ -217,7 +217,7 @@ export function useRoutineFollow({ client, data, route, user, accept, display, l
         ? text
         : follow
           ? historicalFollow
-          : '只读核对设备状态或任务回执，没有执行新操作。实际状态请重新查询。'
+          : (route?.devices && context) || '只读核对设备状态或任务回执，没有执行新操作。实际状态请重新查询。'
     if (remember && !personalRequest(request.prompt)) route?.dot?.remember(dialogueTurn(request.prompt, summary))
   }
   // The stop button remains available while a replacement follow request is

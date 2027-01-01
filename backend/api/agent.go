@@ -110,6 +110,7 @@ type agentRequest struct {
 	entries    []dotEntry
 	routines   []dotRoutine
 	dotAction  *dotIntent
+	retry      *confirmedRetry
 	cloud      bool
 	learnFrom  *time.Time
 	// This is set only by the confirmation endpoint and dispatched AFTER a
@@ -213,6 +214,14 @@ func (s *Server) agent(fn func(*agentRequest) (any, error)) http.HandlerFunc {
 				// lease must also cancel the previously confirmed action.
 				var valid bool
 				if a.dotAction != nil {
+					if retry := a.retry; retry != nil {
+						if !time.Now().Before(retry.before) {
+							return agentStale()
+						}
+						if err := s.authorizeRoutine(ctx, &retry.dispatch, a.user, command.ItemID, command.CapabilityKey, command.Value); err != nil {
+							return err
+						}
+					}
 					return a.checkDotDispatch(ctx, accounts.pool)
 				}
 				err := accounts.pool.QueryRow(ctx, `SELECT EXISTS (
@@ -226,6 +235,9 @@ func (s *Server) agent(fn func(*agentRequest) (any, error)) http.HandlerFunc {
 				return nil
 			}
 			receipt, dispatchErr := s.dispatchChecked(r.Context(), *command)
+			if a.retry != nil {
+				s.finishRetry(r.Context(), a.retry, dispatchErr)
+			}
 			if err := dispatchErr; err != nil {
 				var ce *control.CommandError
 				if errors.Is(err, control.ErrForbidden) {

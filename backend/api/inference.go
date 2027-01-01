@@ -257,7 +257,19 @@ func (s *Server) runInference(w http.ResponseWriter, r *http.Request, accounts *
 			return
 		}
 		var raw json.RawMessage
-		if functions := j.dotFunctions(evidence != nil); explain == nil && len(functions) > 0 && llm.Provider() != "custom" {
+		if functions := j.dotFunctions(evidence != nil); j.conversational() && (explain != nil || len(functions) == 0) {
+			// Plain conversation and a rejected proposal's explanation have
+			// no tool execution path. Accept ordinary text just like Agent chat.
+			guide := dotChatGuide
+			if explain != nil {
+				guide = explainProposal
+			}
+			var reply string
+			reply, err = llm.Chat(ctx, guide, nil, string(task), false)
+			if err == nil {
+				raw, err = dotTextReply(reply)
+			}
+		} else if len(functions) > 0 && llm.Provider() != "custom" {
 			raw, err = llm.CompleteWithTools(ctx, j.dotFunctionGuide(), string(task), functions)
 		} else {
 			raw, err = llm.CompleteJSON(ctx, system, string(task), image)
@@ -273,6 +285,14 @@ func (s *Server) runInference(w http.ResponseWriter, r *http.Request, accounts *
 					continue
 				}
 				finishRecovery(step, nil)
+				return
+			}
+			if j.conversational() {
+				if evidence != nil && ctx.Err() == nil {
+					finishRecovery(step, nil)
+					return
+				}
+				writeError(w, 502, gen.INTERNAL, dotServiceProblem(err))
 				return
 			}
 			writeError(w, 502, gen.INTERNAL, "模型不可用或未返回有效 JSON。没有执行操作，可改用本地处理。")

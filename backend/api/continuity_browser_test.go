@@ -9,7 +9,69 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/api"
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/control"
+	"github.com/I-am-not-a-Yuzusoft-fan/smart-home/backend/device"
+	"github.com/google/uuid"
 )
+
+// Exercise the real physical admission and receipt path without a network driver.
+type fixtureLamp struct{ device.Adapter }
+
+func (fixtureLamp) Dispatch(_ context.Context, c device.Command) (any, error) {
+	return device.ReportedValue{Value: c.Value}, nil
+}
+
+func TestDotYieldBrowser(t *testing.T) {
+	if os.Getenv("RUN_AGENT_BROWSER") != "1" {
+		t.Skip("requires isolated browser and frontend build")
+	}
+	a := agentSetup(t, "latest")
+	a.withModel(t, func(body string) string {
+		if strings.Contains(body, "分钟后打开米家智能台灯") && !strings.Contains(body, "换个说法解释") {
+			return `{"tool":"routine","routine":{"title":"台灯开关","actions":[{"index":1,"on":true}]}}`
+		}
+		if !strings.Contains(body, "换个说法解释") || !strings.Contains(body, "手动接管") {
+			t.Error("missing diagnostic summary or unexpected inference")
+		}
+		return `{"tool":"reply","text":"这项设计可以避免自动化立刻改变你刚选的状态。"}`
+	})
+	handler := control.NewCommandHandler(a.pool, fixtureLamp{device.NewSimulatorAdapter(0, 0)}, time.Second)
+	a.wrapCommands = func(api.CommandHandler) api.CommandHandler { return handler }
+	a.serve(t, "latest")
+	a.server.ConfigureDeployment(api.DeploymentOptions{Demo: true, Channel: "latest", AllowCloudDevices: true})
+	handler.SetAuthorizer(a.server.Authorize)
+	id := uuid.New()
+	a.fixture(t, `INSERT INTO item(id,type_key,name,household_id,attrs) VALUES($1,'mijia_desk_lamp','米家智能台灯',$2,jsonb_build_object('binding',jsonb_build_object('deviceId',$1::uuid::text,'householdId',$2::uuid::text,'ip','192.0.2.1','model','simulated'))) `, id, a.home)
+	a.fixture(t, `INSERT INTO capability_state(item_id,capability_key,value,source,updated_at) VALUES($1,'on','false','device',now())`, id)
+	a.call(t, "PUT", "/api/agent/tools", `{"enabled":true,"dot":true,"memory":true,"inventory":true,"control":true,"physical":true}`, 200)
+	a.fixture(t, `INSERT INTO control_guard(item_id,capability_key,manual_at,manual_owner) VALUES($1,'on',now(),$2)`, id, a.user)
+	server := httptest.NewServer(a.srv)
+	defer server.Close()
+	payload, _ := json.Marshal(map[string]string{"url": server.URL, "name": a.cookie.Name, "value": a.cookie.Value, "flow": "yield"})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	defer func() { cancel(); <-done }()
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				if err := a.server.RunDotSchedules(ctx); err != nil && ctx.Err() == nil {
+					t.Errorf("scheduler: %v", err)
+					return
+				}
+			}
+		}
+	}()
+	runAgentScript(t, payload, "scripts/check_household_chat.py")
+	attempt{a, id, ""}.check(t, 1)
+}
 
 func TestLongTranscriptBrowser(t *testing.T) {
 	if os.Getenv("RUN_AGENT_BROWSER") != "1" {

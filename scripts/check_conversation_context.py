@@ -9,6 +9,107 @@ from playwright.sync_api import expect
 from check_agent import chat_window, open_chat
 
 
+def yield_recovery(page):
+    page.set_viewport_size({"width": 390, "height": 844})
+    with page.expect_response("**/api/agent") as first:
+        chat = open_chat(page, "Dot")
+    received = first.value.json()
+    box = chat.get_by_label("Dot 指令")
+    card = chat.get_by_label("Dot 方案确认")
+    offer = chat.get_by_label("定时任务让位", exact=True)
+    calls, changes = [], []
+
+    def traffic(req):
+        if req.url.endswith(("/api/agent/infer", "/api/butler/parse")):
+            calls.append(req.post_data_json)
+        if req.url.endswith("/api/agent/dot/switch"):
+            changes.append(req.post_data_json)
+
+    page.on("request", traffic)
+
+    def click(title):
+        chat.get_by_role("button", name=title, exact=True).click()
+
+    def ask(text):
+        box.fill(text)
+        click("发送指令")
+
+    chat.get_by_role("switch", name="全程 AI").click()
+    click("开启全程 AI")
+    ask("记住 备用钥匙在旧位置")
+    card.get_by_label("补充修改要求").fill("备用钥匙在玄关蓝色抽屉")
+    click("修改方案")
+    expect(card).to_contain_text("备用钥匙在玄关蓝色抽屉")
+    expect(card).not_to_contain_text("旧位置")
+    click("确认保存")
+    expect(chat.get_by_text("已保存 记忆")).to_be_visible()
+    click("智能助手")
+    agent = chat.get_by_label("输入管家指令")
+    agent.fill("我让 Dot 记住的备用钥匙放在哪里")
+    click("发送指令")
+    expect(chat.get_by_text("私人记忆 · 备用钥匙在玄关蓝色抽屉")).to_be_visible()
+    agent.fill("记住 阅读眼镜放在桃木柜里")
+    click("发送指令")
+    expect(chat.get_by_label("私人记忆确认")).to_be_visible()
+    click("确认保存")
+    expect(chat.get_by_text("已保存。智能助手和 Dot")).to_be_visible()
+    with page.expect_response("**/api/agent") as refreshed:
+        click("Dot")
+    received = refreshed.value.json()
+    ask("阅读眼镜放在哪儿了")
+    expect(chat.get_by_text("私人记忆 · 阅读眼镜放在桃木柜里")).to_be_visible()
+    assert not calls and not changes
+    second = datetime.datetime.fromisoformat(received["now"].replace("Z", "+00:00")).second
+    ask(f"{1 if second < 38 else 2}分钟后打开米家智能台灯")
+    expect(card).to_contain_text("米家智能台灯")
+    click("授权真机并发布")
+    expect(card).to_have_count(0)
+    expect(offer).to_be_visible(timeout=105000)
+    assert not changes
+    click("智能助手")
+    agent.fill("刚才的定时任务为什么没亮")
+    click("发送指令")
+    expect(chat.get_by_text("可在 Dot 核对是否还能补执行")).to_be_visible()
+    click("Dot")
+    for question in ("为什么没有打开", "刚才的定时任务没有打开米家台灯", "米家台灯为什么没有打开", "米家台灯打开了吗"):
+        ask(question)
+        expect(box).to_be_enabled()
+        expect(chat.get_by_role("log").get_by_text("没有下发指令").last).to_be_visible()
+    assert len(calls) == 1 and not changes
+    ask("换个说法解释一下")
+    expect(chat.get_by_text("这项设计可以避免")).to_be_visible()
+    assert "手动接管" in str(calls[-1]["history"])
+    assert "桃木柜" not in str(calls) and "蓝色抽屉" not in str(calls)
+    assert not page.evaluate("() => /桃木柜|蓝色抽屉/.test(JSON.stringify(sessionStorage))")
+    assert "manual_yield" not in str(calls[-1]) and "retryBefore" not in str(calls[-1])
+    click("核对并开启")
+    expect(card).to_contain_text("手动接管")
+    expect(card.get_by_label("补充修改要求")).to_have_count(0)
+    assert len(changes) == 1 and "token" not in changes[0]
+    click("拒绝")
+    expect(card).to_have_count(0)
+    expect(offer).to_have_count(0)
+    assert len(changes) == 1
+    click("定时任务")
+    click("核对补执行")
+    expect(card).to_contain_text("手动接管")
+    assert len(changes) == 2
+    assert card.evaluate("(el) => el.scrollWidth <= el.clientWidth + 1")
+    page.screenshot(path=".cache/dot-recovery-mobile.png")
+    with page.expect_response("**/api/agent/dot/switch") as confirmed:
+        click("确认强制开启真机")
+    assert confirmed.value.ok, confirmed.value.status
+    proof = confirmed.value.json()
+    assert proof["verified"] == "device" and proof["observation"]["capabilityKey"] == "on"
+    assert proof["observation"]["value"] is True
+    expect(chat.get_by_text("已按你的确认补执行")).to_be_visible()
+    assert len(changes) == 3 and changes[-1].get("token")
+    assert changes[0]["retry"] == changes[-1]["retry"]
+    ask("米家台灯打开了吗")
+    expect(chat.get_by_text("你确认后已补执行")).to_be_visible()
+    print("Manual yield, four questions, follow-up chat, decline, explicit retry and verified receipt passed")
+
+
 def long_conversation(page):
     """Long storage restore, transcript pagination and real request lengths."""
     chat = open_chat(page, "智能助手")

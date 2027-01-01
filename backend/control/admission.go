@@ -18,6 +18,16 @@ import (
 
 func conflict(message string) error { return &CommandError{"CONFLICT", message} }
 
+// GuardConflict preserves the admission decision for the scheduler. It still
+// unwraps to the normal public CONFLICT. Never infer permission from text.
+type GuardConflict struct {
+	*CommandError
+	OwnManualAt  *time.Time
+	ExplicitHold bool
+}
+
+func (e *GuardConflict) Unwrap() error { return e.CommandError }
+
 func highRiskType(key string) bool { return key == "smart_lock" || key == "smart_plug" }
 
 // permit holds only metadata locks. It never contacts a physical device.
@@ -130,6 +140,10 @@ func (h *Handler) checkGuard(ctx context.Context, tx pgx.Tx, c Command, t *dispa
 	err := tx.QueryRow(ctx, `SELECT g.intent_at,g.manual_at,g.manual_owner,g.baseline,g.hold_until,g.hold_owner,clock_timestamp()
  FROM control_guard g WHERE item_id=$1 AND capability_key=$2 FOR UPDATE`, c.ItemID, c.CapabilityKey).
 		Scan(&last, &manual, &owner, &raw, &until, &holder, &now)
+	if c.ExpectedManualAt != nil && (errors.Is(err, pgx.ErrNoRows) || err == nil &&
+		(!c.UserConfirmedAI || owner != pgUUID(c.CreatedBy) || !manual.Valid || !manual.Time.Equal(*c.ExpectedManualAt))) {
+		return conflict("手动接管状态已变化，请重新核对")
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -141,7 +155,7 @@ func (h *Handler) checkGuard(ctx context.Context, tx pgx.Tx, c Command, t *dispa
 		if rem < 1 {
 			rem = 1
 		}
-		return conflict(fmt.Sprintf("设备正在使用，保护期至 %s（剩余约 %.0f 分钟，请等待保护期结束或在设备详情解除占用保护）", until.Time.Format(time.RFC3339), rem))
+		return &GuardConflict{ExplicitHold: true, CommandError: &CommandError{"CONFLICT", fmt.Sprintf("设备正在使用，保护期至 %s（剩余约 %.0f 分钟，请等待保护期结束或在设备详情解除占用保护）", until.Time.Format(time.RFC3339), rem)}}
 	}
 	// An uncommitted request may have been invisible to the queue scan.
 	// The guard stores no sequence number: a tie with a finished adjustment
@@ -179,7 +193,11 @@ func (h *Handler) checkGuard(ctx context.Context, tx pgx.Tx, c Command, t *dispa
 		if c.UserConfirmedAI && owner.Valid && owner != pgUUID(c.CreatedBy) {
 			return conflict("其他家庭成员" + decision.Reason + "；可等待保护窗口结束或在设备面板手动操作")
 		}
-		return conflict(decision.Reason)
+		rejection := &GuardConflict{CommandError: &CommandError{"CONFLICT", decision.Reason}}
+		if owner == pgUUID(c.CreatedBy) {
+			rejection.OwnManualAt = &manual.Time
+		}
+		return rejection
 	}
 	return nil
 }

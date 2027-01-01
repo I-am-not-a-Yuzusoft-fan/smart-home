@@ -43,7 +43,7 @@ func (j *inferenceJob) dotFunctions(afterRead bool) []policy.ModelFunction {
 		case "list_routines":
 			description = "查看本人的已发布及暂停任务。"
 		case "task_result", "follow_result":
-			description = "询问上次计划是否执行或设备现在的状态。由应用核对回执和当前读数。"
+			description = "追问计划为何失败、让位、没亮、没有反应，或者询问是否执行、设备现在的状态。由应用核对真实回执和读数。没有明确设备时省略 index，不要猜测。"
 			if tool == "follow_result" {
 				description = "明确要求任务结束后告知结果，只在当前窗口跟进已有任务。"
 			}
@@ -96,5 +96,5 @@ func (j *inferenceJob) dotFunctionGuide() string {
 	if j.turn().Allows("routine") {
 		guide += ` 以住宅的 now 为准。clockReference 是本轮单次执行时刻，优先调用 routine，时间已由应用核实，按函数参数填写。askAboutTime 有值时只澄清，不提议操作。editingRoutine 是用户明确选择修订的任务。不要把计划改成立即操作。`
 	}
-	return guide + j.turn().Instructions()
+	return guide + ` 寒暄、闲聊、建议和概念解释直接对话，接续上文，不强行转成设备操作。追问定时失败时优先用 task_result 获取证据，不能因用户抱怨没开就直接开灯。手动让位表示定时控制优先保留手动选择，补执行只能由用户在应用的确认卡上决定。` + j.turn().Instructions()
 }

@@ -99,6 +99,7 @@ func TestRecoverToolAnswers(t *testing.T) {
 		{"no privilege after error", `{"tool":"reply","index":1,"value":true}`, `{"tool":"switch","index":1,"on":false}`, "未执行"},
 		{"malformed twice", `{"tool":"read","index":"x"}`, `{"tool":"read","index":"UNTRUSTED_RESULT"}`, "未执行"},
 		{"bad JSON", `{"tool":`, `{"tool":"reply","text":"我还没有核实结果。"}`, "我还没有核实"},
+		{"natural explanation", `{"tool":`, "暂时没有可靠的回执，可以先核对操作记录。", "核对操作记录"},
 		{"read twice", `{"tool":"read","index":1}`, `{"tool":"read","index":1}`, "brightness"},
 		{"evidence despite malformed answer", `{"tool":"read","index":1}`, `{"tool":"reply","read":1}`, "brightness"},
 		{"evidence despite malformed JSON", `{"tool":"read","index":1}`, `{`, "brightness"},
@@ -115,6 +116,38 @@ func TestRecoverToolAnswers(t *testing.T) {
 				t.Error("unsafe or unhelpful recovery", got, step)
 			}
 		})
+	}
+}
+
+func TestDotConversationWithoutDeviceSharing(t *testing.T) {
+	a := agentSetup(t, "latest")
+	a.lamp(t)
+	a.call(t, "PUT", "/api/agent/tools", `{"enabled":true,"dot":true,"inventory":true,"control":true}`, 200)
+	count := 0
+	a.withModel(t, func(body string) string {
+		count++
+		if strings.Contains(body, "阅读灯") || strings.Contains(body, `"response_format"`) || !strings.Contains(body, "薄荷绿") {
+			t.Error("a plain conversation needs the user's history, no inventory or JSON mode")
+		}
+		return "你说过喜欢薄荷绿，书房配浅木色会比较柔和。"
+	})
+	body := `{"mode":"dot","dialogue":true,"consent":true,"provider":"openai","model":"gpt-4.1-mini","prompt":"刚才那个颜色怎么搭配？","history":["用户 我喜欢薄荷绿\n助手 我知道了。"]}`
+	out := a.call(t, "POST", infer, body, 200)
+	if count != 1 || !strings.Contains(out, "浅木色") || !strings.Contains(out, `"tool":"reply"`) {
+		t.Fatalf("lost normal chat: %s, calls=%d", out, count)
+	}
+}
+
+func TestDotBlankDoesNotSpendAnotherCallOnRepair(t *testing.T) {
+	a := agentSetup(t, "latest")
+	a.lamp(t)
+	a.call(t, "PUT", "/api/agent/tools", `{"enabled":true,"inventory":true,"dot":true}`, 200)
+	count := 0
+	a.withModel(t, func(_ string) string { count++; return "" })
+	body := `{"mode":"dot","dialogue":true,"inventory":true,"consent":true,"provider":"openai","model":"gpt-4.1-mini","prompt":"接着聊一下家里的灯"}`
+	response := a.call(t, "POST", infer, body, 502)
+	if count != 1 || !strings.Contains(response, "空回复") {
+		t.Fatalf("expected one request and an empty response diagnosis: %d %s", count, response)
 	}
 }
 
