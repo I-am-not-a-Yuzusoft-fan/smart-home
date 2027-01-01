@@ -7,9 +7,18 @@ import {
   continueSchedule,
   publicationProof,
   sameDraftTargets,
+  reviewDay,
 } from './routineContext'
 import { signature } from './dotFacts'
-import { reviewFragment, timedReference, proposalTitle, localRoutine, namedReference } from './routines'
+import {
+  reviewFragment,
+  timedReference,
+  proposalTitle,
+  localRoutine,
+  namedReference,
+  openScheduleList,
+  inferredRoutineDate,
+} from './routines'
 import type { Dashboard, RoutineDraft, Routine } from './client'
 
 const lamp = { id: 'a', room: '书房', name: '阅读灯', typeKey: 'lamp', kind: 'device', schedulable: true }
@@ -21,6 +30,69 @@ const draft: RoutineDraft = {
   actions: [{ itemId: 'a', minute: 91, on: true }],
 }
 describe('住宅时区的口头时间', () => {
+  it('跨年时按住宅所在地换日，设备名与房间前缀不能重复或丢失', () => {
+    const data = {
+      ...home,
+      now: '2027-12-31T06:03:00Z',
+      items: [{ ...home.items[0], name: '客厅主灯', room: '客厅', typeKey: 'ceiling_light' }],
+    }
+    const prompt = '三点20的时候关闭客厅主灯'
+    const pending = {
+      kind: 'draft' as const,
+      draft: localRoutine(prompt, data) as RoutineDraft,
+      implicitDate: inferredRoutineDate(prompt),
+    }
+    const change = continueSchedule('改成凌晨的三点', pending)!(data)
+    expect(change.draft).toMatchObject({ date: '2028-01-01', actions: [{ itemId: 'a', minute: 200, on: false }] })
+    expect(reviewDay(change.draft!, data, change.implicitDate, pending)).toContain('明天')
+    const restatement = '就是改成凌晨三点20关闭客厅主灯'
+    expect(continueSchedule(restatement, { ...pending, draft: change.draft! })!(data).draft).toEqual(change.draft)
+    expect(inferredRoutineDate('今天三点20关闭客厅主灯')).toBe(false)
+    for (const text of [
+      restatement,
+      '不打开定时任务',
+      '查看定时任务为什么失败',
+      '定时任务改到明早三点',
+      '读取任务列表再改时间',
+    ])
+      expect(openScheduleList(text)).toBe(false)
+    for (const text of ['查看定时任务', '帮我打开我的定时任务列表', '管理定时任务', '我的定时任务'])
+      expect(openScheduleList(text)).toBe(true)
+  })
+  it('同一时刻纠正时段时保留分钟，并按住宅日历选择下一次凌晨', () => {
+    const first = localRoutine('三点20的时候关闭阅读灯', home)
+    expect(first).toMatchObject({ date: '2027-01-01', actions: [{ minute: 920, on: false }] })
+    const pending = { kind: 'draft' as const, draft: first as RoutineDraft, implicitDate: true }
+    const corrected = continueSchedule('改成凌晨的三点', pending)?.(home)
+    expect(corrected?.draft).toMatchObject({ date: '2027-01-02', actions: [{ minute: 200, itemId: 'a', on: false }] })
+    expect(continueSchedule('就是改成凌晨三点20关闭阅读灯', pending)?.(home).draft).toEqual(corrected?.draft)
+    expect(continueSchedule('改成凌晨三点整', pending)?.(home).draft?.actions[0].minute).toBe(180)
+    expect(continueSchedule('改成凌晨三点零五分', pending)?.(home).draft?.actions[0].minute).toBe(185)
+    expect(continueSchedule('改成凌晨的三点', { ...pending, implicitDate: false })?.(home).draft).toBeUndefined()
+    expect(continueSchedule('改成今天凌晨三点二十分', pending)?.(home).draft).toBeUndefined()
+  })
+  it('完整重述只能接续匹配的草稿，不能偷换设备或误编辑已发布的任务', () => {
+    const expected = { date: '2027-01-02', actions: [{ minute: 200, on: false, itemId: 'a' }] }
+    const pending = { kind: 'draft' as const, draft: { ...draft, actions: [{ minute: 180, itemId: 'a', on: false }] } }
+    for (const prompt of [
+      '就是改成凌晨三点20关闭阅读灯',
+      '我是说，改到凌晨的三点二十分把阅读灯关掉',
+      '改成凌晨03:20关掉它',
+    ]) {
+      expect(continueSchedule(prompt, pending)?.(home).draft).toMatchObject(expected)
+    }
+    expect(continueSchedule('就是改成凌晨三点20关闭阅读灯', undefined)?.(home)).toMatchObject({ draft: expected })
+    for (const s of [
+      '就是改成凌晨三点20关闭别的灯',
+      '改成凌晨三点20关闭阅读灯吗',
+      '不要改成凌晨三点20关闭阅读灯',
+      '改成凌晨三点20关闭阅读灯并打开空调',
+      '改成凌晨三点20提醒我关闭阅读灯',
+    ]) {
+      expect(continueSchedule(s, pending)?.(home).draft).toBeUndefined()
+    }
+    expect(continueSchedule('改成凌晨三点20关闭阅读灯', { ...pending, id: 'original' })?.(home).id).toBe('original')
+  })
   it.each(['今天1点34分', '一点三十四分'])('只给出一个仍未过去的口头时刻 %s', (when) => {
     expect(localRoutine(when + '开启阅读灯', home)).toMatchObject({ date: '2027-01-01', actions: [{ minute: 814 }] })
   })

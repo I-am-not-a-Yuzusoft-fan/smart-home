@@ -110,6 +110,84 @@ def yield_recovery(page):
     print("Manual yield, four questions, follow-up chat, decline, explicit retry and verified receipt passed")
 
 
+def daypart_edits(page):
+    """Residential afternoon with a draft correcting PM to the following AM."""
+    page.set_viewport_size({"width": 390, "height": 844})
+    with page.expect_response("**/api/agent") as first:
+        chat = open_chat(page, "Dot")
+    now = datetime.datetime.fromisoformat(first.value.json()["now"].replace("Z", "+00:00"))
+    today = now.date()
+    tomorrow = today + datetime.timedelta(days=1)
+    box = chat.get_by_label("Dot 指令")
+    card = chat.get_by_label("Dot 方案确认")
+    calls, previews, writes = [], [], []
+
+    def observe(req):
+        if req.url.endswith("/api/agent/infer"):
+            calls.append(req.post_data_json)
+        if req.url.endswith("/api/agent/dot/routines") and req.method == "POST":
+            previews.append(req.post_data_json)
+        if req.url.endswith(("/commands", "/api/agent/dot/switch")):
+            writes.append(req.url)
+
+    page.on("request", observe)
+
+    def click(label):
+        chat.get_by_role("button", name=label, exact=True).click()
+
+    def send(text, editing=False):
+        field = card.get_by_label("补充修改要求") if editing else box
+        field.fill(text)
+        click("修改方案" if editing else "发送指令")
+
+    def check(day, clock, count):
+        expect(card).to_contain_text(str(day), timeout=25000)
+        expect(card).to_contain_text(clock)
+        expect(card).to_contain_text("阅读灯")
+        expect(card.locator("li strong")).to_have_text("关闭")
+        expect(card.get_by_label("补充修改要求")).to_be_empty()
+        assert len(previews) == count and all(cmd["op"] == "preview" for cmd in previews)
+        assert not writes
+        assert previews[-1]["draft"]["actions"][0]["itemId"] == previews[0]["draft"]["actions"][0]["itemId"]
+
+    chat.get_by_role("switch", name="全程 AI").click()
+    click("开启全程 AI")
+    send("三点20的时候关闭阅读灯")
+    check(today, "15:20", 1)
+    send("改成凌晨的三点", True)
+    check(tomorrow, "03:20", 2)
+    expect(chat.get_by_text(re.compile("草稿改到明天 03:20"))).to_be_visible()
+    send("就是改成凌晨三点20关闭阅读灯", True)
+    check(tomorrow, "03:20", 3)
+    page.screenshot(path=".cache/dot-daypart.png")
+    send("改为今天凌晨三点", True)
+    expect(card).to_have_count(0)
+    expect(chat.get_by_text(re.compile("已经过了"))).to_be_visible()
+    send("就是改成明天凌晨三点20关闭阅读灯")
+    check(tomorrow, "03:20", 4)
+    send("凌晨三点整", True)
+    check(tomorrow, "03:00", 5)
+    click("拒绝")
+    expect(card).to_have_count(0)
+    send("就是改成凌晨三点20关闭阅读灯")
+    check(tomorrow, "03:20", 6)
+    assert not previews[-1].get("id")
+    click("拒绝")
+    expect(card).to_have_count(0)
+    assert len(calls) == 1
+    # Defend against an older provider returning unrelated navigation.
+    page.route("**/api/agent/infer", lambda r: r.fulfill(json={
+        "tool": "list_routines", "steps": 1,
+    }), times=1)
+    send("那个动作想调到凌晨再执行")
+    expect(box).to_be_enabled()
+    expect(chat.get_by_role("button", name="返回对话")).to_have_count(0)
+    send("查看定时任务")
+    expect(chat.get_by_role("button", name="返回对话")).to_be_visible()
+    assert len(previews) == 6 and not writes
+    print("Daypart correction, retained minutes, explicit date, full restatement and intentional navigation passed")
+
+
 def draft_edits(page):
     page.set_viewport_size({"width": 390, "height": 844})
     with page.expect_response("**/api/agent") as first:

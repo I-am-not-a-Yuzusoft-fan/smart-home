@@ -31,6 +31,7 @@ import { withdrawnRequest, withdrawalNotice } from './spokenTurn'
 import { currentRoutine, factRequest, readOnlyTurn, taskContextNeeded, signature } from './dotFacts'
 import {
   sameDraftTargets,
+  reviewDay,
   continueSchedule,
   editReminder,
   publicationProof,
@@ -46,6 +47,9 @@ import { RoutineList, RoutineSummary } from './RoutinePanel'
 import type { Routine, RoutineDraft, RoutinePreview } from './client'
 import {
   localRoutine,
+  inferredRoutineDate,
+  openScheduleList,
+  routineRestatement,
   refineRoutine,
   reviewFragment,
   namedReference,
@@ -64,7 +68,7 @@ import AgentReminders from './AgentReminders.tsx'
 
 type Card =
   | { kind: 'manage'; op: 'pause' | 'remove'; routine: Routine }
-  | { kind: 'routine'; draft: RoutineDraft; result: RoutinePreview; id?: string }
+  | { kind: 'routine'; draft: RoutineDraft; result: RoutinePreview; id?: string; implicitDate?: boolean }
   | { kind: 'switch'; result: SwitchPreview; recovery?: ReturnType<typeof recoveryFor> }
   | { kind: 'edit'; change: JournalChange; summary: string }
   | { kind: 'note'; item: AgentItem; note: string }
@@ -292,7 +296,7 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
     id?: string,
     signal?: AbortSignal,
     prompt?: string,
-    update = false,
+    revision?: { implicitDate?: boolean; detached?: boolean; day?: string },
   ) {
     if (!canPlan) return line('请使用管理员账号，在工具权限中开启读取物品与状态。')
     const result = await client.planRoutine(rev, draft, id)
@@ -300,12 +304,21 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
       await client.cancel(rev, result.token).catch(() => {})
       return
     }
-    review({ kind: 'routine', draft, result, id })
-    if (update) {
+    const implicitDate =
+      !id && draft.repeat === 'once' && (revision ? revision.implicitDate : !!prompt && inferredRoutineDate(prompt))
+    review({ kind: 'routine', draft, result, id, implicitDate })
+    if (revision) {
       const r = result.routine
       const actions = r.actions.map((a, n) => minuteText(a.minute) + ' ' + onText(a.on) + r.targets[n].name)
       const details = actions.length <= 2 ? actions.join('，') : actions[0] + ' 等 ' + actions.length + ' 步'
-      line((r.date || repeatLabel[r.repeat]) + ' ' + details + (id ? '。确认后才替换原任务。' : '。尚未发布。'))
+      const prefix = revision.detached ? '没有可接续的草稿，已按完整指令另拟一条，原任务不变。' : ''
+      line(
+        prefix +
+          (revision.day || r.date || repeatLabel[r.repeat]) +
+          ' ' +
+          details +
+          (id ? '。确认后才替换原任务。' : '。尚未发布。'),
+      )
     }
     if (prompt && route?.direct && route.devices)
       route.dot?.remember(dialogueTurn(prompt, '待核对，尚未发布。' + describeRoutine(result.routine)))
@@ -348,7 +361,7 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
   function resumeSchedule(prompt: string, active?: Extract<Card, { kind: 'routine' }>) {
     if (!canPlan || !enabled || busy || !prompt) return false
     const prior: ScheduleContext | undefined = active
-      ? { kind: 'draft', draft: active.draft, id: active.id }
+      ? { kind: 'draft', draft: active.draft, id: active.id, implicitDate: active.implicitDate }
       : schedule.current
     if (!active && prior?.kind === 'target' && !namedReference(prompt, data) && !timedReference(prompt)) return false
     const resume = continueSchedule(prompt, prior, {
@@ -390,11 +403,12 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
           schedule.current = undefined
           return privateLine('草稿里的设备或房间发生了变化。请重新指定设备，尚未发布。')
         }
-        const { draft, id, question, waiting } = resume(fresh)
+        const { draft, id, question, waiting, implicitDate, detached } = resume(fresh)
         schedule.current = waiting
         if (!draft) return answer(question ?? '没能确认是哪件设备，尚未发布。请补充房间和设备名。')
-        schedule.current = { kind: 'draft', draft, id }
-        await previewRoutine(draft, id, controller.signal, prompt, true)
+        schedule.current = { kind: 'draft', draft, id, implicitDate }
+        const day = reviewDay(draft, fresh, implicitDate, prior)
+        await previewRoutine(draft, id, controller.signal, prompt, { implicitDate, detached, day })
       } catch (error) {
         if (!controller.signal.aborted) {
           const held = schedule.current?.kind === 'draft'
@@ -457,7 +471,7 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
       const fragment = reviewFragment(note)
       // A new weekly pattern plus a clock can require scene interpretation.
       const pattern = fragment?.kind === 'calendar' && fragment.repeat && fragment.repeat !== 'once' && fragment.time
-      if (fragment && !pattern && resumeSchedule(note, card)) return
+      if ((fragment || routineRestatement(note, true)) && !pattern && resumeSchedule(note, card)) return
     }
     if (card.kind === 'routine' && !route?.direct) {
       const next = refineRoutine(card.draft, note, data)
@@ -474,7 +488,7 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
       // The server exchanges this ticket for read-only context. Neither
       // the credential nor the draft's internal IDs are sent to the model.
       submitted.current = card.result.token
-      schedule.current = { kind: 'draft', draft: card.draft, id: card.id }
+      schedule.current = { kind: 'draft', draft: card.draft, id: card.id, implicitDate: card.implicitDate }
       setPending(undefined)
       directMessage(note, note, card.id, { token: card.result.token, draft: card.draft })
       return
@@ -747,10 +761,30 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
         }
         if (proposal.tool === 'check_home') return await checkHome(controller.signal)
         if (proposal.tool === 'list_routines') {
+          // A tool result is never a navigation request. Keep the user in
+          // chat; only an explicit UI action or list command opens the panel.
+          if ((wantsRoutine(prompt) && !/(查看|列表|哪些|几个|几条)/.test(prompt)) || prior || display) {
+            const note = '没有修改任务。请在这里继续补充要调整的时间或步骤。'
+            line(note)
+            remember(note)
+            return
+          }
           const latest = await client.dashboard()
           if (!controller.signal.aborted) {
             accept(latest)
-            setView('routines')
+            if (latest.revision !== rev || !latest.tools.dot || !latest.tools.inventory)
+              return privateLine('权限已变化，请重新核对。')
+            const routines = latest.routines ?? []
+            privateLine(
+              routines.length
+                ? '共有 ' +
+                    routines.length +
+                    ' 条定时任务，其中 ' +
+                    routines.filter((r) => r.paused).length +
+                    ' 条已暂停。点击上方「定时任务」查看详情。'
+                : '当前没有定时任务。',
+            )
+            remember('已在窗口内答复任务清单查询，没有修改任务。')
           }
           return
         }
@@ -771,7 +805,12 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
             if (alternative) {
               const action = alternative.actions[0]
               const item = data.items.find((i) => i.id === action.itemId)!
-              schedule.current = { kind: 'draft', draft: alternative, alternative }
+              schedule.current = {
+                kind: 'draft',
+                draft: alternative,
+                alternative,
+                implicitDate: inferredRoutineDate(prompt),
+              }
               const note =
                 '模型提议的时间和住宅时间不一致。你是想在 ' +
                 choice.date +
@@ -892,7 +931,6 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
         if (controller.signal.aborted) return
         if (current !== data) accept(current)
         if (current.revision !== rev) return line('授权或记录已更新，请核对后再发送。')
-        if (/^(查看|管理|我的)?定时任务$/.test(prompt)) return setView('routines')
         if (/微波炉|安全检查|哪些.*没关|有没有.*未关|还有.*开着/.test(prompt)) {
           const warnings = (current.notices ?? []).filter((n) => n.kind === 'safety')
           return line(
@@ -920,7 +958,7 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
                   ? '没有可用电动推窗器，未安排开窗。'
                   : ''),
             )
-          return await previewRoutine(draft, undefined, controller.signal)
+          return await previewRoutine(draft, undefined, controller.signal, prompt)
         }
         const action = interpret(mode, immediateControlText(prompt), current)
         await propose(action, prompt, controller)
@@ -1311,7 +1349,7 @@ export default function ToolChat({ actions, workspace, route, onClose }: Props) 
           if (withdraw(prompt) || resumeSchedule(prompt)) return
           if (factRequest(prompt)?.kind !== 'clock') schedule.current = undefined
           if (managePlan(prompt)) return
-          if (/^(查看|管理|我的)?定时任务$/.test(text.trim()) && canPlan) {
+          if (openScheduleList(prompt) && canPlan) {
             setText('')
             return jump('routines')
           }

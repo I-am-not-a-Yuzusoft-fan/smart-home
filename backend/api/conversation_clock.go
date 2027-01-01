@@ -27,7 +27,7 @@ var (
 	partialDuration = regexp.MustCompile(`[.负-]$`)
 	dayReference    = regexp.MustCompile(`明天|今天|后天|\d{4}-\d{2}-\d{2}`)
 	repeatReference = regexp.MustCompile(`每天|每日|工作日|周末|星期|礼拜|每周|周[一二三四五六日天1-7]`)
-	timeReference   = regexp.MustCompile(`(凌晨|上午|早上|早晨|清晨|早|中午|正午|下午|午后|晚上|傍晚|晚间|夜间|夜里|晚)?(` + clockAmount + `)(?::(\d+)分?|[点时](?:过)?(` + clockMinute + `)?钟?)`)
+	timeReference   = regexp.MustCompile(`(?:(凌晨|上午|早上|早晨|清晨|早|中午|正午|下午|午后|晚上|傍晚|晚间|夜间|夜里|晚)的?)?(` + clockAmount + `)(?::(\d+)分?|[点时](?:过)?(` + clockMinute + `)?钟?整?)`)
 	clockWords      = strings.NewReplacer("今晚", "今天晚上", "明晚", "明天晚上", "明早", "明天早上", "每晚", "每天晚上", "每早", "每天早上")
 )
 

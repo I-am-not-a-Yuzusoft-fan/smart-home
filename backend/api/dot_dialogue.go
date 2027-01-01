@@ -153,6 +153,20 @@ func (j *inferenceJob) repairable(err error) *proposalFeedback {
 	return nil
 }
 
+// A model may be tempted to inspect existing plans before drafting a
+// change. Listing is a user-facing result, never a planning step.
+func requestsRoutineList(prompt string) bool {
+	s := strings.TrimPrefix(controlText(prompt), "$routines")
+	if containsAny(s, "不要", "不用", "不想", "别", "取消", "改", "调整", "换成", "推迟", "提前", "删除", "为什么", "为啥", "怎么", "没执行", "失败", "如果", "假如") {
+		return false
+	}
+	if !containsAny(s, "任务", "计划", "流程", "安排", "日程", "定时", "闹钟", "schedule", "routine") {
+		return false
+	}
+	return containsAny(s, "列出", "看看", "查看", "看一下", "显示", "有哪些", "有什么", "列表", "清单", "一览", "几条", "多少", "list", "show", "打开定时任务", "打开我的定时任务", "打开日程表") ||
+		s == "定时任务" || s == "我的定时任务" || s == "我的计划" || s == "我的日程"
+}
+
 func discussingSchedule(prompt string) bool {
 	text := controlText(prompt)
 	return readOnlyRequest(prompt) ||

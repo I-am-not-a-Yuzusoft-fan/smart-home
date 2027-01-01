@@ -293,15 +293,55 @@ function instruction(text: string, items: AgentItem[] = []) {
   return { subject: subject.replace(/^一下|在$/g, ''), on: verb ? /开|启动/.test(verb[0]) : undefined }
 }
 
+// An automatically selected day follows a corrected clock. A date the
+// resident specified, or one computed from an elapsed delay, stays fixed.
+export function inferredRoutineDate(text: string) {
+  const s = normalized(text)
+  return clock.test(s) && !day.test(s) && !delay.test(s)
+}
+
+// Navigation is a UI decision. Only a standalone request to open the
+// list can replace the chat, irrespective of any model tool selection.
+export function openScheduleList(text: string) {
+  return /^(?:(?:查看|打开|管理|显示|列出)(?:一下)?)?(?:我的)?(?:定时任务(?:列表)?|任务列表|计划列表)吧?[。!]?$/.test(
+    normalized(text),
+  )
+}
+
+const correctionVerb = /^(?:改|换|调整?|变|挪)(?:到|至|成|为)?/
+function reviewValue(text: string) {
+  return normalized(text)
+    .replace(/^(?:其他|其它|其余)(?:都)?不变,?/, '')
+    .replace(/,?(?:其他|其它|其余)(?:都)?不变[。!]?$/, '')
+    .replace(
+      /^(?:嗯|那就?|就是|就|然后|只|再|日期|时间|执行时间|把时间|把日期|改一下|指的?是|我说的?是|我是说|我的意思是|指的就是|,)+/,
+      '',
+    )
+    .replace(/(?:执行|吧|就好|这个时间|这个时段|就行|[。!])+$/, '')
+}
+
+// A full restatement still has to identify one device, one clock and
+// one operation. Never drop trailing conditions or an extra action.
+export function routineRestatement(text: string, editing = false) {
+  const value = reviewValue(text)
+  if (!editing && !correctionVerb.test(value)) return
+  const command = value.replace(correctionVerb, '')
+  if (discussion.test(command) || reminderOnly(command) || delay.test(command) || adjust.test(command)) return
+  const cal = calendar(command)
+  if (typeof cal === 'string' || (cal.repeat && cal.repeat !== 'once')) return
+  const times = cal.body.match(new RegExp(clock, 'g'))
+  if (times?.length !== 1) return
+  const { subject, on } = instruction(cal.body.replace(/^的/, '').replace(/,(?=把|将|打开|开启|关闭|关掉)/, ''))
+  if (on === undefined || !subject) return
+  const when = reviewFragment((cal.date ?? '') + times[0])
+  if (when?.kind !== 'calendar') return
+  return { command, subject, on, when }
+}
+
 // Read the entire fragment. A date buried in a question, a second
 // instruction or an exception is never enough to mutate a review.
 export function reviewFragment(text: string) {
-  const s = normalized(text)
-    .replace(/^(?:其他|其它|其余)(?:都)?不变,?/, '')
-    .replace(/,?(?:其他|其它|其余)(?:都)?不变[。!]?$/, '')
-    .replace(/^(?:嗯|那就?|就|然后|只|再|日期|时间|执行时间|把时间|把日期|改一下|指的?是|我说的?是|指的就是|,)+/, '')
-    .replace(/^(?:改|换|调整?|变|挪)(?:到|至|成|为)?/, '')
-    .replace(/(?:执行|吧|就好|这个时间|这个时段|就行|[。!])+$/, '')
+  const s = reviewValue(text).replace(correctionVerb, '')
   const cal = calendar(s)
   if (typeof cal === 'string') return
   const body = cal.body.replace(/^的|^在/, '')

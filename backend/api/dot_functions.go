@@ -41,7 +41,7 @@ func (j *inferenceJob) dotFunctions(afterRead bool) []policy.ModelFunction {
 		case "check_home":
 			description = "离家、睡前或全屋检查，由本地展示。"
 		case "list_routines":
-			description = "查看本人的已发布及暂停任务。"
+			description = "仅限用户明确要查看任务列表。补充、更正或重述一个设备操作时不要调用。"
 		case "task_result", "follow_result":
 			description = "追问计划为何失败、让位、没亮、没有反应，或者询问是否执行、设备现在的状态。由应用核对真实回执和读数。没有明确设备时省略 index，不要猜测。"
 			if tool == "follow_result" {

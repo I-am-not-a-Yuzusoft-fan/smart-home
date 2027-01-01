@@ -73,6 +73,20 @@ func TestDotYieldBrowser(t *testing.T) {
 	attempt{a, id, ""}.check(t, 1)
 }
 
+func TestDaypartContinuationBrowser(t *testing.T) {
+	if os.Getenv("RUN_AGENT_BROWSER") != "1" {
+		t.Skip("requires local browser and frontend build")
+	}
+	a := agentSetup(t, "latest")
+	a.withModel(t, func(body string) string {
+		if strings.Contains(body, "list_routines") || !strings.Contains(body, "15:20") {
+			t.Error("expected a time-anchored edit without list navigation")
+		}
+		return `{"tool":"routine","routine":{"title":"阅读灯定时关闭","actions":[{"index":1,"on":false}]}}`
+	})
+	runDraftFlow(t, a, "daypart")
+}
+
 func TestDraftContinuationBrowser(t *testing.T) {
 	if os.Getenv("RUN_AGENT_BROWSER") != "1" {
 		t.Skip("requires local browser and frontend build")
@@ -96,10 +110,10 @@ func TestDraftContinuationBrowser(t *testing.T) {
 		}
 		return `{"tool":"routine","routine":{"title":"明天21:55开启阅读灯（仅一次）","actions":[{"index":1,"on":true}]}}`
 	})
-	runDraftConversation(t, a)
+	runDraftFlow(t, a, "edits")
 }
 
-func runDraftConversation(t *testing.T, a agentClient) {
+func runDraftFlow(t *testing.T, a agentClient, flow string) {
 	// Pick a residential afternoon independently of the runner's date or zone.
 	offset := time.Now().UTC().Hour() - 13
 	if offset < -12 {
@@ -110,7 +124,7 @@ func runDraftConversation(t *testing.T, a agentClient) {
 	a.call(t, "PUT", "/api/agent/tools", `{"enabled":true,"dot":true,"inventory":true,"memory":true,"reminders":true}`, 200)
 	server := httptest.NewServer(a.srv)
 	defer server.Close()
-	payload, _ := json.Marshal(map[string]string{"url": server.URL, "name": a.cookie.Name, "value": a.cookie.Value, "flow": "edits"})
+	payload, _ := json.Marshal(map[string]string{"url": server.URL, "name": a.cookie.Name, "value": a.cookie.Value, "flow": flow})
 	runAgentScript(t, payload, "scripts/check_household_chat.py")
 }
 

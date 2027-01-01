@@ -155,7 +155,12 @@ func (j *inferenceJob) tools() []string {
 			}
 		}
 		if j.in.Inventory && j.account.Role == "admin" && d.Tools.Inventory && d.Tools.Dot {
-			tools = append(tools, "routine", "list_routines")
+			tools = append(tools, "routine")
+			// The empty prompt is capability discovery. In a conversation
+			// viewing a list needs its own intent, independent of editing.
+			if j.in.Prompt == "" || requestsRoutineList(j.in.Prompt) {
+				tools = append(tools, "list_routines")
+			}
 			if j.in.Dialogue && j.canEditRoutine() {
 				tools = append(tools, "task_result", "follow_result")
 			}

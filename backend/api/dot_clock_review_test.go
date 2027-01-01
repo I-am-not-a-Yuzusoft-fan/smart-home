@@ -8,6 +8,27 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestDotListIsNotATimeRevision(t *testing.T) {
+	j := inferenceJob{in: inferenceInput{Mode: "dot", Dialogue: true, Inventory: true}, account: Account{Role: "admin"}}
+	j.data.Tools = agentTools{Enabled: true, Inventory: true, Dot: true}
+	for _, prompt := range []string{"就是改成凌晨三点20关闭阅读灯", "改成凌晨的三点", "把定时任务改到凌晨两点", "三点20的时候关闭阅读灯", "定时三点二十分打开所有灯", "不要打开定时任务", "任务为什么没执行"} {
+		j.in.Prompt = prompt
+		if j.turn().Allows("list_routines") {
+			t.Errorf("unexpected navigation offered for %q", prompt)
+		}
+		got, _, _ := j.interpret([]byte(`{"tool":"list_routines"}`))
+		if got.Tool == "list_routines" {
+			t.Errorf("unexpected list for %q", prompt)
+		}
+	}
+	for _, prompt := range []string{"列出我的计划", "我的定时任务", "我有哪些定时任务？", "帮我看看已经暂停的任务", "查看明天的定时任务", "列出我设置的开灯任务"} {
+		j.in.Prompt = prompt
+		if !j.turn().Allows("list_routines") {
+			t.Errorf("lost legitimate listing: %q", prompt)
+		}
+	}
+}
+
 func TestDotSpokenHourMatchesNamedDevice(t *testing.T) {
 	j := inferenceJob{in: inferenceInput{Mode: "dot", Dialogue: true, Inventory: true}, account: Account{Role: "admin"}}
 	j.data.Now = time.Date(2027, 1, 1, 13, 32, 1, 0, time.FixedZone("home", 8*3600))

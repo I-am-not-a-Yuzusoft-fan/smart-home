@@ -76,13 +76,13 @@ const clockPeriods: Record<string, ClockPeriod> = {
   晚: '晚上',
 }
 export const clock = new RegExp(
-  '(' +
+  '(?:(' +
     Object.keys(clockPeriods).join('|') +
-    ')?(' +
+    ')的?)?(' +
     amount +
     ')(?::([0-9]+)分?|[点时](?:过)?(' +
     clockMinute +
-    ')?钟?)',
+    ')?钟?整?)',
 )
 
 export function afterDelay(token: string, data: Pick<Dashboard, 'now' | 'zone'>) {
