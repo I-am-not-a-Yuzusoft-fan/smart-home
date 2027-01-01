@@ -27,13 +27,14 @@
 
 | 版本 | 渠道与关键开关 | 固定提交 SHA | `server` SHA-256 | 实测修订 |
 | --- | --- | --- | --- | --- |
-| 蓝版 `#96`（默认稳定版 / 回滚基线） | `stable` (`AGENT_ENABLED=false`, `MIJIA_TRANSPORT=cloud`, 无 `DOT_WAKE_SECRET`) | `c4bbacc690360667c5c9c75bd4665125fcb1793d` | `f6a178f9a27da32bfa56e46fb4db398488296b6ba92a9fa58ec72d9db22f00d9` | `smart-home-00015-2jl` |
-| 新绿版 `feature/green-agent-dot`（实验最新版） | `latest` (`AGENT_ENABLED=true`, `MIJIA_TRANSPORT=cloud`, 含 `DOT_WAKE_SECRET`) | `06a957cde9999b725714d014947b094b2a127334` | `e79a5977e781661ad80e6db84dbda0f46b072aa954e71a8d644fadc73f2a4f26` | `smart-home-00014-nxn` |
+| 蓝版 `#96`（稳定版 / 回滚基线） | `stable` (`AGENT_ENABLED=false`, `MIJIA_TRANSPORT=cloud`, 无 `DOT_WAKE_SECRET`) | `c4bbacc690360667c5c9c75bd4665125fcb1793d` | `f6a178f9a27da32bfa56e46fb4db398488296b6ba92a9fa58ec72d9db22f00d9` | `smart-home-00018-tfg`（历史：`smart-home-00015-2jl`） |
+| 新绿版 `feature/green-agent-dot` v2（当前线上实验最新版） | `latest` (`AGENT_ENABLED=true`, `MIJIA_TRANSPORT=cloud`, 含 `DOT_WAKE_SECRET`) | `2a19869667406ddf63bdae66ddcd1dc663448f73` | `284d7a5e76351af61d348153a3bfd0e1bbc4e30d7128a13181ce3d96d91d5f02` | `smart-home-00019-nbj`（首次验证：`smart-home-00017-qqk`） |
+| 旧绿版 `feature/green-agent-dot` v1（历史参考包，保留排障） | `latest` | `06a957cde9999b725714d014947b094b2a127334` | `e79a5977e781661ad80e6db84dbda0f46b072aa954e71a8d644fadc73f2a4f26` | `smart-home-00016-46w` / `smart-home-00014-nxn` |
 | 旧绿版 `#97`（历史参考包，保留排障） | `latest` | `7c02cf6ecf211effa8a21c47b4cbfbeb51c15e36` | `9dc6932b1363c236311f0dce9ce43730cda6c3fe4000ebc2a27ed4b525983155` | `smart-home-00013-pb7` |
 | 维护修订（503 维护页） | 维护态（无数据库凭据） | — | `d3a012758ee95ce8eeab262b2c59fa7259817411158a6030bc578fffb706d5b4` | `smart-home-00009-9bw` |
 
-- **当前线上默认版本**：蓝版 `#96`（`smart-home-00015-2jl`，`active_channel=stable`，`activation=13`，`DEMO_MODE=false`，`MIJIA_TRANSPORT=cloud`）。
-- **数据库迁移台账**：已完成全部 **25 份**串行迁移（含 `0019_agent.sql`、`0024_room_boundaries.sql`、`0025_mijia_identity.sql`），`physical_binding_quarantine=0`，已重跑 `scripts/grant_runtime.sql`。
+- **当前线上活动版本**：新绿版 `feature/green-agent-dot` v2（`smart-home-00019-nbj`，`git-sha=2a1986966740`，`active_channel=latest`，`activation=21`，`DEMO_MODE=false`，`AGENT_ENABLED=true`，`MIJIA_TRANSPORT=cloud`，`DOT_WAKE_SECRET_SET=true`）；已完成蓝版 `#96`（`smart-home-00018-tfg`）受控回滚演练后切回绿版。
+- **数据库迁移台账**：沿用现有全部 **25 份**迁移（含 `0019_agent.sql`、`0024_room_boundaries.sql`、`0025_mijia_identity.sql`，全部 25 份校验值与仓库 SQL 一致），`homes_app` 权限隔离保持不变。
 
 ---
 

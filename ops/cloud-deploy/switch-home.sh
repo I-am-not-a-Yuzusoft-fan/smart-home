@@ -29,9 +29,9 @@ readonly BLUE_SHA="c4bbacc690360667c5c9c75bd4665125fcb1793d"
 readonly BLUE_DIR="$OPS_DIR/releases/release-blue-96"
 readonly BLUE_SERVER_SHA256="f6a178f9a27da32bfa56e46fb4db398488296b6ba92a9fa58ec72d9db22f00d9"
 
-readonly GREEN_SHA="06a957cde9999b725714d014947b094b2a127334"
-readonly GREEN_DIR="$OPS_DIR/releases/release-green-dot"
-readonly GREEN_SERVER_SHA256="e79a5977e781661ad80e6db84dbda0f46b072aa954e71a8d644fadc73f2a4f26"
+readonly GREEN_SHA="2a19869667406ddf63bdae66ddcd1dc663448f73"
+readonly GREEN_DIR="$OPS_DIR/releases/release-green-dot-v2"
+readonly GREEN_SERVER_SHA256="284d7a5e76351af61d348153a3bfd0e1bbc4e30d7128a13181ce3d96d91d5f02"
 
 readonly SWITCH_SQL="$OPS_DIR/scripts/switch_channel.sql"
 
