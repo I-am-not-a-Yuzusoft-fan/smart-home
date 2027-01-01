@@ -47,7 +47,7 @@ const clockVerb = `(?:打开|开启|启动|拉开|全开|关闭|关掉|关上|�
 
 var (
 	clockLead         = regexp.MustCompile(`^(?:[,。!]|请你?|麻烦你?|帮我|给我|那就?|然后|你|设置|一个|定时(?:任务)?|准时|执行|等到|在|到|的时候|时候?|先|再|把|将|自动)+`)
-	clockTail         = regexp.MustCompile(`(?:一下|吧|了|[,。!])+$`)
+	clockTail         = regexp.MustCompile(`(?:一下|吧|了|仅一次|只执行一次|[,。!])+$`)
 	clockHourFragment = regexp.MustCompile(`(?:(?:本|[这下]一?个?|每个?)小时的?)?` + clockAmount + `分`)
 	clockVerbStart    = regexp.MustCompile(`^` + clockVerb)
 	clockVerbEnd      = regexp.MustCompile(clockVerb + `$`)
@@ -207,6 +207,13 @@ func absoluteReference(now time.Time, date string, m []string) (time.Time, strin
 	h, minute, midnight, reason := clockReading(m, clockPeriod(m, ""))
 	if reason != "" {
 		return time.Time{}, reason
+	}
+	// Match spokenMinute in the editor. A bare spoken hour this afternoon
+	// can still refer to today. Never reinterpret a literal 24-hour clock.
+	if (date == "" || date == "今天") && now.Hour() >= 12 && m[1] == "" && m[3] == "" &&
+		!strings.HasPrefix(m[2], "0") && !strings.HasPrefix(m[2], "零") &&
+		h > 0 && h < 12 && (h+12)*60+minute > now.Hour()*60+now.Minute() {
+		h += 12
 	}
 	day := now
 	switch date {

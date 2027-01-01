@@ -16,6 +16,9 @@ export type DotLine = {
   text: string
   privateRevision?: number
   waitingRoutineId?: string
+  // Live UI provenance. dotText deliberately omits it on disk and replay.
+  publication?: string
+  clockAnswer?: boolean
 }
 export type DotTranscript = {
   publishedRoutineId?: string

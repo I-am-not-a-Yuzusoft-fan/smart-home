@@ -21,7 +21,7 @@ var stepBreak = regexp.MustCompile(`[,;。!]|随后|然后|接着|同时|并且?
 var listedVerb = regexp.MustCompile(`(?:和|以及|、)((?:把|将)?` + clockVerb + `)`)
 var listedName = regexp.MustCompile(`以及|和|跟|、`)
 
-func (j *inferenceJob) namedStepsMatch(actions []routineAction) bool {
+func (j *inferenceJob) namedStepsMatch(actions []routineAction, reference *clockReference) bool {
 	text := clockText(j.in.Prompt)
 	if j.revisingRoutine() || containsAny(text, "所有", "全部", "全屋", "全家", "场景", "回家", "离家", "出门", "整套", "提前", "推迟", "左右", "到家") {
 		return true
@@ -40,7 +40,7 @@ func (j *inferenceJob) namedStepsMatch(actions []routineAction) bool {
 			}
 		}
 	}
-	text = repeatReference.ReplaceAllString(dayReference.ReplaceAllString(text, ""), "")
+	text = clockTail.ReplaceAllString(repeatReference.ReplaceAllString(dayReference.ReplaceAllString(text, ""), ""), "")
 	text = listedVerb.ReplaceAllString(text, ",$1")
 	var required []namedStep
 	period, minute := "", -1
@@ -57,6 +57,11 @@ func (j *inferenceJob) namedStepsMatch(actions []routineAction) bool {
 				return false
 			}
 			minute = 60*h + m
+			if reference != nil {
+				// The whole request has just one verified clock. Use its
+				// household interpretation here too, including a spoken PM.
+				minute = reference.Minute
+			}
 		}
 		direction := clockActionText(clause)
 		for _, token := range []*regexp.Regexp{delayReference, timeReference, clockHourFragment, clockLead, clockTail} {

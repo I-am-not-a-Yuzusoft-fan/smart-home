@@ -51,6 +51,7 @@ export type Proposal = {
       text: string
       plannedAt?: string
       clockReference?: { date: string; minute: number; clock: string }
+      clockChoice?: { date: string; minute: number; clock: string }
     }
   | { tool: 'check_home' }
   | { tool: 'list_routines' }

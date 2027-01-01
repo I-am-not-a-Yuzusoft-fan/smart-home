@@ -73,6 +73,47 @@ func TestDotYieldBrowser(t *testing.T) {
 	attempt{a, id, ""}.check(t, 1)
 }
 
+func TestDraftContinuationBrowser(t *testing.T) {
+	if os.Getenv("RUN_AGENT_BROWSER") != "1" {
+		t.Skip("requires local browser and frontend build")
+	}
+	a := agentSetup(t, "latest")
+	a.withModel(t, func(body string) string {
+		var chat struct{ Messages []struct{ Content string } }
+		var task struct{ Prompt string }
+		if json.Unmarshal([]byte(body), &chat) != nil || len(chat.Messages) != 2 || json.Unmarshal([]byte(chat.Messages[1].Content), &task) != nil {
+			t.Error("missing current Dot request")
+			return ""
+		}
+		if strings.Contains(task.Prompt, "你还记得我刚才") {
+			if !strings.Contains(body, "21:45") || !strings.Contains(body, "尚未发布") || !strings.Contains(body, "阅读灯") || strings.Contains(body, "editingPreview") {
+				t.Error("expected safe draft summaries without tickets")
+			}
+			return `{"tool":"reply","text":"刚才提到的阅读灯是21:45开启。"}`
+		}
+		if strings.Contains(task.Prompt, "调整一下时间") {
+			return `{"tool":"reply","text":"你想改到几点？"}`
+		}
+		return `{"tool":"routine","routine":{"title":"明天21:55开启阅读灯（仅一次）","actions":[{"index":1,"on":true}]}}`
+	})
+	runDraftConversation(t, a)
+}
+
+func runDraftConversation(t *testing.T, a agentClient) {
+	// Pick a residential afternoon independently of the runner's date or zone.
+	offset := time.Now().UTC().Hour() - 13
+	if offset < -12 {
+		offset += 24
+	}
+	a.fixture(t, "UPDATE household SET time_zone=$1 WHERE id=$2", fmt.Sprintf("Etc/GMT%+d", offset), a.home)
+	a.lamp(t)
+	a.call(t, "PUT", "/api/agent/tools", `{"enabled":true,"dot":true,"inventory":true,"memory":true,"reminders":true}`, 200)
+	server := httptest.NewServer(a.srv)
+	defer server.Close()
+	payload, _ := json.Marshal(map[string]string{"url": server.URL, "name": a.cookie.Name, "value": a.cookie.Value, "flow": "edits"})
+	runAgentScript(t, payload, "scripts/check_household_chat.py")
+}
+
 func TestLongTranscriptBrowser(t *testing.T) {
 	if os.Getenv("RUN_AGENT_BROWSER") != "1" {
 		t.Skip("requires local browser and frontend build")

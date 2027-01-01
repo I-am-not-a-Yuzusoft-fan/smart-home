@@ -134,6 +134,20 @@ export function clockReading(
   return { minute: hour * 60 + minute, endOfDay, period }
 }
 
+// Mirror absoluteReference on the server for a single, spoken, one-off
+// clock. Explicit periods, 24-hour notation and future dates stay literal.
+export function spokenMinute(
+  match: RegExpMatchArray,
+  minute: number,
+  date: string | undefined,
+  data: Pick<Dashboard, 'now' | 'zone'>,
+) {
+  if (match[1] || match[3] || /^[0零]/.test(match[2]) || minute < 60 || minute >= 720 || (date && date !== '今天'))
+    return minute
+  const now = homeTime(data).minute
+  return now >= 720 && minute + 720 > now ? minute + 720 : minute
+}
+
 // Calendar arithmetic is separate from elapsed minutes. Only an omitted
 // date may roll forward when the time of day has already passed.
 export function onceDate(

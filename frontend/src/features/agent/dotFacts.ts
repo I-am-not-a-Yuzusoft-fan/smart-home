@@ -337,7 +337,7 @@ function deviceFocus({ id, room, roomHash, name, typeKey }: AgentItem): DeviceFo
   return { id, room, roomHash, name, typeKey }
 }
 
-function focusedDevice(data: Dashboard, focus?: DeviceFocus) {
+export function focusedDevice(data: Dashboard, focus?: DeviceFocus) {
   return (
     focus &&
     data.items.find(
@@ -370,7 +370,7 @@ function routineFor(data: Dashboard, id?: string) {
 export function currentRoutine(r: Routine, id: string | undefined, accessRevision: string | undefined, zone: string) {
   return r.id === id && r.zone === zone && (!('access' in r) || r.access === accessRevision)
 }
-function signature(r: Routine) {
+export function signature(r: Routine) {
   return JSON.stringify([
     r.zone,
     r.start,
@@ -383,7 +383,7 @@ function signature(r: Routine) {
     }),
   ])
 }
-function validTargets(data: Dashboard, r: Routine) {
+export function validTargets(data: Dashboard, r: Routine) {
   return (
     r.zone === data.zone &&
     !!r.actions.length &&

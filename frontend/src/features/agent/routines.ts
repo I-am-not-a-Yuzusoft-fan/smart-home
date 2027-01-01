@@ -17,6 +17,7 @@ import {
   homeTime,
   numberWord,
   onceDate,
+  spokenMinute,
 } from './intent'
 
 export const repeatLabel = { daily: '每天', weekdays: '工作日', weekends: '周末', once: '仅一次' }
@@ -210,7 +211,12 @@ const scopeWords = /全部|所有|全屋|全家|每一盏|每一台|各个房间
 // Scope the entire noun phrase before looking at schedulability. A missing room,
 // an ambiguous name or a disabled device must never expand to every available lamp.
 type TargetIssue = { message: string; explicit: boolean }
-function targets(phrase: string, items: AgentItem[], previous: AgentItem[] = []): AgentItem[] | TargetIssue {
+function targets(
+  phrase: string,
+  items: AgentItem[],
+  previous: AgentItem[] = [],
+  single = false,
+): AgentItem[] | TargetIssue {
   const reference = phrase.match(/^(?:它|这个|那个|[这那一](?:盏|台|件|只|个)(.*))$/)
   if (reference || phrase === '它们') {
     const noun = reference?.[1]
@@ -247,6 +253,7 @@ function targets(phrase: string, items: AgentItem[], previous: AgentItem[] = [])
     const all = !!raw.match(scopeWords)
     const specific = named.length && !(category && (all || (category === light && noun === label)))
     const candidates = specific ? named : pool.filter((i) => matches(i.typeName) || category?.includes(i.typeKey))
+    if (single && candidates.length > 1) return { message: '请补充房间或完整设备名。', explicit: true }
     const available = candidates.filter((i) => i.schedulable)
     const collective = all || (!specific && category === light)
     if (!available.length || (!collective && available.length !== candidates.length))
@@ -284,6 +291,57 @@ function instruction(text: string, items: AgentItem[] = []) {
   const verb = leadingName ? end : (start ?? end)
   const subject = verb ? body.replace(verb.index === 0 ? before : after, '') : body
   return { subject: subject.replace(/^一下|在$/g, ''), on: verb ? /开|启动/.test(verb[0]) : undefined }
+}
+
+// Read the entire fragment. A date buried in a question, a second
+// instruction or an exception is never enough to mutate a review.
+export function reviewFragment(text: string) {
+  const s = normalized(text)
+    .replace(/^(?:其他|其它|其余)(?:都)?不变,?/, '')
+    .replace(/,?(?:其他|其它|其余)(?:都)?不变[。!]?$/, '')
+    .replace(/^(?:嗯|那就?|就|然后|只|再|日期|时间|执行时间|把时间|把日期|改一下|指的?是|我说的?是|指的就是|,)+/, '')
+    .replace(/^(?:改|换|调整?|变|挪)(?:到|至|成|为)?/, '')
+    .replace(/(?:执行|吧|就好|这个时间|这个时段|就行|[。!])+$/, '')
+  const cal = calendar(s)
+  if (typeof cal === 'string') return
+  const body = cal.body.replace(/^的|^在/, '')
+  const time = body.match(clock)
+  if ((cal.repeat || time) && (!body || time?.[0] === body))
+    return { kind: 'calendar' as const, date: cal.date, repeat: cal.repeat, time }
+  if (/^(?:上午|下午|凌晨|晚上|早上|中午)$/.test(body))
+    return { kind: 'period' as const, period: body, date: cal.date, repeat: cal.repeat }
+  const shift = body.match(/^(提前|推迟|延后|往后推|晚|早)(半|[0-9零一二两三四五六七八九十百]+)(?:个)?(小时|分钟)$/)
+  if (!cal.repeat && shift) {
+    const minutes = (shift[2] === '半' ? 0.5 : numberWord(shift[2])) * (shift[3] === '小时' ? 60 : 1)
+    return { kind: 'shift' as const, minutes: /提前|早/.test(shift[1]) ? -minutes : minutes }
+  }
+  if (!cal.repeat && /^(?:开|关|打开|开启|关闭|关掉|打开它|关闭它|关掉它)$/.test(body))
+    return { kind: 'power' as const, on: body.includes('开') }
+}
+
+// A new timed action may refer to a single device from a receipt. No
+// title, existing task ID, date or recurrence comes from that receipt.
+export function timedReference(text: string) {
+  const s = normalized(text)
+  if (!wantsRoutine(s) || discussion.test(s) || adjust.test(s) || reminderOnly(s)) return false
+  const cal = calendar(s)
+  if (typeof cal === 'string') return false
+  const body = cal.body
+    .replace(delay, '')
+    .replace(/^[,。]/, '')
+    .replace(/^(?:再|然后)/, '')
+  const { subject, on } = instruction(body)
+  return on !== undefined && /^(?:它|这个|那个|[这那](?:盏|台|件|只|个)(?:灯|台灯|主灯|风扇|加湿器)?)$/.test(subject)
+}
+
+export function namedReference(text: string, data: Dashboard) {
+  const subject = clean(normalized(text))
+    .replace(/^(?:我说|我指|指)?(?:就是|是)/, '')
+    .replace(/[。!]+$/, '')
+  // Check uniqueness before filtering by permissions. A disabled sibling
+  // must not silently turn "灯" into the other device.
+  const matched = targets(subject, data.items, [], true)
+  return Array.isArray(matched) && matched.length === 1 ? matched[0] : undefined
 }
 
 export function revisionField(text: string) {
@@ -351,6 +409,14 @@ function routineTitle(actions: RoutineAction[], items: AgentItem[]) {
 
 function revisedTitle(from: RoutineDraft, actions: RoutineAction[], items: AgentItem[]) {
   return from.title === routineTitle(from.actions, items) ? routineTitle(actions, items) : from.title
+}
+
+// Generated labels are also replayed in chat and displayed in Scenes.
+// Keep mutable calendar fields out of them. Explicit names are user data.
+export function proposalTitle(draft: RoutineDraft, prompt: string, items: AgentItem[]) {
+  if (/标题|改名|命名|取名|起名|叫做|叫作|名字|名为/.test(prompt)) return draft
+  if (!hasRoutineTime(draft.title) && !/今早|今夜|明日|今日|明早|明晚|今晚|每晚/.test(draft.title)) return draft
+  return { ...draft, title: routineTitle(draft.actions, items) }
 }
 
 const discussion =
@@ -425,7 +491,12 @@ export function resolveRoutineManagement(text: string, list: Routine[], receipt?
 function parsePlan(
   s: string,
   data: Dashboard,
-  { checking, base, editing }: { checking?: RoutineDraft; base?: RoutineDraft; editing?: boolean } = {},
+  {
+    checking,
+    base,
+    editing,
+    reference,
+  }: { checking?: RoutineDraft; base?: RoutineDraft; editing?: boolean; reference?: string } = {},
 ): RoutineDraft | string | undefined {
   const manage = routineManagement(s)
   if (manage) return manage
@@ -472,7 +543,7 @@ function parsePlan(
   let minute = relative?.minute ?? (home ? 1020 : away ? 480 : undefined)
   const repeat = cal.repeat ?? (relative ? 'once' : (base?.repeat ?? (preset ? 'daily' : 'once')))
   let actions: RoutineAction[] = []
-  const priorIds = new Set(base?.actions.map((a) => a.itemId))
+  const priorIds = new Set(base?.actions.map((a) => a.itemId) ?? (reference ? [reference] : []))
   let previous = data.items.filter((i) => priorIds.has(i.id))
   if (previous.length !== priorIds.size) return '原任务中的设备已变化，请核对设备后再修改。'
   let unusedTime = false
@@ -480,6 +551,7 @@ function parsePlan(
   const unresolved: { minute: number; on?: boolean }[] = []
   let period: ClockPeriod | undefined = home ? '下午' : undefined
   let endOfDay = false
+  const spoken = repeat === 'once' && !base && !preset && body.match(new RegExp(clock, 'g'))?.length === 1
   for (const clause of clauses(body)) {
     const at = readTime(clause, period)
     if (at) {
@@ -488,7 +560,7 @@ function parsePlan(
       if (unusedTime && minute !== at.minute) return '请补充前一个时刻需要操作的设备。'
       if (!actions.length) endOfDay = at.endOfDay
       period = at.period
-      minute = at.minute
+      minute = spoken ? spokenMinute(clause.match(clock)!, at.minute, cal.date, data) : at.minute
       unusedTime = true
     }
     const { subject, on, ambiguousDirection } = instruction(clause, data.items)
@@ -516,7 +588,7 @@ function parsePlan(
     if (on === undefined) return '请说明每一步要打开还是关闭哪件设备。'
     if (!Array.isArray(items)) return items.message
     if (!items.length || (base && !actions.length && !subject && items.length !== 1)) return '请指明要操作的设备。'
-    if (base && items.some((i) => !i.schedulable)) return '原任务中的设备已不可定时，请核对名称和权限。'
+    if ((base || reference) && items.some((i) => !i.schedulable)) return '原任务中的设备已不可定时，请核对名称和权限。'
     if (
       base &&
       !actions.length &&
@@ -591,8 +663,8 @@ function parsePlan(
   return { title, repeat, date, actions }
 }
 
-export function localRoutine(text: string, data: Dashboard) {
-  return parsePlan(normalized(text), data)
+export function localRoutine(text: string, data: Dashboard, reference?: string) {
+  return parsePlan(normalized(text), data, { reference })
 }
 
 // Model proposals can express situations outside the local grammar. Compare

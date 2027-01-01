@@ -104,6 +104,7 @@ type modelObservation struct {
 }
 type inferenceResult struct {
 	ClockReference *clockReference   `json:"clockReference,omitempty"`
+	ClockChoice    *clockReference   `json:"clockChoice,omitempty"`
 	PlannedAt      string            `json:"plannedAt,omitempty"`
 	Evidence       *modelObservation `json:"evidence,omitempty"`
 	Routine        *routineInput     `json:"routine,omitempty"`
@@ -372,7 +373,17 @@ func (j *inferenceJob) interpret(raw json.RawMessage) (inferenceResult, any, err
 				return reject()
 			}
 			if ref != nil && (p.Routine.Repeat != "once" || p.Routine.Date != ref.Date || *a.Minute != ref.Minute) {
-				return inferenceResult{Tool: "reply", Text: "按住宅时间理解是 " + ref.Date + " " + ref.Clock + "，和提案中的时间不一致。你想在这个时刻执行一次吗？尚未发布。"}, nil, nil
+				// A contradiction never creates a preview. Only the verified
+				// household clock may be offered as a new clarification, and
+				// only if the user independently named this one device/action.
+				answer := inferenceResult{Tool: "reply", Text: "按住宅时间理解是 " + ref.Date + " " + ref.Clock + "，和提案中的时间不一致。尚未发布，请核对设备和时刻。"}
+				if clock != nil && len(p.Routine.Actions) == 1 && *a.On == (clockActionText(j.in.Prompt) == "打开") {
+					if item := j.namedDevice(); item != nil && item.Schedulable && j.data.Items[a.Index-1].ID == item.ID {
+						answer.ClockChoice = clock
+						answer.PlannedAt = j.data.Now.Format(time.RFC3339)
+					}
+				}
+				return answer, nil, nil
 			}
 			item := j.data.Items[a.Index-1]
 			if !item.Schedulable {
@@ -386,7 +397,7 @@ func (j *inferenceJob) interpret(raw json.RawMessage) (inferenceResult, any, err
 			}
 			draft.Actions = append(draft.Actions, routineAction{Item: item.ID, Minute: a.Minute, On: a.On})
 		}
-		if !j.namedStepsMatch(draft.Actions) {
+		if !j.namedStepsMatch(draft.Actions, ref) {
 			return inferenceResult{Tool: "reply", Text: "草案里的设备、时间或开关方向没有逐项对上，我还没发布。请核对各房间的操作。"}, nil, nil
 		}
 		out.Routine = &draft

@@ -813,6 +813,9 @@ if __name__ == "__main__":
             if flow == "long":
                 from check_conversation_context import long_conversation
                 long_conversation(page)
+            elif flow == "edits":
+                from check_conversation_context import draft_edits
+                draft_edits(page)
             elif flow == "yield":
                 from check_conversation_context import yield_recovery
                 yield_recovery(page)

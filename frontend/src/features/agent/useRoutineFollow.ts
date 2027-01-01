@@ -115,7 +115,7 @@ type Scope = {
   user: AgentUser
   accept: (data: Dashboard) => void
   last?: DotLine
-  display: (text: string) => DotLine
+  display: (text: string, clockAnswer?: boolean) => DotLine
 }
 export function useRoutineFollow({ client, data, route, user, accept, display, last }: Scope) {
   const [following, setFollowing] = useState(false)
@@ -209,8 +209,9 @@ export function useRoutineFollow({ client, data, route, user, accept, display, l
     ) {
       stop()
     }
-    const entry = display(text)
-    if (active) active.focus = focus ? { entry, device: focus } : undefined
+    const entry = display(text, request.kind === 'clock')
+    const device = focus ?? (request.kind === 'clock' ? previous : undefined)
+    if (active) active.focus = device ? { entry, device } : undefined
     // Keep the turn understandable to dialogue without copying private readings into persisted history.
     const summary =
       request.kind === 'clock'
@@ -226,5 +227,8 @@ export function useRoutineFollow({ client, data, route, user, accept, display, l
     cancelled.current++
     stop()
   }
-  return { following, read, stop: cancel }
+  function focus() {
+    return owner.current?.key === key ? currentDeviceFocus(last, owner.current.focus) : undefined
+  }
+  return { following, read, stop: cancel, focus }
 }

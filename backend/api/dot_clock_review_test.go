@@ -8,6 +8,34 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestDotSpokenHourMatchesNamedDevice(t *testing.T) {
+	j := inferenceJob{in: inferenceInput{Mode: "dot", Dialogue: true, Inventory: true}, account: Account{Role: "admin"}}
+	j.data.Now = time.Date(2027, 1, 1, 13, 32, 1, 0, time.FixedZone("home", 8*3600))
+	j.data.Tools = agentTools{Enabled: true, Inventory: true, Dot: true}
+	j.data.Items = []agentItem{{ID: uuid.New(), Name: "阅读灯", Kind: "device", TypeKey: "lamp", Schedulable: true}}
+	for _, prompt := range []string{"今天1点34分开阅读灯", "1点34分开启阅读灯，仅一次"} {
+		j.in.Prompt = prompt
+		got, _, err := j.interpret([]byte(`{"tool":"routine","routine":{"title":"读书","actions":[{"index":1,"on":true}]}}`))
+		if err != nil || got.Routine == nil || got.Routine.Date != "2027-01-01" || *got.Routine.Actions[0].Minute != 814 {
+			t.Errorf("%s %+v %v", prompt, got, err)
+		}
+	}
+	j.in.Prompt = "今天1点34分开阅读灯"
+	const wrongClock = `{"tool":"routine","routine":{"title":"读书","actions":[{"index":1,"on":true,"minute":94}]}}`
+	for _, tc := range []struct {
+		value  string
+		choice bool
+	}{
+		{wrongClock, true},
+		{strings.Replace(wrongClock, "true", "false", 1), false},
+	} {
+		out, _, err := j.interpret([]byte(tc.value))
+		if err != nil || out.Routine != nil || out.ClockReference != nil || out.Tool != "reply" || (out.ClockChoice != nil) != tc.choice || tc.choice && (out.ClockChoice.Minute != 814 || out.PlannedAt == "") {
+			t.Errorf("clock conflict must require clarification: %+v %v", out, err)
+		}
+	}
+}
+
 func TestDotUsesHouseholdClockForMissingFields(t *testing.T) {
 	j := inferenceJob{in: inferenceInput{Mode: "dot", Dialogue: true, Inventory: true, Prompt: "10分的时候关闭客厅主灯"}, account: Account{Role: "admin"}}
 	j.data.Now = time.Date(2026, 12, 31, 23, 7, 42, 0, time.FixedZone("CST", 8*3600))

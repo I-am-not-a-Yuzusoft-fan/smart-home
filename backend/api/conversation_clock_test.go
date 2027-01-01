@@ -9,8 +9,29 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestConversationSpokenHourInHomeZone(t *testing.T) {
+	now := time.Date(2027, 1, 1, 13, 32, 1, 0, time.FixedZone("home", 8*3600))
+	for _, tc := range []struct{ date, hour, want string }{
+		{"今天", "一点三十四分", "01-01 13:34"},
+		{"", "1点34分", "01-01 13:34"},
+		{"明天", "1点34分", "01-02 01:34"},
+		{"今天", "凌晨1点34分", ""},
+		{"今天", "01:34", ""},
+		{"今天", "01点34分", ""},
+		{"今天", "1点31分", ""},
+		{"", "1点31分", "01-02 01:31"},
+	} {
+		at, problem := absoluteReference(now, tc.date, timeReference.FindStringSubmatch(tc.hour))
+		if tc.want == "" && problem == "" || tc.want != "" && (problem != "" || at.Format("01-02 15:04") != tc.want) {
+			t.Errorf("%s%s: got %v %q, want %q", tc.date, tc.hour, at, problem, tc.want)
+		}
+	}
+}
+
 func TestConversationClockActionDirection(t *testing.T) {
 	for _, tc := range []struct{ prompt, want string }{
+		{"明天21:55开启阅读灯，仅一次", "打开"},
+		{"今天一点三十四分关阅读灯，只执行一次", "关闭"},
 		{"10分的时候关客厅主灯", "关闭"},
 		{"十分钟后开客厅主灯", "打开"},
 		{"十五分时给我关掉客厅主灯", "关闭"},

@@ -110,6 +110,134 @@ def yield_recovery(page):
     print("Manual yield, four questions, follow-up chat, decline, explicit retry and verified receipt passed")
 
 
+def draft_edits(page):
+    page.set_viewport_size({"width": 390, "height": 844})
+    with page.expect_response("**/api/agent") as first:
+        chat = open_chat(page, "Dot")
+    snapshot = first.value.json()
+    today = datetime.datetime.fromisoformat(snapshot["now"].replace("Z", "+00:00")).date()
+    tomorrow = today + datetime.timedelta(days=1)
+    box = chat.get_by_label("Dot 指令")
+    card = chat.get_by_label("Dot 方案确认")
+    calls, changes, requests = [], [], []
+
+    def traffic(req):
+        if req.url.endswith(("/api/agent/infer", "/api/butler/parse")):
+            calls.append(req.post_data_json)
+        if req.url.endswith(("/api/agent/dot/switch", "/commands")):
+            changes.append(req.url)
+        if req.method == "POST" and req.url.endswith("/api/agent/dot/routines"):
+            requests.append(req.post_data_json)
+
+    page.on("request", traffic)
+
+    def click(title):
+        chat.get_by_role("button", name=title, exact=True).click()
+
+    def ask(text):
+        box.fill(text)
+        click("发送指令")
+
+    def revise(text):
+        card.get_by_label("补充修改要求").fill(text)
+        expect(card.get_by_role("button", name="确认发布")).to_be_disabled()
+        click("修改方案")
+
+    def check(date, at, on=True):
+        expect(card).to_contain_text(str(date), timeout=26000)
+        expect(card).to_contain_text(at)
+        expect(card).to_contain_text("阅读灯")
+        expect(card.locator("li strong")).to_have_text("开启" if on else "关闭")
+        assert not changes
+        return requests[-1]["draft"]
+
+    chat.get_by_role("switch", name="全程 AI").click()
+    click("开启全程 AI")
+    ask("明天21:55开启阅读灯，仅一次")
+    initial = check(tomorrow, "21:55")
+    revise("改成今天")
+    corrected = check(today, "21:55")
+    assert corrected == {**initial, "date": str(today)}
+    revise("提前十分钟")
+    amended = check(today, "21:45")
+    assert "明天" not in amended["title"] and "21:55" not in amended["title"]
+    expect(card).not_to_contain_text("21:55")
+    assert len(calls) == 1 and all(r["op"] == "preview" for r in requests)
+    assert len(requests) == 3 and not changes
+    expect(card.get_by_label("补充修改要求")).to_be_empty()
+    assert card.evaluate("(el) => el.scrollWidth <= el.clientWidth + 1")
+    page.screenshot(path=".cache/dot-draft-revision.png")
+    click("确认发布")
+    expect(chat.get_by_text(re.compile("已发布 ·"))).to_be_visible()
+    assert requests[-1]["op"] == "publish" and requests[-1]["draft"] == amended
+    ask("现在几点")
+    expect(chat.get_by_text(re.compile("家里现在是"))).to_be_visible()
+    ask("22:05分关闭它")
+    follow = check(today, "22:05", False)
+    assert not requests[-1].get("id") and follow["actions"][0]["itemId"] == amended["actions"][0]["itemId"]
+    assert len(calls) == 1
+    click("拒绝")
+    expect(card).to_have_count(0)
+    ask("你还记得我刚才安排几点开启阅读灯吗？只回答开灯时刻。")
+    expect(chat.get_by_role("log", name="Dot 对话记录").locator(":scope > div").last).to_contain_text("21:45", timeout=26000)
+    expect(box).to_be_enabled(timeout=26000)
+    assert len(calls) == 2 and "21:45" in json.dumps(calls[-1]["history"], ensure_ascii=False)
+    assert not any("token" in turn or amended["actions"][0]["itemId"] in turn for turn in calls[-1]["history"])
+    ask("22:12分关闭它")
+    expect(chat.get_by_text(re.compile("只要补充房间"))).to_be_visible()
+    ask("阅读灯")
+    check(today, "22:12", False)
+    revise("改为今天的01:15")
+    expect(card).to_have_count(0)
+    expect(chat.get_by_text(re.compile("01:15 已经过了"))).to_be_visible()
+    ask("现在几点")
+    expect(chat.get_by_text(re.compile("家里现在是")).last).to_be_visible()
+    expect(box).to_be_enabled()
+    ask("那就下午四点")
+    check(today, "16:00", False)
+    assert len(calls) == 2
+    revise("调整一下时间")
+    expect(chat.get_by_role("log", name="Dot 对话记录").locator(":scope > div").last).to_contain_text(re.compile("几点|时间|时刻|几时"), timeout=26000)
+    expect(box).to_be_enabled(timeout=26000)
+    ask("明天晚上八点半")
+    check(tomorrow, "20:30", False)
+    revise("改成明天5点15分")
+    check(tomorrow, "05:15", False)
+    revise("换到今天")
+    expect(chat.get_by_text(re.compile("你指的是今天 17:15"))).to_be_visible()
+    ask("对")
+    check(today, "17:15", False)
+    click("拒绝")
+    expect(card).to_have_count(0)
+    assert len(calls) == 3 and len([r for r in requests if r["op"] == "publish"]) == 1
+    # The model disagreed with the household clock. Only an explicit
+    # clarification tied to the independently parsed request can be resumed.
+    page.route("**/api/agent/infer", lambda r: r.fulfill(json={
+        "tool": "reply", "steps": 1, "text": "请核对", "plannedAt": snapshot["now"],
+        "clockChoice": {"date": str(today), "minute": 1150, "clock": "19:10"},
+    }), times=1)
+    ask("今天19:10打开阅读灯")
+    expect(chat.get_by_text(re.compile("模型提议的时间"))).to_be_visible()
+    expect(card).to_have_count(0)
+    ask("对")
+    check(today, "19:10")
+    def offline(route):
+        route.abort()
+
+    page.route("**/api/agent", offline)
+    revise("改到明天")
+    expect(chat.get_by_text(re.compile("仍保留这份草稿"))).to_be_visible(timeout=12000)
+    expect(card).to_have_count(0)
+    page.unroute("**/api/agent", offline)
+    ask("明天")
+    check(tomorrow, "19:10")
+    click("拒绝")
+    expect(card).to_have_count(0)
+    assert len(calls) == 4 and len([r for r in requests if r["op"] == "publish"]) == 1
+    assert not changes
+    print("Draft revision, independent follow-up, reference, recall, scoped yes, clock conflict and interrupted refresh passed")
+
+
 def long_conversation(page):
     """Long storage restore, transcript pagination and real request lengths."""
     chat = open_chat(page, "智能助手")
